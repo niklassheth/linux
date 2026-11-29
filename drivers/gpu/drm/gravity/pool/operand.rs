@@ -21,10 +21,7 @@ use crate::{
     fw::{
         control::OperandPoolRequest,
         put_u64,
-        render::{
-            OperandSupport,
-            OPERAND_TABLE_SIZE, //
-        }, //
+        render::OPERAND_TABLE_SIZE, //
     },
     hw::{
         regs::uat,
@@ -219,23 +216,24 @@ impl RenderOperandPool {
         }
 
         if let Some(flist_slot) = direct_flist_slot {
-            // DirectFList (`G16G`): assign bounded unique hardware FList slot into `support + 0x08`.
-            let support = match OperandSupport::for_render(
-                directory_va,
-                table_va,
-                aux_va,
-                num_bufs,
-                stage_spec.initial_registered,
-                stage_spec.initial_registered,
-                flist_slot,
-            ) {
-                Ok(s) => s,
-                Err(_) => {
-                    cleanup(slots, fw);
-                    return Err(EINVAL);
-                }
-            };
-            if let Err(e) = fw.write_fw_bytes(support_va, support.as_bytes()) {
+            // DirectFList (`G16G`): exact native 0x100-byte support object layout.
+            let total_4k_pages = num_bufs * (pages_per_buf as u32);
+            let dir_cap = (dir_size / 8) as u32;
+            let mut support = [0u8; 0x100];
+            support[0x00..0x08].copy_from_slice(&u64::from(flist_slot).to_le_bytes());
+            support[0x08..0x0c].copy_from_slice(&flist_slot.to_le_bytes());
+            support[0x14..0x1c].copy_from_slice(&directory_va.to_le_bytes());
+            support[0x1c..0x20].copy_from_slice(&dir_cap.to_le_bytes());
+            support[0x24..0x28].copy_from_slice(&(total_4k_pages % dir_cap).to_le_bytes());
+            support[0x2c..0x30].copy_from_slice(&total_4k_pages.to_le_bytes());
+            support[0x30..0x38].copy_from_slice(&table_va.to_le_bytes());
+            support[0x48..0x4c].copy_from_slice(&(num_bufs * 8).to_le_bytes());
+            support[0x4c..0x54].copy_from_slice(&aux_va.to_le_bytes());
+            if let Err(e) = fw.write_fw_bytes(support_va, &support) {
+                cleanup(slots, fw);
+                return Err(e);
+            }
+            if let Err(e) = fw.write_fw_u32(aux_va, 0) {
                 cleanup(slots, fw);
                 return Err(e);
             }

@@ -486,24 +486,21 @@ pub(crate) fn ensure_vm_operand_pool(
                 cleanup(slots, fw);
                 return Err(e);
             }
-            let support = crate::fw::render::OperandSupport::for_banked_compute(
-                1,
-                flist_slot,
-                directory_va,
-                table_va,
-                aux_va,
-                num_buffers,
-                buf_size,
-                dir_size,
-            );
-            if let Err(e) = fw
-                .fw_mut(crate::fw::FwPtr::<crate::fw::render::OperandSupport>::from_va(support_va))
-                .map(|mut dst| *dst = support)
-            {
+            let total_4k_pages = num_buffers * ((buf_size / 0x1000) as u32);
+            let dir_cap = (dir_size / 8) as u32;
+            let mut support = [0u8; 0x100];
+            support[0x00..0x08].copy_from_slice(&u64::from(flist_slot).to_le_bytes());
+            support[0x08..0x0c].copy_from_slice(&flist_slot.to_le_bytes());
+            support[0x14..0x1c].copy_from_slice(&directory_va.to_le_bytes());
+            support[0x1c..0x20].copy_from_slice(&dir_cap.to_le_bytes());
+            support[0x24..0x28].copy_from_slice(&(total_4k_pages % dir_cap).to_le_bytes());
+            support[0x2c..0x30].copy_from_slice(&total_4k_pages.to_le_bytes());
+            support[0x4c..0x54].copy_from_slice(&aux_va.to_le_bytes());
+            if let Err(e) = fw.write_fw_bytes(support_va, &support) {
                 cleanup(slots, fw);
                 return Err(e);
             }
-            if let Err(e) = fw.write_fw_u32(aux_va, 1) {
+            if let Err(e) = fw.write_fw_u32(aux_va, 0) {
                 cleanup(slots, fw);
                 return Err(e);
             }

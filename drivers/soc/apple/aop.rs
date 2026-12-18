@@ -76,7 +76,7 @@ const ASC_MMIO_SIZE: usize = 0x1000;
 const BOOTARGS_OFFSET: usize = 0x22c;
 const BOOTARGS_SIZE: usize = 0x230;
 const AFK_ENDPOINT_START: u8 = 0x20;
-const AFK_ENDPOINT_COUNT: u8 = 16;
+const AFK_ENDPOINT_COUNT: u8 = 32;
 /* Software allocation ceiling; T8142 advertises an 0x88000-byte AFK buffer. */
 const AFK_MAX_BUF_SIZE: usize = 0x100000;
 const AFK_OPC_GET_BUF: u64 = 0x89;

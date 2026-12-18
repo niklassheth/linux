@@ -34,6 +34,7 @@ use crate::port::{
     edp::EdpPanelPort, hdmi::FixedHdmiPort, typec_dp::TypecDpPort, OutputPort, PortId, PortKind,
 };
 use crate::shim::{self, KmsPortInfo, KmsTopology, MAX_PORTS};
+use crate::transport::dptx::DptxPhyOps;
 use crate::xbar::{DisplayXbar, EngineId, XbarEdge};
 
 static NEXT_ENGINE_ID: AtomicU32 = AtomicU32::new(0);
@@ -49,10 +50,15 @@ pub fn alloc_port_id() -> PortId {
     PortId(NEXT_PORT_ID.fetch_add(1, Ordering::Relaxed))
 }
 
+struct RegisteredPort {
+    port: Arc<dyn OutputPort>,
+    phy: Option<Arc<dyn DptxPhyOps>>,
+}
+
 /// Global display fabric state protected by [`FABRIC_LOCK`].
 struct FabricState {
     engines: KVec<Arc<DcpEngine>>,
-    ports: KVec<Arc<dyn OutputPort>>,
+    ports: KVec<RegisteredPort>,
     xbar: Option<Arc<DisplayXbar>>,
     kms_handle: *mut c_void,
     parent_dev: *mut c_void,
@@ -140,7 +146,7 @@ pub fn register_engine(engine: Arc<DcpEngine>) -> Result<()> {
         for p in st.ports.iter() {
             let _ = xbar.add_edge(XbarEdge {
                 engine: eid,
-                port: p.id(),
+                port: p.port.id(),
                 ufp_index: eid.0,
             });
         }
@@ -161,13 +167,16 @@ pub fn unregister_engine(id: EngineId) {
 }
 
 /// Registers a Layer-2 physical [`OutputPort`] with the global fabric.
-pub fn register_port(port: Arc<dyn OutputPort>) -> Result<()> {
+pub fn register_port(
+    port: Arc<dyn OutputPort>,
+    phy: Option<Arc<dyn DptxPhyOps>>,
+) -> Result<()> {
     let Some(f) = fabric() else {
         return Err(ENODEV);
     };
     let mut st = f.state.lock();
     let pid = port.id();
-    st.ports.push(port, GFP_KERNEL)?;
+    st.ports.push(RegisteredPort { port, phy }, GFP_KERNEL)?;
 
     if let Some(xbar) = st.xbar.as_ref().cloned() {
         for e in st.engines.iter() {
@@ -190,7 +199,7 @@ pub fn unregister_port(id: PortId) {
         if let Some(xbar) = st.xbar.as_ref() {
             let _ = xbar.release_route(id);
         }
-        if let Some(idx) = st.ports.iter().position(|p| p.id() == id) {
+        if let Some(idx) = st.ports.iter().position(|p| p.port.id() == id) {
             let _ = st.ports.swap_remove(idx);
         }
     }
@@ -207,7 +216,10 @@ pub fn get_engine(id: EngineId) -> Option<Arc<DcpEngine>> {
 pub fn get_port(id: PortId) -> Option<Arc<dyn OutputPort>> {
     let f = fabric()?;
     let st = f.state.lock();
-    st.ports.iter().find(|p| p.id() == id).cloned()
+    st.ports
+        .iter()
+        .find(|p| p.port.id() == id)
+        .map(|p| p.port.clone())
 }
 
 /// Looks up the engine currently routed to `port_id`, if any.
@@ -223,15 +235,17 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, _dp_mode: u32) {
     let Some(f) = fabric() else {
         return;
     };
-    let (port, xbar, kms_handle, preferred_engine) = {
+    let (port, phy, xbar, kms_handle, preferred_engine) = {
         let st = f.state.lock();
-        let port = st.ports.iter().find(|p| p.id() == port_id).cloned();
+        let rp = st.ports.iter().find(|p| p.port.id() == port_id);
+        let port = rp.map(|p| p.port.clone());
+        let phy = rp.and_then(|p| p.phy.clone());
         let pref = st
             .engines
             .iter()
             .find(|e| e.was_iboot_active())
             .map(|e| e.id);
-        (port, st.xbar.clone(), st.kms_handle, pref)
+        (port, phy, st.xbar.clone(), st.kms_handle, pref)
     };
     let (Some(port), Some(xbar)) = (port, xbar) else {
         return;
@@ -243,8 +257,8 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, _dp_mode: u32) {
             let _ = port.wake_phy();
             if let Some(eng) = get_engine(route.engine) {
                 let _ = eng.wake_and_boot();
-                if let Some(phy) = port.dptx_phy() {
-                    let _ = eng.attach_dptx_phy(phy);
+                if let Some(p) = phy {
+                    let _ = eng.attach_dptx_phy(p);
                 }
                 if irq {
                     if let (Some(dptx), Some(ep)) = (
@@ -320,8 +334,9 @@ fn try_bind_kms() {
     let xbar = st.xbar.as_ref();
     let nports = st.ports.len().min(MAX_PORTS);
     topo.nr_ports = nports as u32;
+    let mut initial_hpd_ports = KVec::new();
     for i in 0..nports {
-        let p = &st.ports[i];
+        let p = &st.ports[i].port;
         let (w_mm, h_mm) = p.panel_size_mm().unwrap_or((0, 0));
         topo.ports[i] = KmsPortInfo {
             port_id: p.id().0,
@@ -330,6 +345,9 @@ fn try_bind_kms() {
             width_mm: w_mm,
             height_mm: h_mm,
         };
+        if p.link_state().hpd {
+            let _ = initial_hpd_ports.push(p.id(), GFP_KERNEL);
+        }
     }
 
     // SAFETY: `st.parent_dev` is the bound `apple,display-subsystem` platform device.
@@ -341,6 +359,11 @@ fn try_bind_kms() {
             topo.nr_crtcs,
             topo.nr_ports
         );
+    }
+    drop(st);
+
+    for pid in initial_hpd_ports.iter() {
+        notify_port_event(*pid, true, false, 0);
     }
 }
 
@@ -380,11 +403,35 @@ impl platform::Driver for DisplayPortDriver {
         let dev_raw = pdev.as_ref().as_raw().cast::<c_void>();
         let port_id = alloc_port_id();
 
-        let port: Arc<dyn OutputPort> = match kind {
-            PortKind::FixedHdmi => FixedHdmiPort::from_device(port_id, dev_raw, (0, 0))?,
-            PortKind::TypecDp => TypecDpPort::from_device(port_id, dev_raw, (0, port_id.0 as u8))?,
+        let mut dptx_phy_buf = [0u8; 4];
+        // SAFETY: reads optional `apple,dptx-phy` property from port DT node.
+        let dptx_atc = if unsafe {
+            shim::appledrm_subsys_of_read_prop(
+                dev_raw,
+                c"apple,dptx-phy".as_char_ptr(),
+                dptx_phy_buf.as_mut_ptr(),
+                4,
+            )
+        } == 4
+        {
+            u32::from_be_bytes(dptx_phy_buf) as u8
+        } else {
+            port_id.0 as u8
+        };
+
+        let (port, phy): (Arc<dyn OutputPort>, Option<Arc<dyn DptxPhyOps>>) = match kind {
+            PortKind::FixedHdmi => {
+                let p = FixedHdmiPort::from_device(port_id, dev_raw, (0, dptx_atc))?;
+                let phy: Arc<dyn DptxPhyOps> = p.clone();
+                (p, Some(phy))
+            }
+            PortKind::TypecDp => {
+                let p = TypecDpPort::from_device(port_id, dev_raw, (0, dptx_atc))?;
+                let phy: Arc<dyn DptxPhyOps> = p.clone();
+                (p, Some(phy))
+            }
             PortKind::EdpPanel | PortKind::Usb4DpIn => {
-                EdpPanelPort::new(port_id, dev_raw, 0, 0, 0, 500, false)?
+                (EdpPanelPort::new(port_id, dev_raw, 0, 0, 0, 500, false)?, None)
             }
         };
 
@@ -394,7 +441,7 @@ impl platform::Driver for DisplayPortDriver {
             port.name(),
             kind
         );
-        register_port(port)?;
+        register_port(port, phy)?;
         Ok(DisplayPortDriver { port_id })
     }
 }
@@ -437,6 +484,20 @@ impl platform::Driver for DisplayFabricDriver {
         pdev: &'bound platform::Device<Core<'_>>,
         _info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        let mut expected_engines = 0u32;
+        let mut expected_ports = 0u32;
+        // SAFETY: counts available DT engine and port nodes.
+        unsafe {
+            shim::appledrm_subsys_expected_counts(&mut expected_engines, &mut expected_ports);
+        }
+        if let Some(f) = fabric() {
+            let st = f.state.lock();
+            if (st.engines.len() as u32) < expected_engines
+                || (st.ports.len() as u32) < expected_ports
+            {
+                return Err(EPROBE_DEFER);
+            }
+        }
         let dev_raw = pdev.as_ref().as_raw().cast::<c_void>();
         if let Some(f) = fabric() {
             f.state.lock().parent_dev = dev_raw;

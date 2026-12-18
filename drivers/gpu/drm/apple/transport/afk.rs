@@ -363,6 +363,7 @@ impl AfkEndpoint {
             RbepMessage::InitUnk => {}
             RbepMessage::StartAck => {
                 self.ready.store(true, Ordering::Release);
+                self.waitq.notify_all();
             }
             RbepMessage::ShutdownAck => {
                 self.ready.store(false, Ordering::Release);
@@ -510,14 +511,34 @@ impl AfkEndpoint {
         let subtype = sub.ty as u16;
         let category = sub.category;
 
-        if subtype == EpicSubtype::Announce as u16 {
+        // Compact EPIC categories (M4 26.6 / M5 27.3):
+        //   cat=0, ty=0x11 -> service announce (init)
+        //   cat=1, ty=0xc0 -> inbound std-service call (reply uses cat=2)
+        //   cat=2          -> reply to host command
+        //   cat=0, ty=0xc0 -> asynchronous report
+        if category == 0 && subtype == 0x11 {
             if let Some(svc) = parse_announcement(channel, body, true) {
                 let _auto_start = self.handler.on_announce(&svc);
             }
             return Ok(());
         }
-        if subtype == EpicSubtype::Teardown as u16 {
+        if category == 0 && subtype == EpicSubtype::Teardown as u16 {
             self.handler.on_teardown(channel);
+            return Ok(());
+        }
+
+        if category == 2 {
+            let mut st = self.state.lock();
+            if let Some(waiter) = st.pending_reply.as_mut() {
+                if waiter.channel == channel {
+                    waiter.data.clear();
+                    waiter.data.extend_from_slice(body, GFP_KERNEL)?;
+                    waiter.status = 0;
+                    waiter.completed = true;
+                }
+            }
+            drop(st);
+            self.waitq.notify_all();
             return Ok(());
         }
 
@@ -532,7 +553,12 @@ impl AfkEndpoint {
             (0, body)
         };
 
-        self.route_service_message(channel, category, subtype, tag, inner)
+        let mapped_cat = if category == 1 {
+            EpicCategory::Command as u8
+        } else {
+            EpicCategory::Report as u8
+        };
+        self.route_service_message(channel, mapped_cat, subtype, tag, inner)
     }
 
     fn route_service_message(

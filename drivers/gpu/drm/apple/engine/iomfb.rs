@@ -107,6 +107,19 @@ struct DmaAllocRecord {
 // SAFETY: `cpu_ptr` is only freed once when its `MemDescId` is released or dropped.
 unsafe impl Send for DmaAllocRecord {}
 
+/// Non-blocking nested startup continuation triggered by `D121`/`D120` (`boot_1`)
+/// on the RTKit thread without ever blocking the mailbox worker.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum BootStep {
+    Idle,
+    AfterSetCreateDfb,
+    AfterCreateDefaultFb,
+    AfterSetupVideoLimits,
+    AfterFlushSupportsPower,
+    AfterLateInitSignal,
+    AfterSetDisplayRefreshProps,
+}
+
 /// Mutable IOMFB RPC & property state protected by [`IomfbCore::state`].
 struct IomfbState {
     shmem_cpu: *mut u8,
@@ -128,6 +141,9 @@ struct IomfbState {
     ack_seq: u64,
     last_ack_len: usize,
     last_ack_buf: [u8; 256],
+    /// Non-blocking nested `D121`/`D120` `boot_1` continuation state.
+    boot_step: BootStep,
+    boot_cb_ctx: Option<ContextId>,
     /// Boot handshake completion flag (`D121`/`D120` `boot_1` + `Initialized`).
     fw_initialized: bool,
     boot_1_seen: bool,
@@ -209,6 +225,8 @@ impl IomfbCore {
             ack_seq: 0,
             last_ack_len: 0,
             last_ack_buf: [0; 256],
+            boot_step: BootStep::Idle,
+            boot_cb_ctx: None,
             fw_initialized: false,
             boot_1_seen: false,
             connected: false,
@@ -313,27 +331,142 @@ impl IomfbCore {
     }
 
     fn handle_ack(&self, ctx: ContextId, offset: u16, length: u32) -> Result<()> {
-        let mut st = self.state.lock();
-        if st.shmem_cpu.is_null() {
-            return Err(ENODEV);
+        let next_doorbell: Option<u64> = {
+            let mut st = self.state.lock();
+            if st.shmem_cpu.is_null() {
+                return Err(ENODEV);
+            }
+            let shmem_ptr = st.shmem_cpu;
+            // SAFETY: `shmem_ptr` is a valid `SHMEM_SIZE`-byte coherent buffer guarded by `self.state`.
+            let shmem_ro = unsafe { shmem_as_slice(shmem_ptr) };
+            let (_frame, out) = resolve_rx_ack(
+                self.cfg.rpc_quirks,
+                shmem_ro,
+                &mut st.channels,
+                ctx,
+                offset,
+                length,
+            )?;
+            let copy_len = out.len().min(st.last_ack_buf.len());
+            st.last_ack_buf[..copy_len].copy_from_slice(&out[..copy_len]);
+            st.last_ack_len = copy_len;
+
+            if st.boot_step != BootStep::Idle {
+                self.advance_boot_step(&mut st)?
+            } else {
+                st.ack_seq = st.ack_seq.wrapping_add(1);
+                None
+            }
+        };
+
+        if let Some(msg) = next_doorbell {
+            self.ops.rtkit_send(IOMFB_ENDPOINT, msg)?;
+        } else {
+            self.ack_wq.notify_all();
         }
-        // SAFETY: `shmem_cpu` is a valid `SHMEM_SIZE`-byte coherent buffer guarded by `self.state`.
-        let shmem = unsafe { shmem_as_slice(st.shmem_cpu) };
-        let (_frame, out) = resolve_rx_ack(
-            self.cfg.rpc_quirks,
-            shmem,
-            &mut st.channels,
-            ctx,
-            offset,
-            length,
-        )?;
-        let copy_len = out.len().min(st.last_ack_buf.len());
-        st.last_ack_buf[..copy_len].copy_from_slice(&out[..copy_len]);
-        st.last_ack_len = copy_len;
-        st.ack_seq = st.ack_seq.wrapping_add(1);
-        drop(st);
-        self.ack_wq.notify_all();
         Ok(())
+    }
+
+    /// Advances the non-blocking nested `D121`/`D120` `boot_1` RPC chain on the
+    /// RTKit thread and returns the next RTKit mailbox word to transmit.
+    fn advance_boot_step(&self, st: &mut IomfbState) -> Result<Option<u64>> {
+        let shmem_ptr = st.shmem_cpu;
+        // SAFETY: `shmem_ptr` is exclusively accessed under `self.state`.
+        let shmem = unsafe { shmem_as_mut_slice(shmem_ptr) };
+        let abi = self.cfg.iomfb_abi;
+
+        let next = match st.boot_step {
+            BootStep::Idle => return Ok(None),
+            BootStep::AfterSetCreateDfb => {
+                st.boot_step = BootStep::AfterCreateDefaultFb;
+                let (c, off, len, _) = match abi {
+                    IomfbAbi::V26_6M4 => {
+                        prepare_tx_packet::<m4::methods::CreateDefaultFb>(shmem, &mut st.channels, false, &())?
+                    }
+                    IomfbAbi::V27_3M5 => {
+                        prepare_tx_packet::<m5::methods::CreateDefaultFb>(shmem, &mut st.channels, false, &())?
+                    }
+                };
+                IomfbRtkitMsg::encode_msg(c, len, off)
+            }
+            BootStep::AfterCreateDefaultFb => {
+                st.boot_step = BootStep::AfterSetupVideoLimits;
+                let (c, off, len, _) = match abi {
+                    IomfbAbi::V26_6M4 => {
+                        prepare_tx_packet::<m4::methods::SetupVideoLimits>(shmem, &mut st.channels, false, &())?
+                    }
+                    IomfbAbi::V27_3M5 => {
+                        prepare_tx_packet::<m5::methods::SetupVideoLimits>(shmem, &mut st.channels, false, &())?
+                    }
+                };
+                IomfbRtkitMsg::encode_msg(c, len, off)
+            }
+            BootStep::AfterSetupVideoLimits => {
+                st.boot_step = BootStep::AfterFlushSupportsPower;
+                let (c, off, len, _) = match abi {
+                    IomfbAbi::V26_6M4 => prepare_tx_packet::<m4::methods::FlushSupportsPower>(
+                        shmem,
+                        &mut st.channels,
+                        false,
+                        &BoolArgV26::new(true),
+                    )?,
+                    IomfbAbi::V27_3M5 => prepare_tx_packet::<m5::methods::FlushSupportsPower>(
+                        shmem,
+                        &mut st.channels,
+                        false,
+                        &m5::wire::BoolArgM5::new(true),
+                    )?,
+                };
+                IomfbRtkitMsg::encode_msg(c, len, off)
+            }
+            BootStep::AfterFlushSupportsPower => {
+                st.boot_step = BootStep::AfterLateInitSignal;
+                let (c, off, len, _) = match abi {
+                    IomfbAbi::V26_6M4 => {
+                        prepare_tx_packet::<m4::methods::LateInitSignal>(shmem, &mut st.channels, false, &())?
+                    }
+                    IomfbAbi::V27_3M5 => {
+                        prepare_tx_packet::<m5::methods::LateInitSignal>(shmem, &mut st.channels, false, &())?
+                    }
+                };
+                IomfbRtkitMsg::encode_msg(c, len, off)
+            }
+            BootStep::AfterLateInitSignal => {
+                st.boot_step = BootStep::AfterSetDisplayRefreshProps;
+                let empty = [0u8; 0x34];
+                let (c, off, len, _) = match abi {
+                    IomfbAbi::V26_6M4 => {
+                        prepare_tx_packet::<m4::methods::SetDisplayRefreshProperties>(
+                            shmem,
+                            &mut st.channels,
+                            false,
+                            &empty,
+                        )?
+                    }
+                    IomfbAbi::V27_3M5 => {
+                        prepare_tx_packet::<m5::methods::SetDisplayRefreshProperties>(
+                            shmem,
+                            &mut st.channels,
+                            false,
+                            &empty,
+                        )?
+                    }
+                };
+                IomfbRtkitMsg::encode_msg(c, len, off)
+            }
+            BootStep::AfterSetDisplayRefreshProps => {
+                st.boot_step = BootStep::Idle;
+                let cb_ctx = st.boot_cb_ctx.take().unwrap_or(ContextId::Cb);
+                // Pop the deferred `D121`/`D120` callback frame and write `1` to its output.
+                if let Ok(frame) = st.channels[cb_ctx.idx()].pop() {
+                    if frame.expected_out_len > 0 && frame.output_shmem_offset < shmem.len() {
+                        shmem[frame.output_shmem_offset] = 1;
+                    }
+                }
+                IomfbRtkitMsg::encode_ack(cb_ctx)
+            }
+        };
+        Ok(Some(next))
     }
 
     fn handle_callback(&self, ctx: ContextId, offset: u16, length: u32) -> Result<()> {
@@ -342,7 +475,7 @@ impl IomfbCore {
             IomfbAbi::V27_3M5 => CB_M5_V27_3,
         };
 
-        let (action, hotplug, swap_done) = {
+        let (action, boot_doorbell, hotplug, swap_done) = {
             let mut st = self.state.lock();
             if st.shmem_cpu.is_null() {
                 return Err(ENODEV);
@@ -383,10 +516,35 @@ impl IomfbCore {
                 Ok((_tag, _name, act)) => act,
                 Err(_e) => CallbackAction::AckNow,
             };
-            (action, host.deferred_hotplug, host.deferred_swap)
+
+            let boot_doorbell = if action == CallbackAction::DeferAck && st.boot_step == BootStep::AfterSetCreateDfb {
+                st.boot_cb_ctx = Some(ctx);
+                let shmem2 = unsafe { shmem_as_mut_slice(shmem_ptr) };
+                let tx = match self.cfg.iomfb_abi {
+                    IomfbAbi::V26_6M4 => prepare_tx_packet::<m4::methods::SetCreateDfb>(
+                        shmem2,
+                        &mut st.channels,
+                        false,
+                        &BoolArgV26::new(false),
+                    ),
+                    IomfbAbi::V27_3M5 => prepare_tx_packet::<m5::methods::SetCreateDfb>(
+                        shmem2,
+                        &mut st.channels,
+                        false,
+                        &m5::wire::BoolArgM5::new(false),
+                    ),
+                };
+                tx.ok().map(|(c, off, len, _)| IomfbRtkitMsg::encode_msg(c, len, off))
+            } else {
+                None
+            };
+
+            (action, boot_doorbell, host.deferred_hotplug, host.deferred_swap)
         };
 
-        if action == CallbackAction::AckNow {
+        if let Some(msg) = boot_doorbell {
+            self.ops.rtkit_send(IOMFB_ENDPOINT, msg)?;
+        } else if action == CallbackAction::AckNow {
             self.ops
                 .rtkit_send(IOMFB_ENDPOINT, IomfbRtkitMsg::encode_ack(ctx))?;
         }
@@ -442,30 +600,21 @@ impl IomfbCore {
     }
 
     /// Runs the standard IOMFB startup RPC sequence after `Initialized`.
+    ///
+    /// Inside `StartSignal`, firmware calls back `D121`/`D120` (`boot_1`), which
+    /// non-blockingly executes `SetCreateDfb -> CreateDefaultFb -> SetupVideoLimits
+    /// -> FlushSupportsPower -> LateInitSignal -> SetDisplayRefreshProperties` on
+    /// the RTKit thread before `StartSignal` returns!
     pub fn run_startup(&self) -> Result<()> {
         match self.cfg.iomfb_abi {
             IomfbAbi::V26_6M4 => {
                 let _ = self.call::<m4::methods::StartSignal>(false, &())?;
-                let _ = self.call::<m4::methods::SetupVideoLimits>(false, &())?;
-                let _ = self.call::<m4::methods::SetCreateDfb>(false, &BoolArgV26::new(false))?;
                 let _ = self.call::<m4::methods::FirstClientOpen>(false, &())?;
-                let _ = self.call::<m4::methods::FlushSupportsPower>(false, &BoolArgV26::new(true))?;
-                let _ = self.call::<m4::methods::LateInitSignal>(false, &())?;
             }
             IomfbAbi::V27_3M5 => {
                 // M5 27.3.0 opens FirstClientOpen BEFORE StartSignal.
                 let _ = self.call::<m5::methods::FirstClientOpen>(false, &())?;
                 let _ = self.call::<m5::methods::StartSignal>(false, &())?;
-                let _ = self.call::<m5::methods::SetupVideoLimits>(false, &())?;
-                let _ = self.call::<m5::methods::SetCreateDfb>(
-                    false,
-                    &m5::wire::BoolArgM5::new(false),
-                )?;
-                let _ = self.call::<m5::methods::FlushSupportsPower>(
-                    false,
-                    &m5::wire::BoolArgM5::new(true),
-                )?;
-                let _ = self.call::<m5::methods::LateInitSignal>(false, &())?;
             }
         }
         Ok(())
@@ -757,13 +906,11 @@ fn cb_boot_1(
     host: &mut CbHost,
     _tag: u16,
     _raw_in: &[u8],
-    raw_out: &mut [u8],
+    _raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
     host.st().boot_1_seen = true;
-    if let Some(first) = raw_out.first_mut() {
-        *first = 1;
-    }
-    Ok(CallbackAction::AckNow)
+    host.st().boot_step = BootStep::AfterSetCreateDfb;
+    Ok(CallbackAction::DeferAck)
 }
 
 fn cb_read_edt_data_v26(

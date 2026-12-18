@@ -136,6 +136,7 @@ extern "C" {
     pub fn appledrm_subsys_pmp_set(pmp_dev: *mut c_void, active: bool) -> c_int;
 
     pub fn appledrm_subsys_ioremap_res0(dev: *mut c_void) -> *mut c_void;
+    pub fn appledrm_subsys_expected_counts(nr_engines_out: *mut u32, nr_ports_out: *mut u32);
     pub fn appledrm_subsys_of_read_prop(
         dev: *mut c_void,
         name: *const c_char,

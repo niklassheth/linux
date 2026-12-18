@@ -210,6 +210,48 @@ void *appledrm_subsys_ioremap_res0(struct device *dev)
 	return IS_ERR(base) ? NULL : (__force void *)base;
 }
 
+static const struct of_device_id appledrm_count_engines[] = {
+	{ .compatible = "apple,t8132-dcp" },
+	{ .compatible = "apple,t8132-dcpext" },
+	{ .compatible = "apple,t8132-dcp-panel" },
+	{ .compatible = "apple,t6040-dcp" },
+	{ .compatible = "apple,t6040-dcpext" },
+	{ .compatible = "apple,t6041-dcp" },
+	{ .compatible = "apple,t6041-dcpext" },
+	{ .compatible = "apple,t8142-dcp" },
+	{ .compatible = "apple,t8142-dcpext" },
+	{ .compatible = "apple,t6050-dcp" },
+	{ .compatible = "apple,t6050-dcpext" },
+	{}
+};
+
+static const struct of_device_id appledrm_count_ports[] = {
+	{ .compatible = "apple,display-port-hdmi" },
+	{ .compatible = "apple,display-port-typec" },
+	{ .compatible = "apple,display-port-edp" },
+	{ .compatible = "apple,display-port-oled" },
+	{}
+};
+
+void appledrm_subsys_expected_counts(u32 *nr_engines_out, u32 *nr_ports_out)
+{
+	struct device_node *np;
+	u32 ne = 0, np_cnt = 0;
+
+	for_each_matching_node(np, appledrm_count_engines) {
+		if (of_device_is_available(np))
+			ne++;
+	}
+	for_each_matching_node(np, appledrm_count_ports) {
+		if (of_device_is_available(np))
+			np_cnt++;
+	}
+	if (nr_engines_out)
+		*nr_engines_out = ne;
+	if (nr_ports_out)
+		*nr_ports_out = np_cnt;
+}
+
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
 				 u8 *out_buf, size_t max_len)
 {

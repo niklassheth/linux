@@ -127,6 +127,26 @@
 	dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
 };
 
+&dcpext0 {
+	status = "okay";
+};
+
+&dcpext1 {
+	status = "okay";
+};
+
+/ {
+	hdmi_port: display-port-hdmi {
+		compatible = "apple,display-port-hdmi";
+		phys = <&dptxphy>;
+		phy-names = "dptx";
+		apple,dptx-phy = <4>;
+		hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
+		pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+		dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+	};
+};
+
 /* The internal SSD is part of the M4 mini Linux bring-up environment. */
 &nvme {
 	status = "okay";

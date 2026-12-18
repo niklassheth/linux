@@ -47,7 +47,7 @@
 	aop_second_host: aop-second-host {
 		phandle = <&aop_second_host>;
 		compatible = "apple,t6050-aop-second-host";
-		iommus = <&aop_dart 1 0x200 0x0 0x20 0x0>;
+		iommus = <&aop_dart 1 0x200 0x0 0x10 0x0>;
 		mboxes = <&aop_second_host_mbox>;
 		mbox-names = "mbox";
 		status = "disabled";
@@ -82,9 +82,20 @@
 			compatible = "apple,t6050-aop-audio", "apple,t8142-aop-audio";
 			#sound-dai-cells = <0>;
 			#power-domain-cells = <1>;
-			dmas = <&speaker_admac 0>, <&speaker_admac 4>;
-			dma-names = "speaker-tx", "headphone-tx";
+			dmas = <&speaker_admac 0>, <&speaker_admac 1>, <&speaker_admac 4>;
+			dma-names = "speaker-tx", "speaker-rx", "headphone-tx";
 			apple,speaker-channels = <1>;
+			reg = <0x2 0x93200000 0x0 0x34000>,
+			      <0x2 0xd3200000 0x0 0x34000>;
+			reg-names = "rx", "rx-proxy";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 638 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "rx";
+			apple,mic-channels = <3>;
+
+			mic-dma {
+				iommus = <&aop_dart 11 0x100 0x40000000 0x0 0xffff0000>;
+			};
 		};
 	};
 };

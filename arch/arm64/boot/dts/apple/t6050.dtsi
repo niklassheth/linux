@@ -978,6 +978,11 @@
 				pinmux = <APPLE_PINMUX(62, 1)>,
 					 <APPLE_PINMUX(63, 1)>;
 			};
+
+			i2c3_pins: i2c3-pins {
+				pinmux = <APPLE_PINMUX(64, 1)>,
+					 <APPLE_PINMUX(65, 1)>;
+			};
 		};
 
 		pinctrl_nub: pinctrl@2881e4000 {
@@ -1715,11 +1720,15 @@
 			compatible = "apple,t6050-i2c", "apple,t8103-i2c";
 			reg = <0x5 0x0501c000 0x0 0x4000>;
 			clocks = <&clkref>;
+			clock-frequency = <100000>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1378 IRQ_TYPE_LEVEL_HIGH>;
+			pinctrl-0 = <&i2c3_pins>;
+			pinctrl-names = "default";
 			#address-cells = <1>;
 			#size-cells = <0>;
 			power-domains = <&ps_i2c3>;
+			resets = <&ps_i2c3>;
 			status = "disabled";
 		};
 

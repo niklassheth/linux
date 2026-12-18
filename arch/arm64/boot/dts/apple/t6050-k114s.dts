@@ -57,6 +57,50 @@
 		};
 	};
 
+	speaker_sdz_supply: regulator-speaker-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "Speaker SDZ reference";
+		/* Shared SDZ (AP GPIO 107) is owned by macaudio lease safety. */
+	};
+
+	sound {
+		compatible = "apple,k114s-macaudio", "apple,macaudio";
+		model = "MacBook Pro K114s";
+		speaker-enable-gpios = <&pinctrl_ap 107 GPIO_ACTIVE_HIGH>;
+		apple,shared-aop-enable-gpio;
+
+		dai-link@0 {
+			link-name = "Speakers";
+			/*
+			 * Match ADT amp-tx-zd-config (0xfff0f0f0 / 0xff0f0f0f):
+			 * the first amp on each I2S bus drives zeros in the
+			 * other bus's slots so AOP receives clean V/I sense.
+			 */
+			dai-tdm-idle-mode-0 = "zero";
+			dai-tdm-idle-mode-1 = "zero";
+			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
+			dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
+
+			cpu {
+				sound-dai = <&aop_audio>;
+			};
+
+			codec {
+				sound-dai = <&amp_left_woofer1>, <&amp_right_woofer1>,
+					    <&amp_left_woofer2>, <&amp_right_woofer2>,
+					    <&amp_left_tweeter>, <&amp_right_tweeter>;
+			};
+		};
+
+		dai-link@1 {
+			link-name = "Speaker Sense";
+
+			cpu {
+				sound-dai = <&aop_audio>;
+			};
+		};
+	};
+
 	vreg_pcie0_port0: regulator-pcie0-port0 {
 		compatible = "regulator-fixed";
 		regulator-name = "pwren-pcie0-port0";
@@ -226,8 +270,21 @@
 	status = "okay";
 };
 
-&aop {
+&speaker_admac {
 	status = "okay";
+};
+
+&aop {
+	apple,second-host = <&aop_second_host>;
+	status = "okay";
+};
+
+&aop_audio {
+	apple,chassis-name = "K114s";
+	apple,machine-kind = "MacBook Pro";
+	apple,speaker-channels = <6>;
+	apple,mic-channels = <3>;
+	apple,headphone-codec = <&jack_codec>;
 };
 
 &sep_dart {
@@ -278,6 +335,41 @@
 	status = "okay";
 };
 
+/* Left speaker amplifiers on i2c1 (ADT /arm-io/i2c1/audio-speaker*) */
+&i2c1 {
+	status = "okay";
+
+	amp_left_woofer1: amplifier@38 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x38>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer 1";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <0>;
+		ti,imon-slot-no = <2>;
+	};
+
+	amp_left_woofer2: amplifier@39 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x39>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer 2";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <8>;
+		ti,imon-slot-no = <10>;
+	};
+
+	amp_left_tweeter: amplifier@3a {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3a>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Tweeter";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <16>;
+		ti,imon-slot-no = <18>;
+	};
+};
+
 /* Headphone jack codec on i2c2 (ADT /arm-io/i2c2/audio-codec-output) */
 &i2c2 {
 	status = "okay";
@@ -289,6 +381,41 @@
 		reset-gpios = <&pinctrl_ap 139 GPIO_ACTIVE_HIGH>;
 		interrupts-extended = <&pinctrl_ap 134 IRQ_TYPE_LEVEL_LOW>;
 		sound-name-prefix = "Jack";
+	};
+};
+
+/* Right speaker amplifiers on i2c3 (ADT /arm-io/i2c3/audio-speaker-right-*) */
+&i2c3 {
+	status = "okay";
+
+	amp_right_woofer1: amplifier@3b {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3b>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer 1";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <4>;
+		ti,imon-slot-no = <6>;
+	};
+
+	amp_right_woofer2: amplifier@3c {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3c>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer 2";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <12>;
+		ti,imon-slot-no = <14>;
+	};
+
+	amp_right_tweeter: amplifier@3d {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3d>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Tweeter";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <20>;
+		ti,imon-slot-no = <22>;
 	};
 };
 

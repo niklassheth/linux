@@ -510,6 +510,14 @@ const DAI_F_FLOAT_DMA: u32 = 1 << 2;
 const DAI_F_START_BEFORE_PWRD: u32 = 1 << 3;
 const DAI_F_RAW_MIC_RX: u32 = 1 << 4;
 
+enum HeadphoneConfig {
+    None,
+    /// Resident firmware pre-configures cout without prop 701.
+    Preconfigured,
+    /// Explicit 109-byte AOP cout serializer configuration via prop 701.
+    Prop701(&'static [u8; 109]),
+}
+
 struct SndSocAopHwConfig {
     bytes_per_sample: u32,
     hf_decimator: bool,
@@ -521,8 +529,8 @@ struct SndSocAopHwConfig {
     lpai_optional: bool,
     /// Hardware quirk flags forwarded to aop_dai.c.
     dai_flags: u32,
-    /// Optional 109-byte AOP cout serializer configuration for headphones.
-    headphone_config: Option<&'static [u8; 109]>,
+    /// Headphone cout configuration mode.
+    headphone_config: HeadphoneConfig,
 }
 
 struct SndSocAopData {
@@ -757,14 +765,19 @@ impl SndSocAopData {
             }
         }
         if self.fwnode.property_present(c_str!("apple,headphone-codec")) {
-            if self.hwdata.headphone_config.is_none() {
-                dev_warn!(
-                    self.dev,
-                    "headphone codec declared in DT, but no headphone_config for this SoC; skipping headphone DAI\n"
-                );
-                return Ok(());
+            match self.hwdata.headphone_config {
+                HeadphoneConfig::None => {
+                    dev_warn!(
+                        self.dev,
+                        "headphone codec declared in DT, but no headphone_config for this SoC; skipping headphone DAI\n"
+                    );
+                    return Ok(());
+                }
+                HeadphoneConfig::Prop701(_) => {
+                    self.audio_attach_device(from_fourcc(b"cout"))?;
+                }
+                HeadphoneConfig::Preconfigured => {}
             }
-            self.audio_attach_device(from_fourcc(b"cout"))?;
             let context = self.clone().into_foreign();
             // SAFETY: C consumes this Arc on every return path.
             let ret = unsafe { apple_aop_headphone_new(self.dev.as_raw().cast(), context) };
@@ -900,8 +913,10 @@ unsafe extern "C" fn apple_aop_audio_set_mute_prop700(
 unsafe extern "C" fn apple_aop_headphone_configure(context: *const core::ffi::c_void) -> i32 {
     // SAFETY: context remains owned by the C child card throughout this call.
     let data = unsafe { Arc::<SndSocAopData>::borrow(context.cast_mut()) };
-    let Some(template) = data.hwdata.headphone_config else {
-        return ENODEV.to_errno();
+    let template = match data.hwdata.headphone_config {
+        HeadphoneConfig::None => return ENODEV.to_errno(),
+        HeadphoneConfig::Preconfigured => return 0,
+        HeadphoneConfig::Prop701(t) => t,
     };
     match data.audio_property_raw(from_fourcc(b"cout"), 701, template) {
         Ok(0) => 0,
@@ -1171,7 +1186,7 @@ const HW_CFG_T8013: SndSocAopHwConfig = SndSocAopHwConfig {
     skip_pdm_decim: false,
     lpai_optional: false,
     dai_flags: 0,
-    headphone_config: None,
+    headphone_config: HeadphoneConfig::None,
 };
 
 const HW_CFG_T6030: SndSocAopHwConfig = SndSocAopHwConfig {
@@ -1181,7 +1196,7 @@ const HW_CFG_T6030: SndSocAopHwConfig = SndSocAopHwConfig {
     skip_pdm_decim: false,
     lpai_optional: false,
     dai_flags: 0,
-    headphone_config: None,
+    headphone_config: HeadphoneConfig::None,
 };
 
 // Native J616c cout property 701: 109-byte 3.072-MHz clock/serializer graph.
@@ -1201,7 +1216,7 @@ const HEADPHONE_CFG_T6041: [u8; 109] = [
 const HW_CFG_T6041: SndSocAopHwConfig = SndSocAopHwConfig {
     lpai_channel_map: Some([7, 7, 7]),
     dai_flags: DAI_F_PROP701,
-    headphone_config: Some(&HEADPHONE_CFG_T6041),
+    headphone_config: HeadphoneConfig::Prop701(&HEADPHONE_CFG_T6041),
     ..HW_CFG_T6030
 };
 
@@ -1215,7 +1230,7 @@ const HW_CFG_T8140: SndSocAopHwConfig = SndSocAopHwConfig {
         | DAI_F_FLOAT_DMA
         | DAI_F_START_BEFORE_PWRD
         | DAI_F_RAW_MIC_RX,
-    headphone_config: None,
+    headphone_config: HeadphoneConfig::None,
 };
 
 const HW_CFG_T8142: SndSocAopHwConfig = SndSocAopHwConfig {
@@ -1225,7 +1240,7 @@ const HW_CFG_T8142: SndSocAopHwConfig = SndSocAopHwConfig {
     skip_pdm_decim: true,
     lpai_optional: true,
     dai_flags: DAI_F_PROP700_MUTE | DAI_F_RAW_MIC_RX,
-    headphone_config: None,
+    headphone_config: HeadphoneConfig::Preconfigured,
 };
 
 kernel::of_device_table!(

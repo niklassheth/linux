@@ -1696,6 +1696,9 @@ static int aop_raw_mic_register(struct aop_dai_priv *d, struct device_node *np)
 	struct snd_pcm *pcm;
 	int rx_idx, proxy_idx, irq, err;
 
+	if (of_property_present(np, "apple,no-mic"))
+		return 0;
+
 	rx_idx = of_property_match_string(np, "reg-names", "rx");
 	proxy_idx = of_property_match_string(np, "reg-names", "rx-proxy");
 	if (rx_idx < 0 || proxy_idx < 0)

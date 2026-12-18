@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) The Gravity Linux Contributors
+
+//! Rust FFI declarations for the thin C consumer shims (`subsys_shim.c` and
+//! `kms_shim.c`).
+
+use core::ffi::{c_char, c_int, c_void};
+
+/// Mirror of `struct appledrm_pm_handles`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PmHandles {
+    pub fe_dev: *mut c_void,
+    pub cpu_dev: *mut c_void,
+    pub pmp_dev: *mut c_void,
+}
+
+impl Default for PmHandles {
+    fn default() -> Self {
+        Self {
+            fe_dev: core::ptr::null_mut(),
+            cpu_dev: core::ptr::null_mut(),
+            pmp_dev: core::ptr::null_mut(),
+        }
+    }
+}
+
+/// Maximum CRTCs supported by `kms_shim.c`.
+pub const MAX_CRTCS: usize = 8;
+/// Maximum output ports supported by `kms_shim.c`.
+pub const MAX_PORTS: usize = 8;
+/// Maximum planes per CRTC supported by `kms_shim.c`.
+pub const MAX_PLANES: usize = 4;
+
+/// Mirror of `struct appledrm_kms_plane_desc`.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct KmsPlaneDesc {
+    pub plane_idx: u8,
+    pub num_planes: u8,
+    pub full_range: u8,
+    pub ycbcr_encoding: u8,
+    pub is_hdr: u8,
+    pub premultiplied: u8,
+    pub tearing_allowed: u8,
+    pub _pad: u8,
+    pub drm_format: u32,
+    pub modifier: u64,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub dst_w: u32,
+    pub dst_h: u32,
+    pub pitches: [u32; 3],
+    pub offsets: [u32; 3],
+    pub iovas: [u64; 3],
+    pub buf_size: u32,
+}
+
+/// Mirror of `struct appledrm_kms_mode_desc`.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct KmsModeDesc {
+    pub clock_khz: u32,
+    pub hdisplay: u16,
+    pub hsync_start: u16,
+    pub hsync_end: u16,
+    pub htotal: u16,
+    pub vdisplay: u16,
+    pub vsync_start: u16,
+    pub vsync_end: u16,
+    pub vtotal: u16,
+    pub timing_mode_id: u32,
+    pub min_vrr: u32,
+    pub max_vrr: u32,
+    pub is_preferred: u8,
+    pub _pad: [u8; 3],
+}
+
+/// Mirror of `struct appledrm_kms_port_info`.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct KmsPortInfo {
+    pub port_id: u32,
+    pub connector_type: u32,
+    pub possible_crtcs: u32,
+    pub width_mm: u32,
+    pub height_mm: u32,
+}
+
+/// Mirror of `struct appledrm_kms_topology`.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct KmsTopology {
+    pub nr_crtcs: u32,
+    pub planes_per_crtc: u32,
+    pub nr_ports: u32,
+    pub ports: [KmsPortInfo; MAX_PORTS],
+}
+
+pub type TypecCallback = unsafe extern "C" fn(ctx: *mut c_void, hpd: bool, irq: bool, dp_mode: u32);
+pub type BlSetCallback = unsafe extern "C" fn(ctx: *mut c_void, nits: u32) -> c_int;
+pub type BlGetCallback = unsafe extern "C" fn(ctx: *mut c_void) -> u32;
+
+extern "C" {
+    pub fn appledrm_subsys_dma_alloc(dev: *mut c_void, size: usize, dva_out: *mut u64) -> *mut u8;
+    pub fn appledrm_subsys_dma_free(dev: *mut c_void, size: usize, cpu_ptr: *mut u8, dva: u64);
+    pub fn appledrm_subsys_dma_map_reg(
+        dev: *mut c_void,
+        paddr: u64,
+        size: usize,
+        dva_out: *mut u64,
+    ) -> c_int;
+    pub fn appledrm_subsys_dma_unmap_reg(dev: *mut c_void, dva: u64, size: usize);
+    pub fn appledrm_subsys_get_piodma_dev(dev: *mut c_void) -> *mut c_void;
+    pub fn appledrm_subsys_piodma_map(
+        piodma_dev: *mut c_void,
+        dcp_dev: *mut c_void,
+        dva: u64,
+        size: usize,
+        iova_out: *mut u64,
+    ) -> c_int;
+    pub fn appledrm_subsys_piodma_unmap(piodma_dev: *mut c_void, iova: u64, size: usize);
+
+    pub fn appledrm_subsys_pm_attach(
+        dev: *mut c_void,
+        allow_cpu_domain: bool,
+        out: *mut PmHandles,
+    ) -> c_int;
+    pub fn appledrm_subsys_pm_power(pd_dev: *mut c_void, on: bool) -> c_int;
+    pub fn appledrm_subsys_pmp_set(pmp_dev: *mut c_void, active: bool) -> c_int;
+
+    pub fn appledrm_subsys_ioremap_res0(dev: *mut c_void) -> *mut c_void;
+    pub fn appledrm_subsys_of_read_prop(
+        dev: *mut c_void,
+        name: *const c_char,
+        out_buf: *mut u8,
+        max_len: usize,
+    ) -> c_int;
+    pub fn appledrm_subsys_of_get_bw_scratch(
+        dev: *mut c_void,
+        paddr_out: *mut u64,
+        size_out: *mut u32,
+        doorbell_bit_out: *mut u32,
+    ) -> c_int;
+    pub fn appledrm_subsys_clk_get_rate(dev: *mut c_void) -> u64;
+    pub fn appledrm_subsys_cntvct() -> u64;
+    pub fn appledrm_subsys_ktime_get_ns() -> u64;
+
+    pub fn appledrm_subsys_phy_get(dev: *mut c_void, name: *const c_char) -> *mut c_void;
+    pub fn appledrm_subsys_phy_power(phy: *mut c_void, on: bool) -> c_int;
+    pub fn appledrm_subsys_phy_dp_configure(
+        phy: *mut c_void,
+        link_rate_mbps: u32,
+        lanes: u32,
+        set_rate: bool,
+        set_lanes: bool,
+    ) -> c_int;
+    pub fn appledrm_subsys_phy_dp_caps(
+        phy: *mut c_void,
+        max_rate_mbps: *mut u32,
+        max_lanes: *mut u32,
+    ) -> c_int;
+
+    pub fn appledrm_subsys_mux_get(dev: *mut c_void, name: *const c_char) -> *mut c_void;
+    pub fn appledrm_subsys_mux_select(mux: *mut c_void, state: u32) -> c_int;
+    pub fn appledrm_subsys_mux_deselect(mux: *mut c_void);
+
+    pub fn appledrm_subsys_gpio_get(
+        dev: *mut c_void,
+        con_id: *const c_char,
+        output: bool,
+        init_high: bool,
+    ) -> *mut c_void;
+    pub fn appledrm_subsys_gpio_get_val(desc: *mut c_void) -> c_int;
+    pub fn appledrm_subsys_gpio_set_val(desc: *mut c_void, high: bool);
+
+    pub fn appledrm_subsys_typec_mux_register(
+        dev: *mut c_void,
+        cb: TypecCallback,
+        ctx: *mut c_void,
+    ) -> *mut c_void;
+    pub fn appledrm_subsys_typec_mux_unregister(mux: *mut c_void);
+
+    pub fn appledrm_subsys_backlight_register(
+        dev: *mut c_void,
+        name: *const c_char,
+        max_nits: u32,
+        set_cb: BlSetCallback,
+        get_cb: BlGetCallback,
+        ctx: *mut c_void,
+    ) -> *mut c_void;
+    pub fn appledrm_subsys_backlight_unregister(bd: *mut c_void);
+
+    pub fn appledrm_kms_register(
+        parent: *mut c_void,
+        topo: *const KmsTopology,
+    ) -> *mut c_void;
+    pub fn appledrm_kms_unregister(kms: *mut c_void);
+    pub fn appledrm_kms_hotplug_event(kms: *mut c_void);
+    pub fn appledrm_kms_deliver_vblank(kms: *mut c_void, crtc_idx: u32, hw_ktime_ns: u64);
+}

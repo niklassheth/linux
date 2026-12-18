@@ -1,0 +1,835 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) The Gravity Linux Contributors
+
+//! Layer 1: Self-contained `DcpEngine` platform driver.
+//!
+//! Each `DcpEngine` owns strictly its own coprocessor hardware:
+//! - `coproc` (ASC) MMIO + `disp-*` MMIO physical register allowlist
+//! - `dcp_dart` coherent DMA + optional `piodma` IOMMU device
+//! - `power-domains` (`fe`, and `cpu` ONLY when `PowerModel::DirectPmgrCpu`) + `apple,pmp-report`
+//! - `RtKit<DcpRtkitOps>` + `AfkEndpoint`s (`0x20..0x37`) + `IomfbCore`
+//!
+//! A `DcpEngine` has ZERO hardcoded ownership of HDMI, Type-C, or eDP physical
+//! ports; the Layer-3 [`DisplayFabric`] coordinator dynamically routes ports
+//! onto idle engines on hotplug and retires engines when disconnected.
+
+pub mod iomfb;
+pub mod lifecycle;
+pub mod os_parser;
+
+use core::ffi::c_void;
+use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use kernel::{
+    c_str,
+    device::Core,
+    dma::{Device as DmaDevice, DmaMask},
+    io::{IoSysMap, Region, SysMem},
+    of,
+    platform,
+    prelude::*,
+    soc::apple::rtkit,
+    sync::{Arc, ArcBorrow, Mutex},
+};
+
+use crate::common::mem::PhysRange;
+use crate::config::{ChipConfig, PowerModel};
+use crate::coordinator;
+use crate::engine::iomfb::{IomfbCore, IomfbHostOps, SwapSubmission};
+use crate::engine::lifecycle::{EngineLifecycle, EngineState, LifecycleOps};
+use crate::iface::{ModeSelection, PowerTransition};
+use crate::shim::{self, PmHandles};
+use crate::transport::{
+    afk::{AfkEndpoint, AfkRingBuffer, RtkitTx},
+    av::{AvServiceHandler, DpavServHandler},
+    dptx::{DptxPhyOps, DptxService},
+    endpoints::{
+        AV as AV_ENDPOINT, DCP_EXPERT as EXPERT_ENDPOINT, DISP0 as DISP0_ENDPOINT,
+        DPAVCTRL as DPAVCTRL_ENDPOINT, DPAVSERV as DPAVSERV_ENDPOINT, DPDEV as DPDEV_ENDPOINT,
+        DPSAC as DPSAC_ENDPOINT, EPIC25 as EPIC25_ENDPOINT, IOMFB as IOMFB_ENDPOINT,
+        REMOTE_ALLOC as REMOTEALLOC_ENDPOINT, SYSTEM as SYSTEM_ENDPOINT,
+    },
+    system::{AuxEndpointHandler, IbootEndpointHandler, SystemEndpointHandler},
+};
+use crate::xbar::EngineId;
+
+/// Size of the ASC coprocessor register window (`ASC_CPU_CONTROL` at `0x44`).
+const ASC_MMIO_SIZE: usize = 0x1000;
+
+/// Coherent DMA buffer implementing `rtkit::Buffer` for RTKit system endpoints
+/// (crashlog, syslog, oslog, ioreport).
+pub struct DcpRtkitBuf {
+    dev_raw: *mut c_void,
+    cpu_ptr: *mut u8,
+    dva: u64,
+    size: usize,
+}
+
+// SAFETY: `DcpRtkitBuf` owns a unique coherent DMA allocation freed on Drop.
+unsafe impl Send for DcpRtkitBuf {}
+
+impl rtkit::Buffer for DcpRtkitBuf {
+    fn iova(&self) -> Result<usize> {
+        Ok(self.dva as usize)
+    }
+
+    fn buf(&mut self) -> Result<IoSysMap<'_, Region>> {
+        let region = Region::ptr_try_from_raw_parts_mut(self.cpu_ptr, self.size)?;
+        // SAFETY: `cpu_ptr` is a valid coherent DMA mapping of `self.size` bytes.
+        Ok(IoSysMap::Sys(unsafe { SysMem::new(region) }))
+    }
+}
+
+impl Drop for DcpRtkitBuf {
+    fn drop(&mut self) {
+        if !self.cpu_ptr.is_null() && self.size > 0 {
+            // SAFETY: frees the matching coherent DMA buffer allocated via `dma_alloc`.
+            unsafe {
+                shim::appledrm_subsys_dma_free(self.dev_raw, self.size, self.cpu_ptr, self.dva);
+            }
+        }
+    }
+}
+
+/// RTKit callback adapter binding `apple_rtkit` to one [`DcpEngine`].
+pub struct DcpRtkitOps;
+
+#[vtable]
+impl rtkit::Operations for DcpRtkitOps {
+    const QUIRKS: rtkit::Quirks = rtkit::Quirks::OSLOG_ACK;
+    type Data = Arc<DcpEngine>;
+    type Buffer = DcpRtkitBuf;
+
+    fn crashed(data: ArcBorrow<'_, DcpEngine>, _crashlog: Option<&[u8]>) {
+        pr_err!("appledrm: engine {} ({}) RTKit crashed!\n", data.id.0, data.cfg.name);
+        data.lifecycle.lock().mark_crashed();
+    }
+
+    fn recv_message(data: ArcBorrow<'_, DcpEngine>, endpoint: u8, message: u64) {
+        data.dispatch_rtkit_message(endpoint, message);
+    }
+
+    fn shmem_alloc(data: ArcBorrow<'_, DcpEngine>, size: usize) -> Result<DcpRtkitBuf> {
+        let mut dva = 0u64;
+        // SAFETY: `data.dev_raw` is valid for the lifetime of `DcpEngine`.
+        let cpu_ptr = unsafe { shim::appledrm_subsys_dma_alloc(data.dev_raw, size, &mut dva) };
+        if cpu_ptr.is_null() {
+            return Err(ENOMEM);
+        }
+        Ok(DcpRtkitBuf {
+            dev_raw: data.dev_raw,
+            cpu_ptr,
+            dva,
+            size,
+        })
+    }
+}
+
+/// Thin bridge giving `AfkEndpoint` and `IomfbCore` access to `DcpEngine`
+/// without cyclic ownership loops.
+struct EngineTransportBridge {
+    engine_id: EngineId,
+    dev_raw: *mut c_void,
+    piodma_raw: *mut c_void,
+    bw_scratch: Option<(u64, u32)>,
+    clk_hz: u64,
+    rtkit_ptr: core::sync::atomic::AtomicPtr<c_void>,
+}
+
+// SAFETY: `dev_raw` and `piodma_raw` remain valid while the owning `DcpEngine`
+// platform device is bound; `rtkit_ptr` is cleared before `RtKit` drops.
+unsafe impl Send for EngineTransportBridge {}
+unsafe impl Sync for EngineTransportBridge {}
+
+impl EngineTransportBridge {
+    fn send_rtkit(&self, ep: u8, msg: u64) -> Result<()> {
+        let ptr = self.rtkit_ptr.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return Err(ENODEV);
+        }
+        // SAFETY: `ptr` points to the pinned `rtkit::RtKit<DcpRtkitOps>` while engine is alive.
+        let rtk = unsafe { &*(ptr as *const rtkit::RtKit<DcpRtkitOps>) };
+        rtk.send_message_shared(ep, msg, false)
+    }
+}
+
+impl RtkitTx for EngineTransportBridge {
+    fn send(&self, ep: u8, msg: u64) -> Result<()> {
+        self.send_rtkit(ep, msg)
+    }
+
+    fn alloc_ring(&self, size: usize) -> Result<AfkRingBuffer> {
+        let mut dva = 0u64;
+        // SAFETY: `self.dev_raw` is a valid bound platform `struct device *`.
+        let cpu_ptr = unsafe { shim::appledrm_subsys_dma_alloc(self.dev_raw, size, &mut dva) };
+        if cpu_ptr.is_null() {
+            return Err(ENOMEM);
+        }
+        Ok(AfkRingBuffer {
+            cpu_ptr,
+            iova: dva,
+            size,
+            dev_raw: self.dev_raw,
+        })
+    }
+
+    fn free_ring(&self, buf: AfkRingBuffer) {
+        if !buf.cpu_ptr.is_null() && buf.size > 0 {
+            // SAFETY: frees coherent DMA buffer allocated by `alloc_ring`.
+            unsafe {
+                shim::appledrm_subsys_dma_free(buf.dev_raw, buf.size, buf.cpu_ptr, buf.iova);
+            }
+        }
+    }
+}
+
+impl IomfbHostOps for EngineTransportBridge {
+    fn rtkit_send(&self, ep: u8, msg: u64) -> Result<()> {
+        self.send_rtkit(ep, msg)
+    }
+
+    fn dma_alloc_dcp(&self, size: usize) -> Result<(*mut u8, u64)> {
+        let mut dva = 0u64;
+        // SAFETY: `self.dev_raw` is a valid bound platform `struct device *`.
+        let cpu = unsafe { shim::appledrm_subsys_dma_alloc(self.dev_raw, size, &mut dva) };
+        if cpu.is_null() {
+            Err(ENOMEM)
+        } else {
+            Ok((cpu, dva))
+        }
+    }
+
+    fn dma_free_dcp(&self, cpu_ptr: *mut u8, dva: u64, size: usize) {
+        // SAFETY: frees coherent DMA buffer allocated by `dma_alloc_dcp`.
+        unsafe { shim::appledrm_subsys_dma_free(self.dev_raw, size, cpu_ptr, dva) };
+    }
+
+    fn dma_map_reg(&self, paddr: u64, size: usize) -> Result<u64> {
+        let mut dva = 0u64;
+        // SAFETY: `self.dev_raw` is a valid bound platform `struct device *`.
+        let ret = unsafe { shim::appledrm_subsys_dma_map_reg(self.dev_raw, paddr, size, &mut dva) };
+        if ret < 0 {
+            Err(Error::from_errno(ret))
+        } else {
+            Ok(dva)
+        }
+    }
+
+    fn dma_unmap_reg(&self, dva: u64, size: usize) {
+        // SAFETY: unmaps a register window previously mapped via `dma_map_reg`.
+        unsafe { shim::appledrm_subsys_dma_unmap_reg(self.dev_raw, dva, size) };
+    }
+
+    fn piodma_map(&self, dva: u64, size: usize) -> Result<u64> {
+        let mut iova = 0u64;
+        // SAFETY: `piodma_raw` (optional) and `dev_raw` are valid device pointers.
+        let ret = unsafe {
+            shim::appledrm_subsys_piodma_map(self.piodma_raw, self.dev_raw, dva, size, &mut iova)
+        };
+        if ret < 0 {
+            Err(Error::from_errno(ret))
+        } else {
+            Ok(iova)
+        }
+    }
+
+    fn piodma_unmap(&self, dva: u64, size: usize) {
+        // SAFETY: unmaps a buffer previously mapped via `piodma_map`.
+        unsafe { shim::appledrm_subsys_piodma_unmap(self.piodma_raw, dva, size) };
+    }
+
+    fn bw_scratch_paddr(&self) -> Option<(u64, u32)> {
+        self.bw_scratch
+    }
+
+    fn display_clock_hz(&self) -> u64 {
+        self.clk_hz
+    }
+
+    fn read_dt_prop(&self, name: &str, out: &mut [u8]) -> Result<usize> {
+        let mut cname = [0u8; 65];
+        let n = name.len().min(64);
+        cname[..n].copy_from_slice(&name.as_bytes()[..n]);
+        cname[n] = 0;
+        // SAFETY: `cname` is NUL-terminated and `out` is writable for `out.len()` bytes.
+        let ret = unsafe {
+            shim::appledrm_subsys_of_read_prop(
+                self.dev_raw,
+                cname.as_ptr().cast(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        if ret < 0 {
+            Err(Error::from_errno(ret))
+        } else {
+            Ok(ret as usize)
+        }
+    }
+
+    fn cntvct_ticks(&self) -> u64 {
+        // SAFETY: reads ARM64 CNTVCT_EL0 arch counter.
+        unsafe { shim::appledrm_subsys_cntvct() }
+    }
+
+    fn on_hotplug(&self, connected: bool) {
+        coordinator::notify_engine_hotplug(self.engine_id, connected);
+    }
+
+    fn on_swap_complete(&self, swap_id: u32, hw_ts_ticks: u64) {
+        coordinator::notify_engine_swap_complete(self.engine_id, swap_id, hw_ts_ticks);
+    }
+}
+
+/// Complete Layer-1 DCP display coprocessor engine instance.
+#[pin_data(PinnedDrop)]
+pub struct DcpEngine {
+    /// Stable fabric engine ID (maps 1:1 to DRM CRTC index).
+    pub id: EngineId,
+    /// Declarative per-SoC / per-engine hardware configuration.
+    pub cfg: &'static ChipConfig,
+    /// Bound `struct device *` for DMA/OF/PM shims.
+    dev_raw: *mut c_void,
+    /// Power domain & PMP report handles.
+    pm: PmHandles,
+    /// Coprocessor ASC MMIO base pointer (`ASC_CPU_CONTROL` at `+0x44`).
+    asc_mmio_raw: *mut c_void,
+    /// Shared transport bridge used by `AfkEndpoint`s and `IomfbCore`.
+    bridge: Arc<EngineTransportBridge>,
+    /// IOMFB protocol core (`0x37`).
+    pub iomfb: Arc<IomfbCore>,
+    /// DPTX service handler (`0x2a` or `0x2c`, if external engine).
+    pub dptx: Option<Arc<DptxService>>,
+    /// System endpoint handler (`0x20`).
+    pub system_ep: Arc<SystemEndpointHandler>,
+    /// iBoot endpoint handler (`0x23`).
+    pub iboot_ep: Arc<IbootEndpointHandler>,
+    /// EDID / DPAV service handler (`0x24`).
+    pub dpavserv: Arc<DpavServHandler>,
+    /// Audio / CEC service handler (`0x29`).
+    pub av: Option<Arc<AvServiceHandler>>,
+    /// All active AFK endpoints indexed by `(ep_num, Arc<AfkEndpoint>)`.
+    afk_eps: KVec<(u8, Arc<AfkEndpoint>)>,
+    /// Protected RTKit client handle.
+    #[pin]
+    rtkit: Mutex<Option<Pin<KBox<rtkit::RtKit<DcpRtkitOps>>>>>,
+    /// Engine power & boot lifecycle FSM.
+    #[pin]
+    lifecycle: Mutex<EngineLifecycle>,
+    /// Whether this engine has completed initial IOMFB startup.
+    started: AtomicBool,
+}
+
+// SAFETY: raw device/MMIO pointers belong exclusively to this bound platform
+// device and are synchronized via `rtkit` / `lifecycle` mutexes.
+unsafe impl Send for DcpEngine {}
+unsafe impl Sync for DcpEngine {}
+
+impl DcpEngine {
+    /// Returns whether this engine was already lit by iBoot at kernel probe.
+    pub fn was_iboot_active(&self) -> bool {
+        self.lifecycle.lock().was_iboot_active()
+    }
+
+    /// Returns current lifecycle state (`ColdOff`, `Booting`, `Running`, `Parked`, `Crashed`).
+    pub fn state(&self) -> EngineState {
+        self.lifecycle.lock().state()
+    }
+
+    /// Finds the AFK endpoint registered for `ep`.
+    pub fn afk_endpoint(&self, ep: u8) -> Option<&Arc<AfkEndpoint>> {
+        self.afk_eps.iter().find(|(num, _)| *num == ep).map(|(_, e)| e)
+    }
+
+    /// Dispatches an incoming 64-bit RTKit message to `IomfbCore` or the matching `AfkEndpoint`.
+    pub fn dispatch_rtkit_message(&self, endpoint: u8, message: u64) {
+        if endpoint == IOMFB_ENDPOINT {
+            if let Err(e) = self.iomfb.handle_rtkit_msg(message) {
+                pr_warn!(
+                    "appledrm: engine {} IOMFB msg err {:?} (raw={:#x})\n",
+                    self.id.0,
+                    e,
+                    message
+                );
+            }
+            return;
+        }
+        if let Some(afk) = self.afk_endpoint(endpoint) {
+            if let Err(e) = afk.handle_rtkit_msg(message) {
+                pr_warn!(
+                    "appledrm: engine {} AFK ep {:#x} err {:?}\n",
+                    self.id.0,
+                    endpoint,
+                    e
+                );
+            }
+        }
+    }
+
+    /// Wakes the engine from `ColdOff` / `Parked`, starts RTKit endpoints, and
+    /// runs IOMFB startup if not already running.
+    pub fn wake_and_boot(&self) -> Result<()> {
+        {
+            let mut lc = self.lifecycle.lock();
+            if lc.state() == EngineState::Running {
+                return Ok(());
+            }
+            lc.wake(self)?;
+        }
+
+        // 26.6 / 27.3 starts IOMFB transport BEFORE constructing the AFK/HDMI
+        // endpoint graph, and binds shared memory (`SET_SHMEM`) once endpoints are up.
+        {
+            let mut rtk_guard = self.rtkit.lock();
+            if let Some(rtk) = (*rtk_guard).as_mut() {
+                if rtk.has_endpoint(IOMFB_ENDPOINT) {
+                    let _ = rtk.as_mut().start_endpoint(IOMFB_ENDPOINT);
+                }
+                for (ep, _) in self.afk_eps.iter() {
+                    if rtk.has_endpoint(*ep) {
+                        let _ = rtk.as_mut().start_endpoint(*ep);
+                    }
+                }
+            }
+        }
+
+        for (_, afk) in self.afk_eps.iter() {
+            let _ = afk.start();
+        }
+        self.iomfb.start_shmem()?;
+
+        if !self.started.swap(true, Ordering::AcqRel) {
+            let _ = self.iomfb.run_startup();
+        }
+
+        self.lifecycle.lock().mark_running();
+        Ok(())
+    }
+
+    /// Attaches a physical output port's DPTX PHY and sends `connect_port` on
+    /// `dcpdptx-port-epic`.
+    pub fn attach_dptx_phy(&self, phy: Arc<dyn DptxPhyOps>) -> Result<()> {
+        let Some(dptx) = self.dptx.as_ref() else {
+            return Ok(());
+        };
+        let (core, atc) = phy.dptx_target();
+        dptx.attach_phy(phy);
+        if let Some(ep) = self.afk_endpoint(self.cfg.dptx_endpoint) {
+            if dptx.is_announced() {
+                let _ = dptx.connect_port(ep, core, atc, 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Detaches any currently attached physical port PHY and releases DPTX link.
+    pub fn detach_dptx_phy(&self) {
+        if let Some(dptx) = self.dptx.as_ref() {
+            if let Some(ep) = self.afk_endpoint(self.cfg.dptx_endpoint) {
+                let _ = dptx.disconnect_port(ep);
+            }
+            dptx.detach_phy();
+        }
+    }
+
+    /// Retires an idle engine when no port is routed to it (`supports_retirement`).
+    pub fn retire_if_idle(&self) {
+        if !self.cfg.supports_retirement {
+            return;
+        }
+        for (_, afk) in self.afk_eps.iter() {
+            let _ = afk.shutdown();
+        }
+        let mut lc = self.lifecycle.lock();
+        let _ = lc.sleep(self, true);
+    }
+
+    /// Programs display mode & enables display power on this engine.
+    pub fn enable_output(&self, sel: ModeSelection) -> Result<()> {
+        self.wake_and_boot()?;
+        self.iomfb.set_mode(sel)?;
+        self.iomfb.set_power_state(true, PowerTransition::None)
+    }
+
+    /// Aborts swaps and powers off display output.
+    pub fn disable_output(&self) {
+        let _ = self.iomfb.abort_swaps();
+        let _ = self.iomfb.set_power_state(false, PowerTransition::DisplayOff);
+    }
+
+    /// Submits an atomic multi-plane swap frame to firmware.
+    pub fn submit_swap(&self, sub: &SwapSubmission) -> Result<u32> {
+        self.iomfb.submit_swap(sub)
+    }
+}
+
+impl LifecycleOps for DcpEngine {
+    fn power_fe(&self, on: bool) -> Result<()> {
+        // SAFETY: `pm.fe_dev` is an optional attached PM domain device.
+        let ret = unsafe { shim::appledrm_subsys_pm_power(self.pm.fe_dev, on) };
+        if ret < 0 {
+            Err(Error::from_errno(ret))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn power_cpu(&self, on: bool) -> Result<()> {
+        if self.cfg.power_model != PowerModel::DirectPmgrCpu {
+            return Ok(());
+        }
+        // SAFETY: `pm.cpu_dev` is only populated when `PowerModel::DirectPmgrCpu`.
+        let ret = unsafe { shim::appledrm_subsys_pm_power(self.pm.cpu_dev, on) };
+        if ret < 0 {
+            Err(Error::from_errno(ret))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn pmp_report(&self, active: bool) -> Result<()> {
+        // SAFETY: `pm.pmp_dev` is an optional devm-managed PMP report owner.
+        let ret = unsafe { shim::appledrm_subsys_pmp_set(self.pm.pmp_dev, active) };
+        if ret < 0 {
+            Err(Error::from_errno(ret))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_asc_cpu_run(&self, run: bool) -> Result<()> {
+        if self.asc_mmio_raw.is_null() {
+            return Ok(());
+        }
+        // SAFETY: `asc_mmio_raw` is our ioremap'd `coproc` ASC register base;
+        // `ASC_CPU_CONTROL` lives at offset `0x44`, bit 4 = `CPU_RUN`.
+        unsafe {
+            let reg = (self.asc_mmio_raw as *mut u8).add(0x44).cast::<u32>();
+            let cur = ptr::read_volatile(reg);
+            let next = if run { cur | (1 << 4) } else { cur & !(1 << 4) };
+            ptr::write_volatile(reg, next);
+        }
+        Ok(())
+    }
+
+    fn is_asc_running(&self) -> bool {
+        if self.asc_mmio_raw.is_null() {
+            return false;
+        }
+        // SAFETY: reads `ASC_CPU_CONTROL` at offset `0x44`.
+        unsafe {
+            let reg = (self.asc_mmio_raw as *const u8).add(0x44).cast::<u32>();
+            (ptr::read_volatile(reg) & (1 << 4)) != 0
+        }
+    }
+
+    fn rtkit_wake(&self, from_parked: bool) -> Result<()> {
+        let mut guard = self.rtkit.lock();
+        let rtk = (*guard).as_mut().ok_or(ENODEV)?;
+        if from_parked {
+            rtk.as_mut().prepare_retained_resume()?;
+            rtk.as_mut().boot_retained()
+        } else {
+            rtk.as_mut().boot()
+        }
+    }
+
+    fn rtkit_sleep(&self, retain: bool) -> Result<()> {
+        let mut guard = self.rtkit.lock();
+        let Some(rtk) = (*guard).as_mut() else {
+            return Ok(());
+        };
+        if retain {
+            rtk.as_mut().suspend_retained()
+        } else {
+            rtk.as_mut().quiesce()
+        }
+    }
+
+    fn second_host_power(&self, _on: bool) -> Result<()> {
+        // Stage-4 hook: secondary protected-host EP 0x30 power transition (`K114s` OLED).
+        Ok(())
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for DcpEngine {
+    fn drop(self: Pin<&mut Self>) {
+        self.bridge.rtkit_ptr.store(ptr::null_mut(), Ordering::Release);
+        *self.rtkit.lock() = None;
+    }
+}
+
+// =========================================================================
+// Platform driver binding all M4+ / M5+ DCP & DCPEXT compatibles
+// =========================================================================
+
+kernel::of_device_table!(
+    DCP_ENGINE_OF_TABLE,
+    <DcpEngineDriver as platform::Driver>::IdInfo,
+    [
+        (of::DeviceId::new(c_str!("apple,t8132-dcp")), &ChipConfig::T8132_EXT),
+        (of::DeviceId::new(c_str!("apple,t8132-dcpext")), &ChipConfig::T8132_EXT),
+        (of::DeviceId::new(c_str!("apple,t8132-dcp-panel")), &ChipConfig::T8132_PANEL),
+        (of::DeviceId::new(c_str!("apple,t6040-dcp")), &ChipConfig::T6040_PANEL),
+        (of::DeviceId::new(c_str!("apple,t6040-dcpext")), &ChipConfig::T6040_EXT),
+        (of::DeviceId::new(c_str!("apple,t6041-dcp")), &ChipConfig::T6041_PANEL),
+        (of::DeviceId::new(c_str!("apple,t6041-dcpext")), &ChipConfig::T6041_EXT),
+        (of::DeviceId::new(c_str!("apple,t8142-dcp")), &ChipConfig::T8142_PANEL),
+        (of::DeviceId::new(c_str!("apple,t8142-dcpext")), &ChipConfig::T8142_EXT),
+        (of::DeviceId::new(c_str!("apple,t6050-dcp")), &ChipConfig::T6050_OLED),
+        (of::DeviceId::new(c_str!("apple,t6050-dcpext")), &ChipConfig::T6050_EXT),
+    ]
+);
+
+/// Platform driver registering each probed DCP / DCPEXT coprocessor with [`DisplayFabric`].
+pub struct DcpEngineDriver {
+    engine: Arc<DcpEngine>,
+}
+
+// SAFETY: `DcpEngine` is `Send + Sync`.
+unsafe impl Send for DcpEngineDriver {}
+
+impl platform::Driver for DcpEngineDriver {
+    type IdInfo = &'static ChipConfig;
+    type Data<'bound> = DcpEngineDriver;
+
+    const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&DCP_ENGINE_OF_TABLE);
+
+    fn probe<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        info: Option<&'bound Self::IdInfo>,
+    ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        let cfg = *info.ok_or(ENODEV)?;
+        // SAFETY: `pdev` is a valid platform device during probe.
+        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<42>())? };
+
+        let dev_raw = pdev.as_ref().as_raw().cast::<c_void>();
+        // SAFETY: `dev_raw` is valid for probe.
+        let piodma_raw = unsafe { shim::appledrm_subsys_get_piodma_dev(dev_raw) };
+
+        let mut pm = PmHandles::default();
+        let allow_cpu = cfg.power_model == PowerModel::DirectPmgrCpu;
+        // SAFETY: `dev_raw` is valid; attaches `fe` (and `cpu` only if `DirectPmgrCpu`) + PMP.
+        let _ = unsafe { shim::appledrm_subsys_pm_attach(dev_raw, allow_cpu, &mut pm) };
+
+        let mut bw_paddr = 0u64;
+        let mut bw_size = 0u32;
+        let mut bw_db_bit = 0u32;
+        // SAFETY: reads optional `apple,bw-scratch` DT phandle (3-cell or 0-cell).
+        let bw_scratch = if unsafe {
+            shim::appledrm_subsys_of_get_bw_scratch(
+                dev_raw,
+                &mut bw_paddr,
+                &mut bw_size,
+                &mut bw_db_bit,
+            )
+        } == 0
+        {
+            Some((bw_paddr, bw_db_bit))
+        } else {
+            None
+        };
+        // SAFETY: reads optional display clock rate.
+        let clk_hz = unsafe { shim::appledrm_subsys_clk_get_rate(dev_raw) };
+
+        // Collect all DT display MMIO windows (`reg` index 1..N) into `MemTable` allowlist.
+        let mut disp_regs = KVec::new();
+        for idx in 1u32..8u32 {
+            if let Some(res) = pdev.resource_by_index(idx) {
+                let start = res.start() as u64;
+                let size = res.size() as u64;
+                if size > 0 {
+                    let _ = disp_regs.push(
+                        PhysRange {
+                            start,
+                            end: start.saturating_add(size - 1),
+                        },
+                        GFP_KERNEL,
+                    );
+                }
+            }
+        }
+
+        // Map `coproc` (reg 0) to inspect whether iBoot left ASC running and
+        // to control `ASC_CPU_CONTROL` during cold-boot / retirement.
+        // SAFETY: `dev_raw` is a valid platform device during probe.
+        let asc_mmio_raw = unsafe { shim::appledrm_subsys_ioremap_res0(dev_raw) };
+        let iboot_active = if !asc_mmio_raw.is_null() {
+            // SAFETY: reads `ASC_CPU_CONTROL` at `+0x44` inside `coproc` MMIO window.
+            unsafe { (ptr::read_volatile((asc_mmio_raw as *const u8).add(0x44).cast::<u32>()) & (1 << 4)) != 0 }
+        } else {
+            false
+        };
+
+        let engine_id = coordinator::alloc_engine_id();
+        let bridge = Arc::new(
+            EngineTransportBridge {
+                engine_id,
+                dev_raw,
+                piodma_raw,
+                bw_scratch,
+                clk_hz,
+                rtkit_ptr: core::sync::atomic::AtomicPtr::new(ptr::null_mut()),
+            },
+            GFP_KERNEL,
+        )?;
+
+        let iomfb = IomfbCore::new(cfg, bridge.clone(), &disp_regs)?;
+        let system_ep = Arc::new(SystemEndpointHandler::new(), GFP_KERNEL)?;
+        let iboot_ep = Arc::new(IbootEndpointHandler::new(), GFP_KERNEL)?;
+        let dpavserv = Arc::new(DpavServHandler::new(), GFP_KERNEL)?;
+        let dptx = if cfg.num_dptx_ports > 0 {
+            Some(DptxService::new(cfg.hpd_reply_always_one)?)
+        } else {
+            None
+        };
+        let av = cfg
+            .audio_cmds
+            .map(|cmds| Arc::new(AvServiceHandler::new(cmds), GFP_KERNEL))
+            .transpose()?;
+
+        let mut afk_eps = KVec::new();
+        afk_eps.push(
+            (
+                SYSTEM_ENDPOINT,
+                AfkEndpoint::new(
+                    SYSTEM_ENDPOINT,
+                    cfg.drain_compact_fragments,
+                    bridge.clone(),
+                    system_ep.clone(),
+                )?,
+            ),
+            GFP_KERNEL,
+        )?;
+        afk_eps.push(
+            (
+                DISP0_ENDPOINT,
+                AfkEndpoint::new(
+                    DISP0_ENDPOINT,
+                    cfg.drain_compact_fragments,
+                    bridge.clone(),
+                    iboot_ep.clone(),
+                )?,
+            ),
+            GFP_KERNEL,
+        )?;
+        afk_eps.push(
+            (
+                DPAVSERV_ENDPOINT,
+                AfkEndpoint::new(
+                    DPAVSERV_ENDPOINT,
+                    cfg.drain_compact_fragments,
+                    bridge.clone(),
+                    dpavserv.clone(),
+                )?,
+            ),
+            GFP_KERNEL,
+        )?;
+        if let Some(av_h) = av.as_ref() {
+            afk_eps.push(
+                (
+                    AV_ENDPOINT,
+                    AfkEndpoint::new(
+                        AV_ENDPOINT,
+                        cfg.drain_compact_fragments,
+                        bridge.clone(),
+                        av_h.clone(),
+                    )?,
+                ),
+                GFP_KERNEL,
+            )?;
+        }
+        if let Some(dptx_h) = dptx.as_ref() {
+            afk_eps.push(
+                (
+                    cfg.dptx_endpoint,
+                    AfkEndpoint::new(
+                        cfg.dptx_endpoint,
+                        cfg.drain_compact_fragments,
+                        bridge.clone(),
+                        dptx_h.clone(),
+                    )?,
+                ),
+                GFP_KERNEL,
+            )?;
+        }
+        let aux = Arc::new(AuxEndpointHandler, GFP_KERNEL)?;
+        for &aux_ep in &[
+            DPDEV_ENDPOINT,
+            EPIC25_ENDPOINT,
+            DPAVCTRL_ENDPOINT,
+            DPSAC_ENDPOINT,
+            REMOTEALLOC_ENDPOINT,
+            EXPERT_ENDPOINT,
+        ] {
+            if aux_ep != cfg.dptx_endpoint {
+                afk_eps.push(
+                    (
+                        aux_ep,
+                        AfkEndpoint::new(
+                            aux_ep,
+                            cfg.drain_compact_fragments,
+                            bridge.clone(),
+                            aux.clone(),
+                        )?,
+                    ),
+                    GFP_KERNEL,
+                )?;
+            }
+        }
+
+        let bridge_for_rtk = bridge.clone();
+        let engine = Arc::pin_init(
+            try_pin_init!(DcpEngine {
+                id: engine_id,
+                cfg,
+                dev_raw,
+                pm,
+                asc_mmio_raw,
+                bridge,
+                iomfb,
+                dptx,
+                system_ep,
+                iboot_ep,
+                dpavserv,
+                av,
+                afk_eps,
+                rtkit <- kernel::new_mutex!(None, "dcp_rtkit"),
+                lifecycle <- kernel::new_mutex!(
+                    EngineLifecycle::new(cfg.power_model, iboot_active),
+                    "dcp_lifecycle"
+                ),
+                started: AtomicBool::new(false),
+            }),
+            GFP_KERNEL,
+        )?;
+
+        let rtk = KBox::pin(
+            rtkit::RtKit::<DcpRtkitOps>::new(pdev.as_ref(), None, 0, engine.clone())?,
+            GFP_KERNEL,
+        )?;
+        let rtk_raw = (&*rtk as *const rtkit::RtKit<DcpRtkitOps>) as *mut c_void;
+        *engine.rtkit.lock() = Some(rtk);
+        bridge_for_rtk.rtkit_ptr.store(rtk_raw, Ordering::Release);
+
+        pr_info!(
+            "appledrm: probed Layer-1 engine {} ({}, abi={:?}, power={:?}, planes={})\n",
+            engine.id.0,
+            cfg.name,
+            cfg.iomfb_abi,
+            cfg.power_model,
+            cfg.plane_caps.max_planes
+        );
+
+        coordinator::register_engine(engine.clone())?;
+        Ok(DcpEngineDriver { engine })
+    }
+}
+
+impl Drop for DcpEngineDriver {
+    fn drop(&mut self) {
+        coordinator::unregister_engine(self.engine.id);
+    }
+}

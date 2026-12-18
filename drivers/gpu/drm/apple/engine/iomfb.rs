@@ -1,0 +1,1312 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) The Gravity Linux Contributors
+
+//! Clean Rust IOMFB RPC engine for M4 (`26.6.2`) and M5 (`27.3.0`) firmware.
+//!
+//! Directly owns:
+//! - 1 MiB coherent shmem region + 6 [`ChannelStack`]s (`CB`, `CMD`, `ASYNC`, `OOB*`)
+//! - Zero-trust [`MemTable`] (DART/PIODMA allocations + DT display-register allowlist)
+//! - [`SwapTracker`] + direct 24 MHz hardware-timestamp swap-complete notification
+//! - Firmware-advertised [`ParsedTimingMode`], [`ParsedColorMode`], [`ParsedDisplayAttrs`]
+//! - Both M4 (`26.6.2`) and M5 (`27.3.0`) outbound RPC sequences and `Dxxx`
+//!   callback dispatch tables selected strictly via [`IomfbAbi`] (zero `#ifdef`,
+//!   zero chip-identity checks).
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use kernel::prelude::*;
+use kernel::sync::{Arc, CondVar, Mutex};
+
+use crate::common::mem::{MemEntryKind, MemTable, PhysRange, IOMMU_PAGE_SIZE};
+use crate::common::parser::parse_refresh_intervals;
+use crate::common::swap::SwapTracker;
+use crate::config::{BacklightModel, ChipConfig, IomfbAbi};
+use crate::engine::os_parser::{
+    parse_color_elements, parse_display_attributes, parse_timing_elements, ParsedColorMode,
+    ParsedDisplayAttrs, ParsedTimingMode,
+};
+use crate::hw::m4;
+use crate::hw::m5;
+use crate::hw::wire_common::{
+    AbortSwapsReqV26, AllocateBufferReq, AllocateBufferResp, BoolArgV26, GetUintPropResp,
+    MapBufReq, MapBufRespV26, MapRegReqModern, MapRegRespModern, ObjPropIntReq, PropChunkReq,
+    PropEndReq, ReadEdtDataReq, ReadEdtDataRespV26, RectWire, RtBandwidthCompact,
+    RtBandwidthLegacy, SetDigitalOutModeReq, SetFrameSyncPropsReqV26, SetMatrixReq, SurfaceModern,
+    SwapCompleteIntentV26, SwapCompleteV26, SwapStartReqV26, UnmapPiodmaReqV26, SWAP_SURFACES,
+};
+use crate::iface::{ModeSelection, PowerTransition, Rect, RefreshIntervals};
+use crate::iomfb_rpc::{
+    const_cb_false, const_cb_nop, const_cb_true, const_cb_zero, dispatch_rx_callback,
+    prepare_tx_packet, raw_cb, resolve_rx_ack, shmem_as_mut_slice, shmem_as_slice, CallbackAction,
+    CallbackEntry, ChannelStack, ContextId, IomfbRtkitMsg, SHMEM_SIZE,
+};
+use crate::transport::endpoints::IOMFB as IOMFB_ENDPOINT;
+use crate::wire::{IomfbMethod, Le32, Le64, WireRead, WireWrite};
+
+/// Host-side DMA, PIODMA, DT, clock, and KMS event hooks implemented by [`DcpEngine`].
+pub trait IomfbHostOps: Send + Sync {
+    /// Sends a 64-bit RTKit message on `IOMFB_ENDPOINT` (`0x37`).
+    fn rtkit_send(&self, ep: u8, msg: u64) -> Result<()>;
+    /// Allocates a coherent DMA buffer mapped into `dcp_dart`, returning `(cpu_ptr, dva)`.
+    fn dma_alloc_dcp(&self, size: usize) -> Result<(*mut u8, u64)>;
+    /// Frees a coherent DMA buffer allocated by `dma_alloc_dcp`.
+    fn dma_free_dcp(&self, cpu_ptr: *mut u8, dva: u64, size: usize);
+    /// Maps a validated physical register window into `dcp_dart`, returning `dva`.
+    fn dma_map_reg(&self, paddr: u64, size: usize) -> Result<u64>;
+    /// Unmaps a previously mapped physical register window from `dcp_dart`.
+    fn dma_unmap_reg(&self, dva: u64, size: usize);
+    /// Maps a DMA buffer (identified by `dva` and `size`) into the PIODMA IOMMU domain.
+    fn piodma_map(&self, dva: u64, size: usize) -> Result<u64>;
+    /// Unmaps a buffer from the PIODMA IOMMU domain.
+    fn piodma_unmap(&self, dva: u64, size: usize);
+    /// Returns the display bandwidth scratch physical address (if configured in DT).
+    fn bw_scratch_paddr(&self) -> Option<(u64, u32)>;
+    /// Returns the display clock frequency in Hz.
+    fn display_clock_hz(&self) -> u64;
+    /// Reads a named DT / EDT property from the engine's device node into `out`.
+    fn read_dt_prop(&self, name: &str, out: &mut [u8]) -> Result<usize>;
+    /// Reads current monotonic 24 MHz ARM arch timer counter (`CNTVCT_EL0`).
+    fn cntvct_ticks(&self) -> u64;
+    /// Notifies KMS / coordinator of a firmware hotplug state change (`D575`).
+    fn on_hotplug(&self, connected: bool);
+    /// Notifies KMS of a completed atomic swap with its 24 MHz hardware timestamp.
+    fn on_swap_complete(&self, swap_id: u32, hw_ts_ticks: u64);
+}
+
+/// Active multi-plane frame passed from KMS atomic flush to [`IomfbCore::submit_swap`].
+pub struct SwapSubmission {
+    /// Active hardware surfaces (`0..=4`).
+    pub surfaces: [Option<(SurfaceModern, u64, Rect, Rect)>; SWAP_SURFACES],
+    /// Optional brightness update in nits (staged asynchronously by panel controller).
+    pub brightness_nits: Option<u32>,
+    /// Maximum panel nits (used by M5 `LinearNitsWithPlanes` / `OledPanel`).
+    pub max_nits: u32,
+    /// Set true when submitting a blank / clear frame.
+    pub clear: bool,
+}
+
+impl Default for SwapSubmission {
+    fn default() -> Self {
+        Self {
+            surfaces: [None, None, None, None],
+            brightness_nits: None,
+            max_nits: 0,
+            clear: false,
+        }
+    }
+}
+
+/// Coherent DMA allocation record tracked alongside `MemTable` for safe cleanup.
+#[derive(Copy, Clone)]
+struct DmaAllocRecord {
+    cpu_ptr: *mut u8,
+    dva: u64,
+    size: usize,
+}
+
+// SAFETY: `cpu_ptr` is only freed once when its `MemDescId` is released or dropped.
+unsafe impl Send for DmaAllocRecord {}
+
+/// Mutable IOMFB RPC & property state protected by [`IomfbCore::state`].
+struct IomfbState {
+    shmem_cpu: *mut u8,
+    shmem_dva: u64,
+    channels: [ChannelStack; 6],
+    mem: MemTable,
+    dma_ptrs: [Option<DmaAllocRecord>; crate::common::mem::MAX_MAPPINGS],
+    swaps: SwapTracker,
+    /// Chunked property reassembly buffer (`D127`/`D128`/`D129` on M4; `D126`..`D128` on M5).
+    prop_name: [u8; 64],
+    prop_name_len: usize,
+    prop_buf: KVec<u8>,
+    /// Parsed firmware display catalog.
+    timing_modes: KVec<ParsedTimingMode>,
+    color_modes: KVec<ParsedColorMode>,
+    attrs: ParsedDisplayAttrs,
+    refresh_intervals: RefreshIntervals,
+    /// Synchronous outbound call completion slot.
+    ack_seq: u64,
+    last_ack_len: usize,
+    last_ack_buf: [u8; 256],
+    /// Boot handshake completion flag (`D121`/`D120` `boot_1` + `Initialized`).
+    fw_initialized: bool,
+    boot_1_seen: bool,
+    connected: bool,
+    backlight_enabled: bool,
+    power_state: u64,
+    active_mode: Option<ModeSelection>,
+}
+
+// SAFETY: `shmem_cpu` is exclusively accessed while holding `IomfbCore::state`.
+unsafe impl Send for IomfbState {}
+
+/// Temporary callback host adapter allowing `dispatch_rx_callback` to mutate
+/// `IomfbState` while invoking `IomfbHostOps` without lifetime variance issues.
+struct CbHost {
+    cfg: &'static ChipConfig,
+    ops: Arc<dyn IomfbHostOps>,
+    st: *mut IomfbState,
+    deferred_hotplug: Option<bool>,
+    deferred_swap: Option<(u32, u64)>,
+}
+
+impl CbHost {
+    #[inline]
+    fn st(&mut self) -> &mut IomfbState {
+        // SAFETY: `CbHost` only exists while `IomfbCore::state` mutex is held.
+        unsafe { &mut *self.st }
+    }
+}
+
+/// Thread-safe Rust IOMFB protocol core owned by one [`DcpEngine`].
+#[pin_data(PinnedDrop)]
+pub struct IomfbCore {
+    cfg: &'static ChipConfig,
+    ops: Arc<dyn IomfbHostOps>,
+    ready: AtomicBool,
+    connected_flag: AtomicBool,
+    last_swap_id: AtomicU32,
+    last_hw_ts: AtomicU64,
+    #[pin]
+    state: Mutex<IomfbState>,
+    #[pin]
+    ack_wq: CondVar,
+}
+
+impl IomfbCore {
+    /// Creates a new IOMFB core bound to `cfg` and host callbacks `ops`.
+    pub fn new(
+        cfg: &'static ChipConfig,
+        ops: Arc<dyn IomfbHostOps>,
+        disp_regs: &[PhysRange],
+    ) -> Result<Arc<Self>> {
+        let mut mem = MemTable::new();
+        for &r in disp_regs {
+            let _ = mem.push_disp_reg(r);
+        }
+
+        let st = IomfbState {
+            shmem_cpu: core::ptr::null_mut(),
+            shmem_dva: 0,
+            channels: [
+                ChannelStack::new(),
+                ChannelStack::new(),
+                ChannelStack::new(),
+                ChannelStack::new(),
+                ChannelStack::new(),
+                ChannelStack::new(),
+            ],
+            mem,
+            dma_ptrs: [None; crate::common::mem::MAX_MAPPINGS],
+            swaps: SwapTracker::new(),
+            prop_name: [0; 64],
+            prop_name_len: 0,
+            prop_buf: KVec::new(),
+            timing_modes: KVec::new(),
+            color_modes: KVec::new(),
+            attrs: ParsedDisplayAttrs::default(),
+            refresh_intervals: RefreshIntervals::default(),
+            ack_seq: 0,
+            last_ack_len: 0,
+            last_ack_buf: [0; 256],
+            fw_initialized: false,
+            boot_1_seen: false,
+            connected: false,
+            backlight_enabled: false,
+            power_state: 0,
+            active_mode: None,
+        };
+
+        Arc::pin_init(
+            try_pin_init!(Self {
+                cfg,
+                ops,
+                ready: AtomicBool::new(false),
+                connected_flag: AtomicBool::new(false),
+                last_swap_id: AtomicU32::new(0),
+                last_hw_ts: AtomicU64::new(0),
+                state <- kernel::new_mutex!(st, "dcp_iomfb"),
+                ack_wq <- kernel::new_condvar!("dcp_iomfb_wq"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// Allocates the 1 MiB IOMFB shmem window, sends `SET_SHMEM` on EP `0x37`,
+    /// and waits for firmware's `Initialized` message.
+    pub fn start_shmem(&self) -> Result<()> {
+        let dva = {
+            let mut st = self.state.lock();
+            if st.shmem_cpu.is_null() {
+                let (cpu, dva) = self.ops.dma_alloc_dcp(SHMEM_SIZE)?;
+                // SAFETY: newly allocated `SHMEM_SIZE`-byte coherent DMA buffer.
+                unsafe {
+                    core::ptr::write_bytes(cpu, 0, SHMEM_SIZE);
+                }
+                st.shmem_cpu = cpu;
+                st.shmem_dva = dva;
+            }
+            st.fw_initialized = false;
+            st.boot_1_seen = false;
+            st.shmem_dva
+        };
+
+        self.ops
+            .rtkit_send(IOMFB_ENDPOINT, IomfbRtkitMsg::encode_set_shmem(dva))?;
+
+        let mut st = self.state.lock();
+        while !st.fw_initialized {
+            if self.ack_wq.wait_interruptible(&mut st) {
+                return Err(EINTR);
+            }
+            if st.shmem_cpu.is_null() {
+                return Err(ENODEV);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether firmware has finished IOMFB startup (`Initialized`).
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Returns whether firmware reports a connected display sink.
+    #[inline]
+    pub fn is_connected(&self) -> bool {
+        self.connected_flag.load(Ordering::Acquire)
+    }
+
+    /// Returns the most recent 24 MHz hardware swap completion timestamp.
+    #[inline]
+    pub fn last_hw_timestamp(&self) -> u64 {
+        self.last_hw_ts.load(Ordering::Acquire)
+    }
+
+    /// Dispatches one incoming 64-bit RTKit message received on `IOMFB_ENDPOINT` (`0x37`).
+    pub fn handle_rtkit_msg(&self, raw: u64) -> Result<()> {
+        let msg = IomfbRtkitMsg::decode(raw)?;
+        match msg {
+            IomfbRtkitMsg::Initialized => {
+                {
+                    let mut st = self.state.lock();
+                    st.fw_initialized = true;
+                }
+                self.ready.store(true, Ordering::Release);
+                self.ack_wq.notify_all();
+                Ok(())
+            }
+            IomfbRtkitMsg::Rpc {
+                ctx,
+                offset,
+                length,
+                ack,
+            } => {
+                if ack {
+                    self.handle_ack(ctx, offset, length)
+                } else {
+                    self.handle_callback(ctx, offset, length)
+                }
+            }
+        }
+    }
+
+    fn handle_ack(&self, ctx: ContextId, offset: u16, length: u32) -> Result<()> {
+        let mut st = self.state.lock();
+        if st.shmem_cpu.is_null() {
+            return Err(ENODEV);
+        }
+        // SAFETY: `shmem_cpu` is a valid `SHMEM_SIZE`-byte coherent buffer guarded by `self.state`.
+        let shmem = unsafe { shmem_as_slice(st.shmem_cpu) };
+        let (_frame, out) = resolve_rx_ack(
+            self.cfg.rpc_quirks,
+            shmem,
+            &mut st.channels,
+            ctx,
+            offset,
+            length,
+        )?;
+        let copy_len = out.len().min(st.last_ack_buf.len());
+        st.last_ack_buf[..copy_len].copy_from_slice(&out[..copy_len]);
+        st.last_ack_len = copy_len;
+        st.ack_seq = st.ack_seq.wrapping_add(1);
+        drop(st);
+        self.ack_wq.notify_all();
+        Ok(())
+    }
+
+    fn handle_callback(&self, ctx: ContextId, offset: u16, length: u32) -> Result<()> {
+        let table = match self.cfg.iomfb_abi {
+            IomfbAbi::V26_6M4 => CB_M4_V26_6,
+            IomfbAbi::V27_3M5 => CB_M5_V27_3,
+        };
+
+        let (action, hotplug, swap_done) = {
+            let mut st = self.state.lock();
+            if st.shmem_cpu.is_null() {
+                return Err(ENODEV);
+            }
+            let shmem_ptr = st.shmem_cpu;
+            let mut channels = [
+                ChannelStack::new(),
+                ChannelStack::new(),
+                ChannelStack::new(),
+                ChannelStack::new(),
+                ChannelStack::new(),
+                ChannelStack::new(),
+            ];
+            core::mem::swap(&mut channels, &mut st.channels);
+            let mut host = CbHost {
+                cfg: self.cfg,
+                ops: self.ops.clone(),
+                st: &mut *st as *mut IomfbState,
+                deferred_hotplug: None,
+                deferred_swap: None,
+            };
+
+            // SAFETY: `shmem_ptr` is exclusively accessed under `self.state`.
+            let shmem = unsafe { shmem_as_mut_slice(shmem_ptr) };
+            let res = dispatch_rx_callback(
+                &mut host,
+                table,
+                self.cfg.rpc_quirks,
+                shmem,
+                &mut channels,
+                ctx,
+                offset,
+                length,
+            );
+            core::mem::swap(&mut channels, &mut st.channels);
+
+            let action = match res {
+                Ok((_tag, _name, act)) => act,
+                Err(_e) => CallbackAction::AckNow,
+            };
+            (action, host.deferred_hotplug, host.deferred_swap)
+        };
+
+        if action == CallbackAction::AckNow {
+            self.ops
+                .rtkit_send(IOMFB_ENDPOINT, IomfbRtkitMsg::encode_ack(ctx))?;
+        }
+
+        if let Some((swap_id, ts)) = swap_done {
+            self.last_swap_id.store(swap_id, Ordering::Release);
+            if ts != 0 {
+                self.last_hw_ts.store(ts, Ordering::Release);
+            }
+            self.ops.on_swap_complete(swap_id, ts);
+        }
+        if let Some(conn) = hotplug {
+            self.connected_flag.store(conn, Ordering::Release);
+            self.ops.on_hotplug(conn);
+        }
+        Ok(())
+    }
+
+    /// Performs a synchronous outbound typed [`IomfbMethod`] call and waits for ACK.
+    pub fn call<M: IomfbMethod>(&self, oob: bool, req: &M::Req) -> Result<M::Resp> {
+        let mut st = self.state.lock();
+        if st.shmem_cpu.is_null() {
+            return Err(ENODEV);
+        }
+        let shmem_ptr = st.shmem_cpu;
+        let expected_seq = st.ack_seq.wrapping_add(1);
+
+        // SAFETY: `shmem_ptr` is exclusively accessed under `self.state`.
+        let (ctx, offset, len, _depth) = {
+            let shmem = unsafe { shmem_as_mut_slice(shmem_ptr) };
+            prepare_tx_packet::<M>(shmem, &mut st.channels, oob, req)?
+        };
+        drop(st);
+
+        self.ops
+            .rtkit_send(IOMFB_ENDPOINT, IomfbRtkitMsg::encode_msg(ctx, len, offset))?;
+
+        let mut st = self.state.lock();
+        while st.ack_seq != expected_seq {
+            let _ = self.ack_wq.wait_interruptible(&mut st);
+            if st.shmem_cpu.is_null() {
+                return Err(ENODEV);
+            }
+        }
+        let resp_len = core::mem::size_of::<M::Resp>();
+        if resp_len == 0 {
+            M::Resp::read_from_slice(&[])
+        } else if st.last_ack_len >= resp_len {
+            M::Resp::read_from_slice(&st.last_ack_buf[..resp_len])
+        } else {
+            Err(EPROTO)
+        }
+    }
+
+    /// Runs the standard IOMFB startup RPC sequence after `Initialized`.
+    pub fn run_startup(&self) -> Result<()> {
+        match self.cfg.iomfb_abi {
+            IomfbAbi::V26_6M4 => {
+                let _ = self.call::<m4::methods::StartSignal>(false, &())?;
+                let _ = self.call::<m4::methods::SetupVideoLimits>(false, &())?;
+                let _ = self.call::<m4::methods::SetCreateDfb>(false, &BoolArgV26::new(false))?;
+                let _ = self.call::<m4::methods::FirstClientOpen>(false, &())?;
+                let _ = self.call::<m4::methods::FlushSupportsPower>(false, &BoolArgV26::new(true))?;
+                let _ = self.call::<m4::methods::LateInitSignal>(false, &())?;
+            }
+            IomfbAbi::V27_3M5 => {
+                // M5 27.3.0 opens FirstClientOpen BEFORE StartSignal.
+                let _ = self.call::<m5::methods::FirstClientOpen>(false, &())?;
+                let _ = self.call::<m5::methods::StartSignal>(false, &())?;
+                let _ = self.call::<m5::methods::SetupVideoLimits>(false, &())?;
+                let _ = self.call::<m5::methods::SetCreateDfb>(
+                    false,
+                    &m5::wire::BoolArgM5::new(false),
+                )?;
+                let _ = self.call::<m5::methods::FlushSupportsPower>(
+                    false,
+                    &m5::wire::BoolArgM5::new(true),
+                )?;
+                let _ = self.call::<m5::methods::LateInitSignal>(false, &())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies a display power state (`0` = off, `1` = on).
+    pub fn set_power_state(&self, power_on: bool, transition: PowerTransition) -> Result<()> {
+        let state_val = if power_on { 1u64 } else { 0u64 };
+        match self.cfg.iomfb_abi {
+            IomfbAbi::V26_6M4 => {
+                let req = m4::build_power_state_req(state_val, transition);
+                let _ = self.call::<m4::methods::SetPowerState>(false, &req)?;
+            }
+            IomfbAbi::V27_3M5 => {
+                let req = m5::build_power_state_req(state_val, transition);
+                let _ = self.call::<m5::methods::SetPowerState>(false, &req)?;
+            }
+        }
+        self.state.lock().power_state = state_val;
+        Ok(())
+    }
+
+    /// Programs a timing + color mode via `set_digital_out_mode`.
+    pub fn set_mode(&self, sel: ModeSelection) -> Result<()> {
+        if let Some(boot_color) = sel.bootstrap_color_mode_id {
+            let boot_req = SetDigitalOutModeReq {
+                color_mode_id: Le32::new(boot_color),
+                timing_mode_id: Le32::new(sel.timing_mode_id),
+            };
+            match self.cfg.iomfb_abi {
+                IomfbAbi::V26_6M4 => {
+                    let _ = self.call::<m4::methods::SetDigitalOutMode>(false, &boot_req)?;
+                }
+                IomfbAbi::V27_3M5 => {
+                    let _ = self.call::<m5::methods::SetDigitalOutMode>(false, &boot_req)?;
+                }
+            }
+        }
+
+        let req = SetDigitalOutModeReq {
+            color_mode_id: Le32::new(sel.color_mode_id),
+            timing_mode_id: Le32::new(sel.timing_mode_id),
+        };
+        match self.cfg.iomfb_abi {
+            IomfbAbi::V26_6M4 => {
+                let _ = self.call::<m4::methods::SetDigitalOutMode>(false, &req)?;
+            }
+            IomfbAbi::V27_3M5 => {
+                let _ = self.call::<m5::methods::SetDigitalOutMode>(false, &req)?;
+            }
+        }
+        self.state.lock().active_mode = Some(sel);
+        Ok(())
+    }
+
+    /// Uploads a 3x3 color transformation matrix (`IOMFB::set_matrix`).
+    pub fn set_matrix(&self, req: &SetMatrixReq) -> Result<()> {
+        match self.cfg.iomfb_abi {
+            IomfbAbi::V26_6M4 => {
+                let _ = self.call::<m4::methods::SetMatrix>(false, req)?;
+            }
+            IomfbAbi::V27_3M5 => {
+                let _ = self.call::<m5::methods::SetMatrix>(false, req)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Submits a multi-plane atomic swap (`swap_start` + `swap_submit`), returning `swap_id`.
+    pub fn submit_swap(&self, sub: &SwapSubmission) -> Result<u32> {
+        let start_req = SwapStartReqV26::default();
+        let swap_id = match self.cfg.iomfb_abi {
+            IomfbAbi::V26_6M4 => {
+                let resp = self.call::<m4::methods::SwapStart>(false, &start_req)?;
+                resp.swap_id.get()
+            }
+            IomfbAbi::V27_3M5 => {
+                let resp = self.call::<m5::methods::SwapStart>(false, &start_req)?;
+                resp.swap_id.get()
+            }
+        };
+
+        match self.cfg.iomfb_abi {
+            IomfbAbi::V26_6M4 => {
+                // SAFETY: all fields in `SwapSubmitReq` are zero-safe wire primitives.
+                let mut req: m4::wire::SwapSubmitReq = unsafe { core::mem::zeroed() };
+                req.swap.swap_id = Le32::new(swap_id);
+                req.swap.swap_enabled = Le32::new(1);
+                req.swap.has_completion = 1;
+                req.clear = Le32::new(if sub.clear { 1 } else { 0 });
+                req.surf2_null = [1; 6];
+
+                let mut any_surface = false;
+                for i in 0..SWAP_SURFACES {
+                    if let Some((surf, iova, src, dst)) = sub.surfaces[i] {
+                        any_surface = true;
+                        req.surf[i] = surf;
+                        req.surf_iova[i] = Le64::new(iova);
+                        req.surf_null[i] = 0;
+                        req.swap.surf_ids[i] = Le32::new((i as u32) + 1);
+                        req.swap.src_rect[i] = rect_to_wire(src);
+                        req.swap.dst_rect[i] = rect_to_wire(dst);
+                    } else {
+                        req.surf_null[i] = 1;
+                    }
+                }
+                req.swap.presents_surface = if any_surface { 1 } else { 0 };
+                if let Some(nits) = sub.brightness_nits {
+                    if self.cfg.backlight_model == BacklightModel::Binary64Nits {
+                        req.swap.set_brightness(nits);
+                    }
+                }
+                let _ = self.call::<m4::methods::SwapSubmit>(false, &req)?;
+            }
+            IomfbAbi::V27_3M5 => {
+                // SAFETY: all fields in M5 `SwapSubmitReq` are zero-safe wire primitives.
+                let mut req: m5::wire::SwapSubmitReq = unsafe { core::mem::zeroed() };
+                req.swap.swap_id = Le32::new(swap_id);
+                req.swap.swap_enabled = Le32::new(1);
+                req.swap.has_completion = 1;
+                req.clear = Le32::new(if sub.clear { 1 } else { 0 });
+                req.surf2_null = [1; 6];
+
+                let mut any_surface = false;
+                for i in 0..SWAP_SURFACES {
+                    if let Some((surf, iova, src, dst)) = sub.surfaces[i] {
+                        any_surface = true;
+                        req.surf[i] = surf;
+                        req.surf_iova[i] = Le64::new(iova);
+                        req.surf_null[i] = 0;
+                        req.swap.surf_ids[i] = Le32::new((i as u32) + 1);
+                        req.swap.src_rect[i] = rect_to_wire(src);
+                        req.swap.dst_rect[i] = rect_to_wire(dst);
+                    } else {
+                        req.surf_null[i] = 1;
+                    }
+                }
+                req.swap.presents_surface = if any_surface { 1 } else { 0 };
+                if let Some(nits) = sub.brightness_nits {
+                    match self.cfg.backlight_model {
+                        BacklightModel::LinearNitsWithPlanes | BacklightModel::OledPanel => {
+                            req.swap.set_brightness(nits, sub.max_nits);
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = self.call::<m5::methods::SwapSubmit>(false, &req)?;
+            }
+        }
+        Ok(swap_id)
+    }
+
+    /// Aborts any in-flight swaps during CRTC disable or hotplug teardown.
+    pub fn abort_swaps(&self) -> Result<()> {
+        if self.cfg.iomfb_abi == IomfbAbi::V26_6M4 {
+            let req = AbortSwapsReqV26::default();
+            let _ = self.call::<m4::methods::AbortSwaps>(false, &req)?;
+        }
+        Ok(())
+    }
+
+    /// Returns a cloned snapshot of firmware-advertised timing modes.
+    pub fn timing_modes(&self) -> Result<KVec<ParsedTimingMode>> {
+        let st = self.state.lock();
+        let mut out = KVec::with_capacity(st.timing_modes.len(), GFP_KERNEL)?;
+        for m in st.timing_modes.iter() {
+            out.push(m.try_clone()?, GFP_KERNEL)?;
+        }
+        Ok(out)
+    }
+
+    /// Returns a cloned snapshot of firmware-advertised color modes.
+    pub fn color_modes(&self) -> Result<KVec<ParsedColorMode>> {
+        let st = self.state.lock();
+        let mut out = KVec::with_capacity(st.color_modes.len(), GFP_KERNEL)?;
+        for c in st.color_modes.iter() {
+            out.push(*c, GFP_KERNEL)?;
+        }
+        Ok(out)
+    }
+
+    /// Returns parsed physical display attributes.
+    pub fn display_attrs(&self) -> ParsedDisplayAttrs {
+        self.state.lock().attrs
+    }
+
+    /// Returns parsed VRR refresh intervals (in 24 MHz ticks).
+    pub fn refresh_intervals(&self) -> RefreshIntervals {
+        self.state.lock().refresh_intervals
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for IomfbCore {
+    fn drop(self: Pin<&mut Self>) {
+        let mut st = self.state.lock();
+        for i in 0..crate::common::mem::MAX_MAPPINGS {
+            if let Some(rec) = st.dma_ptrs[i].take() {
+                self.ops.dma_free_dcp(rec.cpu_ptr, rec.dva, rec.size);
+            }
+        }
+        if !st.shmem_cpu.is_null() {
+            self.ops
+                .dma_free_dcp(st.shmem_cpu, st.shmem_dva, SHMEM_SIZE);
+            st.shmem_cpu = core::ptr::null_mut();
+            st.shmem_dva = 0;
+        }
+    }
+}
+
+#[inline]
+fn rect_to_wire(r: Rect) -> RectWire {
+    RectWire {
+        x: Le32::new(r.x),
+        y: Le32::new(r.y),
+        w: Le32::new(r.w),
+        h: Le32::new(r.h),
+    }
+}
+
+// =========================================================================
+// Inbound firmware Dxxx callback handlers (shared across M4 & M5 via ABI)
+// =========================================================================
+
+fn cb_rt_bandwidth_m4(
+    host: &mut CbHost,
+    _tag: u16,
+    _raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let mut resp = RtBandwidthLegacy::default();
+    if let Some((paddr, db_bit)) = host.ops.bw_scratch_paddr() {
+        resp.reg_scratch = Le64::new(paddr);
+        resp.doorbell_bit = Le32::new(db_bit);
+    }
+    if raw_out.len() >= core::mem::size_of::<RtBandwidthLegacy>() {
+        resp.write_to_slice(&mut raw_out[..core::mem::size_of::<RtBandwidthLegacy>()])?;
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_rt_bandwidth_m5(
+    host: &mut CbHost,
+    _tag: u16,
+    _raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let mut resp = RtBandwidthCompact::default();
+    if let Some((paddr, db_bit)) = host.ops.bw_scratch_paddr() {
+        resp.scratch = Le64::new(paddr);
+        resp.bit = Le32::new(db_bit);
+    }
+    if raw_out.len() >= core::mem::size_of::<RtBandwidthCompact>() {
+        resp.write_to_slice(&mut raw_out[..core::mem::size_of::<RtBandwidthCompact>()])?;
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_set_frame_sync_v26(
+    _host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    if raw_in.len() >= core::mem::size_of::<SetFrameSyncPropsReqV26>() {
+        let req = SetFrameSyncPropsReqV26::read_from_slice(
+            &raw_in[..core::mem::size_of::<SetFrameSyncPropsReqV26>()],
+        )?;
+        let resp = m4::handle_set_frame_sync_props(req);
+        if raw_out.len() >= core::mem::size_of_val(&resp) {
+            resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;
+        }
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_passthrough_dict_v26(
+    _host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let n = raw_in.len().min(raw_out.len());
+    raw_out[..n].copy_from_slice(&raw_in[..n]);
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_boot_1(
+    host: &mut CbHost,
+    _tag: u16,
+    _raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    host.st().boot_1_seen = true;
+    if let Some(first) = raw_out.first_mut() {
+        *first = 1;
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_read_edt_data_v26(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let mut resp = ReadEdtDataRespV26::default();
+    if raw_in.len() >= core::mem::size_of::<ReadEdtDataReq>() {
+        let req = ReadEdtDataReq::read_from_slice(
+            &raw_in[..core::mem::size_of::<ReadEdtDataReq>()],
+        )?;
+        let name_end = req.key.iter().position(|&b| b == 0).unwrap_or(req.key.len());
+        let name = core::str::from_utf8(&req.key[..name_end]).unwrap_or("");
+        let mut buf = [0u8; 32];
+        if !name.is_empty() {
+            if let Ok(len) = host.ops.read_dt_prop(name, &mut buf) {
+                for i in 0..8 {
+                    let off = i * 4;
+                    if off + 4 <= len {
+                        resp.value[i] = Le32::new(u32::from_le_bytes([
+                            buf[off],
+                            buf[off + 1],
+                            buf[off + 2],
+                            buf[off + 3],
+                        ]));
+                    }
+                }
+                resp.ret = 1;
+            }
+        }
+    }
+    if raw_out.len() >= core::mem::size_of::<ReadEdtDataRespV26>() {
+        resp.write_to_slice(&mut raw_out[..core::mem::size_of::<ReadEdtDataRespV26>()])?;
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_prop_start(
+    host: &mut CbHost,
+    _tag: u16,
+    _raw_in: &[u8],
+    _raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    host.st().prop_buf.clear();
+    host.st().prop_name_len = 0;
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_prop_chunk(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    _raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    if raw_in.len() >= core::mem::size_of::<PropChunkReq>() {
+        let req = PropChunkReq::read_from_slice(&raw_in[..core::mem::size_of::<PropChunkReq>()])?;
+        let chunk_len = (req.length.get() as usize).min(req.data.len());
+        // Cap untrusted firmware property blobs at 1 MiB.
+        if host.st().prop_buf.len().saturating_add(chunk_len) <= 1024 * 1024 {
+            let _ = host
+                .st()
+                .prop_buf
+                .extend_from_slice(&req.data[..chunk_len], GFP_KERNEL);
+        }
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_prop_end(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    _raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let mut name_buf = [0u8; 64];
+    let mut name_len = 0usize;
+    if raw_in.len() >= core::mem::size_of::<PropEndReq>() {
+        let req = PropEndReq::read_from_slice(&raw_in[..core::mem::size_of::<PropEndReq>()])?;
+        name_len = req.key.iter().position(|&b| b == 0).unwrap_or(req.key.len());
+        name_buf[..name_len].copy_from_slice(&req.key[..name_len]);
+    }
+    let name = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
+    match name {
+        "TimingElements" => {
+            if let Ok(modes) = parse_timing_elements(&host.st().prop_buf) {
+                host.st().timing_modes = modes;
+            }
+        }
+        "ColorElements" => {
+            if let Ok(colors) = parse_color_elements(&host.st().prop_buf) {
+                host.st().color_modes = colors;
+            }
+        }
+        "DisplayAttributes" => {
+            if let Ok(attrs) = parse_display_attributes(&host.st().prop_buf) {
+                host.st().attrs = attrs;
+            }
+        }
+        _ => {}
+    }
+    host.st().prop_buf.clear();
+    host.st().prop_name_len = 0;
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_allocate_buffer(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let req = AllocateBufferReq::read_from_slice(
+        &raw_in[..core::mem::size_of::<AllocateBufferReq>().min(raw_in.len())],
+    )?;
+    let raw_size = req.size.get();
+    if raw_size == 0 || raw_size > 64 * 1024 * 1024 {
+        return Err(EINVAL);
+    }
+    let logical_size = raw_size.checked_next_multiple_of(4096).ok_or(EINVAL)?;
+    let mapped_size = raw_size
+        .checked_next_multiple_of(IOMMU_PAGE_SIZE)
+        .ok_or(EINVAL)?;
+
+    let (cpu_ptr, dva) = host.ops.dma_alloc_dcp(mapped_size as usize)?;
+    let id = match host.st().mem.insert(MemEntryKind::DmaBuffer {
+        dva,
+        logical_size,
+        mapped_size,
+        piodma_mapped: false,
+    }) {
+        Ok(id) => id,
+        Err(e) => {
+            host.ops.dma_free_dcp(cpu_ptr, dva, mapped_size as usize);
+            return Err(e);
+        }
+    };
+    host.st().dma_ptrs[id.0 as usize] = Some(DmaAllocRecord {
+        cpu_ptr,
+        dva,
+        size: mapped_size as usize,
+    });
+
+    match host.cfg.iomfb_abi {
+        IomfbAbi::V27_3M5 => {
+            let resp = m5::wire::AllocateBufferResp {
+                dva: Le64::new(dva),
+                dva_size: Le64::new(logical_size),
+                mem_desc_id: Le32::new(id.0),
+            };
+            if raw_out.len() >= core::mem::size_of_val(&resp) {
+                resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;
+            }
+        }
+        IomfbAbi::V26_6M4 => {
+            let resp = AllocateBufferResp {
+                dva: Le64::new(dva),
+                paddr: Le64::new(0),
+                dva_size: Le64::new(logical_size),
+                mem_desc_id: Le32::new(id.0),
+            };
+            if raw_out.len() >= core::mem::size_of_val(&resp) {
+                resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;
+            }
+        }
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_map_reg(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let req = MapRegReqModern::read_from_slice(
+        &raw_in[..core::mem::size_of::<MapRegReqModern>().min(raw_in.len())],
+    )?;
+    let range = host.st().mem.get_disp_reg(req.index.get())?;
+    let size = range.len() as usize;
+    let dva = host.ops.dma_map_reg(range.start, size)?;
+    let _id = match host.st().mem.insert(MemEntryKind::PhysReg {
+        paddr: range.start,
+        dva,
+        size: range.len(),
+    }) {
+        Ok(id) => id,
+        Err(e) => {
+            host.ops.dma_unmap_reg(dva, size);
+            return Err(e);
+        }
+    };
+    let resp = MapRegRespModern {
+        dva: Le64::new(dva),
+        addr: Le64::new(range.start),
+        length: Le64::new(range.len()),
+        ret: Le32::new(0),
+    };
+    if raw_out.len() >= core::mem::size_of_val(&resp) {
+        resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_release_mem_desc(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    _raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    if raw_in.len() >= 4 {
+        let id = u32::from_le_bytes([raw_in[0], raw_in[1], raw_in[2], raw_in[3]]);
+        if let Ok(entry) = host.st().mem.release(id) {
+            match entry {
+                MemEntryKind::DmaBuffer {
+                    dva,
+                    mapped_size,
+                    piodma_mapped,
+                    ..
+                } => {
+                    if piodma_mapped {
+                        host.ops.piodma_unmap(dva, mapped_size as usize);
+                    }
+                    if let Some(rec) = host.st().dma_ptrs[id as usize].take() {
+                        host.ops.dma_free_dcp(rec.cpu_ptr, rec.dva, rec.size);
+                    }
+                }
+                MemEntryKind::PhysReg { dva, size, .. } => {
+                    host.ops.dma_unmap_reg(dva, size as usize);
+                }
+            }
+        }
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_map_piodma(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let req = MapBufReq::read_from_slice(
+        &raw_in[..core::mem::size_of::<MapBufReq>().min(raw_in.len())],
+    )?;
+    let (id, dva, mapped_size) = host.st().mem.validate_piodma_map(req.buffer.get())?;
+    let iova = host.ops.piodma_map(dva, mapped_size as usize)?;
+    let resp = MapBufRespV26 {
+        buffer: Le32::new(id.0),
+        dva: Le64::new(iova),
+        ret: Le32::new(0),
+    };
+    if raw_out.len() >= core::mem::size_of_val(&resp) {
+        resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_unmap_piodma_v26(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    _raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    if raw_in.len() >= core::mem::size_of::<UnmapPiodmaReqV26>() {
+        let req = UnmapPiodmaReqV26::read_from_slice(
+            &raw_in[..core::mem::size_of::<UnmapPiodmaReqV26>()],
+        )?;
+        if let Ok((_id, mapped_size)) = host
+            .st()
+            .mem
+            .validate_piodma_unmap(req.buffer.get(), req.dva.get())
+        {
+            host.ops.piodma_unmap(req.dva.get(), mapped_size as usize);
+        }
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_get_time(
+    host: &mut CbHost,
+    _tag: u16,
+    _raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let ticks = host.ops.cntvct_ticks();
+    if raw_out.len() >= 8 {
+        raw_out[0..8].copy_from_slice(&ticks.to_le_bytes());
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_get_frequency(
+    host: &mut CbHost,
+    _tag: u16,
+    _raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let freq = host.ops.display_clock_hz();
+    if raw_out.len() >= 8 {
+        raw_out[0..8].copy_from_slice(&freq.to_le_bytes());
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_get_uint_prop(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let mut resp = GetUintPropResp::default();
+    if raw_in.len() >= core::mem::size_of::<ObjPropIntReq>() {
+        let req = ObjPropIntReq::read_from_slice(
+            &raw_in[..core::mem::size_of::<ObjPropIntReq>()],
+        )?;
+        let name_end = req.key.iter().position(|&b| b == 0).unwrap_or(req.key.len());
+        let name = core::str::from_utf8(&req.key[..name_end]).unwrap_or("");
+        let mut tmp = [0u8; 8];
+        if !name.is_empty() {
+            if let Ok(len) = host.ops.read_dt_prop(name, &mut tmp) {
+                let val = if len >= 8 {
+                    u64::from_le_bytes(tmp)
+                } else if len >= 4 {
+                    u32::from_le_bytes([tmp[0], tmp[1], tmp[2], tmp[3]]) as u64
+                } else {
+                    0
+                };
+                resp.value = Le64::new(val);
+                resp.ret = 1;
+            }
+        }
+    }
+    if raw_out.len() >= core::mem::size_of_val(&resp) {
+        resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_set_property_dict(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    if let Some(intervals) = parse_refresh_intervals(raw_in) {
+        host.st().refresh_intervals = intervals;
+    }
+    if let Some(first) = raw_out.first_mut() {
+        *first = 1;
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_hotplug_v26(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    _raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let connected = raw_in.first().copied().unwrap_or(0) != 0;
+    host.st().connected = connected;
+    host.deferred_hotplug = Some(connected);
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_swap_complete(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    _raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    if raw_in.len() >= core::mem::size_of::<SwapCompleteV26>() {
+        let req = SwapCompleteV26::read_from_slice(
+            &raw_in[..core::mem::size_of::<SwapCompleteV26>()],
+        )?;
+        let swap_id = req.swap_id.get();
+        let hw_ts = req.timestamps[0].get();
+        host.st().swaps.record_complete(swap_id, Some(hw_ts));
+        host.deferred_swap = Some((swap_id, hw_ts));
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_swap_complete_intent(
+    host: &mut CbHost,
+    _tag: u16,
+    raw_in: &[u8],
+    _raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    if raw_in.len() >= core::mem::size_of::<SwapCompleteIntentV26>() {
+        let req = SwapCompleteIntentV26::read_from_slice(
+            &raw_in[..core::mem::size_of::<SwapCompleteIntentV26>()],
+        )?;
+        let swap_id = req.swap_id.get();
+        let hw_ts = host.ops.cntvct_ticks();
+        host.st().swaps.record_complete(swap_id, Some(hw_ts));
+        host.deferred_swap = Some((swap_id, hw_ts));
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_power_up_dart_u64(
+    _host: &mut CbHost,
+    _tag: u16,
+    _raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let n = raw_out.len().min(8);
+    raw_out[..n].fill(0);
+    Ok(CallbackAction::AckNow)
+}
+
+// =========================================================================
+// Static per-ABI Dxxx callback dispatch tables (M4 26.6.2 & M5 27.3.0)
+// =========================================================================
+
+static CB_M4_V26_6: &[CallbackEntry<CbHost>] = &[
+    const_cb_true(0, "IOMFB_AP::did_boot_signal"),
+    const_cb_true(1, "IOMFB_AP::did_power_on_signal"),
+    const_cb_nop(2, "IOMFB_AP::will_power_off_signal"),
+    raw_cb(3, "IOMFB_AP::rt_bandwidth", cb_rt_bandwidth_m4),
+    raw_cb(6, "IOMFB_AP::set_frame_sync_props", cb_set_frame_sync_v26),
+    const_cb_true(100, "IOMFB_AP::match_pmu_service"),
+    const_cb_zero(101, "IOMFB_AP::get_display_default_stride"),
+    const_cb_nop(102, "IOMFB_AP::set_number_property"),
+    const_cb_nop(104, "IOMFB_AP::set_boolean_property"),
+    const_cb_nop(107, "IOMFB_AP::remove_property"),
+    const_cb_true(108, "IOMFB_AP::create_provider_service"),
+    const_cb_true(109, "IOMFB_AP::create_product_service"),
+    const_cb_true(110, "IOMFB_AP::create_pmu_service"),
+    const_cb_true(111, "IOMFB_AP::create_iomfb_service"),
+    const_cb_true(112, "IOMFB_AP::create_backlight_service"),
+    const_cb_true(113, "IOMFB_AP::create_nvram_service"),
+    raw_cb(114, "IOMFB_AP::passthrough_stats_dict", cb_passthrough_dict_v26),
+    const_cb_zero(115, "IOMFB_AP::get_tiling_state"),
+    raw_cb(121, "IOMFB_AP::boot_1", cb_boot_1),
+    const_cb_false(122, "IOMFB_AP::is_dark_boot"),
+    const_cb_false(123, "IOMFB_AP::is_waking_from_hibernate"),
+    raw_cb(125, "IOMFB_AP::read_edt_data", cb_read_edt_data_v26),
+    raw_cb(127, "IOMFB_AP::prop_start", cb_prop_start),
+    raw_cb(128, "IOMFB_AP::prop_chunk", cb_prop_chunk),
+    raw_cb(129, "IOMFB_AP::prop_end", cb_prop_end),
+    const_cb_zero(134, "IOMFB_AP::unk_134"),
+    raw_cb(201, "IOMFB_AP::map_piodma", cb_map_piodma),
+    raw_cb(202, "IOMFB_AP::unmap_piodma", cb_unmap_piodma_v26),
+    const_cb_true(206, "IOMFB_AP::match_pmu_service_2"),
+    const_cb_true(207, "IOMFB_AP::match_backlight_service"),
+    const_cb_nop(208, "IOMFB_AP::update_backlight_factor_prop"),
+    raw_cb(209, "IOMFB_AP::get_time", cb_get_time),
+    const_cb_nop(300, "IOMFB_AP::pr_publish"),
+    const_cb_nop(400, "IOMFB_AP::unk_400"),
+    raw_cb(401, "IOMFB_AP::get_uint_prop", cb_get_uint_prop),
+    const_cb_nop(406, "IOMFB_AP::set_fx_prop"),
+    raw_cb(408, "IOMFB_AP::get_frequency", cb_get_frequency),
+    raw_cb(411, "IOMFB_AP::map_reg", cb_map_reg),
+    const_cb_true(413, "IOMFB_AP::sr_set_property_dict"),
+    const_cb_true(414, "IOMFB_AP::sr_set_property_int"),
+    const_cb_true(415, "IOMFB_AP::sr_set_property_bool"),
+    raw_cb(451, "IOMFB_AP::allocate_buffer", cb_allocate_buffer),
+    raw_cb(454, "IOMFB_AP::release_mem_desc", cb_release_mem_desc),
+    const_cb_true(552, "IOMFB_AP::set_property_dict_0"),
+    raw_cb(561, "IOMFB_AP::set_property_dict", cb_set_property_dict),
+    const_cb_true(563, "IOMFB_AP::set_property_int"),
+    const_cb_true(565, "IOMFB_AP::set_property_bool"),
+    const_cb_true(567, "IOMFB_AP::set_property_str"),
+    const_cb_zero(572, "IOMFB_AP::start_stop_event"),
+    raw_cb(575, "IOMFB_AP::hotplug", cb_hotplug_v26),
+    const_cb_nop(576, "IOMFB_AP::powerstate_notify"),
+    const_cb_nop(581, "IOMFB_AP::unk_581"),
+    const_cb_true(582, "IOMFB_AP::create_default_fb_surface"),
+    raw_cb(590, "IOMFB_AP::swap_complete", cb_swap_complete),
+    raw_cb(592, "IOMFB_AP::swap_complete_intent_gated", cb_swap_complete_intent),
+    const_cb_nop(594, "IOMFB_AP::display_reenable_notify"),
+    const_cb_nop(595, "IOMFB_AP::unk_595"),
+    const_cb_nop(598, "IOMFB_AP::unk_598"),
+    const_cb_nop(599, "IOMFB_AP::unk_599"),
+];
+
+static CB_M5_V27_3: &[CallbackEntry<CbHost>] = &[
+    const_cb_true(0, "IOMFB_AP::did_boot_signal"),
+    const_cb_true(1, "IOMFB_AP::did_power_on_signal"),
+    const_cb_nop(2, "IOMFB_AP::will_power_off_signal"),
+    raw_cb(3, "IOMFB_AP::rt_bandwidth_m5", cb_rt_bandwidth_m5),
+    raw_cb(6, "IOMFB_AP::set_frame_sync_props", cb_set_frame_sync_v26),
+    const_cb_true(100, "IOMFB_AP::match_pmu_service"),
+    const_cb_zero(101, "IOMFB_AP::get_display_default_stride"),
+    const_cb_nop(102, "IOMFB_AP::set_number_property"),
+    const_cb_nop(104, "IOMFB_AP::set_boolean_property"),
+    const_cb_nop(106, "IOMFB_AP::remove_property"),
+    const_cb_true(107, "IOMFB_AP::create_provider_service"),
+    const_cb_true(108, "IOMFB_AP::create_product_service"),
+    const_cb_false(109, "IOMFB_AP::unk_109"),
+    const_cb_true(110, "IOMFB_AP::create_iomfb_service"),
+    const_cb_false(111, "IOMFB_AP::unk_111"),
+    const_cb_true(112, "IOMFB_AP::create_backlight_service"),
+    raw_cb(113, "IOMFB_AP::passthrough_stats_dict", cb_passthrough_dict_v26),
+    const_cb_zero(114, "IOMFB_AP::get_tiling_state"),
+    const_cb_nop(116, "IOMFB_AP::unk_116"),
+    raw_cb(120, "IOMFB_AP::boot_1", cb_boot_1),
+    const_cb_false(121, "IOMFB_AP::is_dark_boot"),
+    const_cb_false(122, "IOMFB_AP::is_waking_from_hibernate"),
+    raw_cb(124, "IOMFB_AP::read_edt_data", cb_read_edt_data_v26),
+    raw_cb(126, "IOMFB_AP::prop_start", cb_prop_start),
+    raw_cb(127, "IOMFB_AP::prop_chunk", cb_prop_chunk),
+    raw_cb(128, "IOMFB_AP::prop_end", cb_prop_end),
+    const_cb_nop(130, "IOMFB_AP::unk_130"),
+    const_cb_zero(133, "IOMFB_AP::unk_133"),
+    raw_cb(201, "IOMFB_AP::map_piodma", cb_map_piodma),
+    raw_cb(202, "IOMFB_AP::unmap_piodma", cb_unmap_piodma_v26),
+    const_cb_true(204, "IOMFB_AP::unk_204"),
+    const_cb_true(206, "IOMFB_AP::match_pmu_service_2"),
+    const_cb_true(207, "IOMFB_AP::match_backlight_service"),
+    const_cb_nop(208, "IOMFB_AP::update_backlight_factor_prop"),
+    raw_cb(209, "IOMFB_AP::get_time", cb_get_time),
+    const_cb_nop(300, "IOMFB_AP::pr_publish"),
+    const_cb_nop(400, "IOMFB_AP::unk_400"),
+    raw_cb(401, "IOMFB_AP::get_uint_prop", cb_get_uint_prop),
+    const_cb_nop(405, "IOMFB_AP::unk_405"),
+    const_cb_nop(406, "IOMFB_AP::set_fx_prop"),
+    raw_cb(408, "IOMFB_AP::get_frequency", cb_get_frequency),
+    const_cb_true(413, "IOMFB_AP::sr_set_property_dict"),
+    const_cb_true(414, "IOMFB_AP::sr_set_property_int"),
+    const_cb_true(415, "IOMFB_AP::sr_set_property_bool"),
+    raw_cb(451, "IOMFB_AP::allocate_buffer", cb_allocate_buffer),
+    raw_cb(454, "IOMFB_AP::release_mem_desc", cb_release_mem_desc),
+    const_cb_true(552, "IOMFB_AP::set_property_dict_0"),
+    raw_cb(561, "IOMFB_AP::set_property_dict", cb_set_property_dict),
+    const_cb_true(563, "IOMFB_AP::set_property_int"),
+    const_cb_true(565, "IOMFB_AP::set_property_bool"),
+    const_cb_true(567, "IOMFB_AP::set_property_str"),
+    const_cb_true(569, "IOMFB_AP::remove_property"),
+    const_cb_zero(572, "IOMFB_AP::start_stop_event"),
+    raw_cb(574, "IOMFB_AP::power_up_dart_m5", cb_power_up_dart_u64),
+    raw_cb(575, "IOMFB_AP::hotplug", cb_hotplug_v26),
+    const_cb_nop(576, "IOMFB_AP::power_path_notify"),
+    const_cb_true(579, "IOMFB_AP::unk_579"),
+    const_cb_nop(580, "IOMFB_AP::unk_580"),
+    const_cb_nop(582, "IOMFB_AP::swap_associated_notify"),
+    const_cb_true(586, "IOMFB_AP::unk_586"),
+    raw_cb(594, "IOMFB_AP::swap_complete", cb_swap_complete),
+    raw_cb(596, "IOMFB_AP::swap_complete_intent_gated", cb_swap_complete_intent),
+    const_cb_nop(598, "IOMFB_AP::display_reenable_notify"),
+    const_cb_nop(603, "IOMFB_AP::unk_603"),
+];

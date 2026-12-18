@@ -1,0 +1,82 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright (c) The Gravity Linux Contributors */
+
+#ifndef _APPLEDRM_SUBSYS_SHIM_H_
+#define _APPLEDRM_SUBSYS_SHIM_H_
+
+#include <linux/types.h>
+
+struct device;
+struct phy;
+struct mux_control;
+struct gpio_desc;
+struct typec_mux_dev;
+struct backlight_device;
+
+struct appledrm_pm_handles {
+	struct device *fe_dev;
+	struct device *cpu_dev;
+	struct device *pmp_dev;
+};
+
+/* DMA & PIODMA helpers */
+void *appledrm_subsys_dma_alloc(struct device *dev, size_t size, u64 *dva_out);
+void appledrm_subsys_dma_free(struct device *dev, size_t size, void *cpu_ptr, u64 dva);
+int appledrm_subsys_dma_map_reg(struct device *dev, u64 paddr, size_t size, u64 *dva_out);
+void appledrm_subsys_dma_unmap_reg(struct device *dev, u64 dva, size_t size);
+int appledrm_subsys_piodma_map(struct device *piodma_dev, struct device *dcp_dev,
+			       u64 dva, size_t size, u64 *iova_out);
+void appledrm_subsys_piodma_unmap(struct device *piodma_dev, u64 iova, size_t size);
+struct device *appledrm_subsys_get_piodma_dev(struct device *dev);
+
+/* Power domains & PMP report helpers */
+int appledrm_subsys_pm_attach(struct device *dev, bool allow_cpu_domain,
+			      struct appledrm_pm_handles *out);
+int appledrm_subsys_pm_power(struct device *pd_dev, bool on);
+int appledrm_subsys_pmp_set(struct device *pmp_dev, bool active);
+
+/* Device Tree & Clock helpers */
+void *appledrm_subsys_ioremap_res0(struct device *dev);
+int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
+				 u8 *out_buf, size_t max_len);
+int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *paddr_out, u32 *size_out,
+				      u32 *doorbell_bit_out);
+u64 appledrm_subsys_clk_get_rate(struct device *dev);
+u64 appledrm_subsys_cntvct(void);
+u64 appledrm_subsys_ktime_get_ns(void);
+
+/* PHY / Mux / GPIO helpers (Layer-2 physical output ports) */
+struct phy *appledrm_subsys_phy_get(struct device *dev, const char *name);
+int appledrm_subsys_phy_power(struct phy *phy, bool on);
+int appledrm_subsys_phy_dp_configure(struct phy *phy, u32 link_rate_mbps, u32 lanes,
+				     bool set_rate, bool set_lanes);
+int appledrm_subsys_phy_dp_caps(struct phy *phy, u32 *max_rate_mbps, u32 *max_lanes);
+
+struct mux_control *appledrm_subsys_mux_get(struct device *dev, const char *name);
+int appledrm_subsys_mux_select(struct mux_control *mux, u32 state);
+void appledrm_subsys_mux_deselect(struct mux_control *mux);
+
+struct gpio_desc *appledrm_subsys_gpio_get(struct device *dev, const char *con_id, bool output,
+					   bool init_high);
+int appledrm_subsys_gpio_get_val(struct gpio_desc *desc);
+void appledrm_subsys_gpio_set_val(struct gpio_desc *desc, bool high);
+
+/* Type-C DP Alt-Mode mux consumer callback */
+typedef void (*appledrm_typec_cb_t)(void *ctx, bool hpd, bool irq, u32 dp_mode);
+struct typec_mux_dev *appledrm_subsys_typec_mux_register(struct device *dev,
+							 appledrm_typec_cb_t cb,
+							 void *ctx);
+void appledrm_subsys_typec_mux_unregister(struct typec_mux_dev *mux);
+
+/* Non-blocking backlight device wrapper (never sleeps in update_status) */
+typedef int (*appledrm_bl_set_cb_t)(void *ctx, u32 nits);
+typedef u32 (*appledrm_bl_get_cb_t)(void *ctx);
+struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
+							    const char *name,
+							    u32 max_nits,
+							    appledrm_bl_set_cb_t set_cb,
+							    appledrm_bl_get_cb_t get_cb,
+							    void *ctx);
+void appledrm_subsys_backlight_unregister(struct backlight_device *bd);
+
+#endif /* _APPLEDRM_SUBSYS_SHIM_H_ */

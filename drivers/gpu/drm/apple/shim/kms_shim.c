@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/* Copyright (c) The Gravity Linux Contributors */
+
+/*
+ * Razor-thin C DRM KMS shell for the Rust-owned Apple DCP driver.
+ *
+ * All hardware policy, routing, modesetting, plane surface construction,
+ * color pipeline math, and 24 MHz hardware-timestamp vblank tracking live in
+ * Rust (`kms/`, `coordinator/`, `engine/`). This file only registers DRM
+ * objects, handles AMCC-safe GEM DMA scanout buffers, and forwards atomic
+ * hooks to `appledrm_rs_*`.
+ */
+
+#include <linux/aperture.h>
+#include <linux/hrtimer.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+
+#include <drm/clients/drm_client_setup.h>
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_crtc_helper.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_edid.h>
+#include <drm/drm_encoder.h>
+#include <drm/drm_fb_dma_helper.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_gem_dma_helper.h>
+#include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_modes.h>
+#include <drm/drm_plane.h>
+#include <drm/drm_plane_helper.h>
+#include <drm/drm_probe_helper.h>
+#include <drm/drm_vblank.h>
+
+#include "kms_shim.h"
+
+static const u32 appledrm_plane_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_ABGR8888,
+	DRM_FORMAT_XRGB2101010,
+	DRM_FORMAT_ARGB2101010,
+	DRM_FORMAT_ABGR16161616F,
+	DRM_FORMAT_NV12,
+	DRM_FORMAT_P010,
+	DRM_FORMAT_P030,
+};
+
+static const u64 appledrm_plane_modifiers[] = {
+	DRM_FORMAT_MOD_LINEAR,
+	DRM_FORMAT_MOD_INVALID,
+};
+
+struct appledrm_crtc {
+	struct drm_crtc base;
+	u32 idx;
+	u32 active_port_id;
+	spinlock_t event_lock;
+	struct drm_pending_vblank_event *pending_event;
+	/* Lightweight idle-vblank fallback timer ONLY active while userspace holds vblank_get */
+	struct hrtimer idle_timer;
+	ktime_t period_ns;
+	ktime_t last_hw_vblank_ts;
+	bool vblank_enabled;
+	bool swap_in_flight;
+};
+
+struct appledrm_connector {
+	struct drm_connector base;
+	struct drm_encoder encoder;
+	u32 port_id;
+	u32 width_mm;
+	u32 height_mm;
+};
+
+struct appledrm_kms_handle {
+	struct drm_device drm;
+	u32 nr_crtcs;
+	u32 nr_ports;
+	struct appledrm_crtc crtcs[APPLEDRM_MAX_CRTCS];
+	struct appledrm_connector conns[APPLEDRM_MAX_PORTS];
+};
+
+static inline struct appledrm_crtc *to_apple_crtc(struct drm_crtc *c)
+{
+	return container_of(c, struct appledrm_crtc, base);
+}
+
+static inline struct appledrm_connector *to_apple_conn(struct drm_connector *c)
+{
+	return container_of(c, struct appledrm_connector, base);
+}
+
+static u32 find_port_for_crtc_state(struct drm_atomic_commit *state, struct drm_crtc *crtc)
+{
+	struct drm_connector *conn;
+	struct drm_connector_state *conn_state;
+	int i;
+
+	if (!state)
+		return U32_MAX;
+
+	for_each_new_connector_in_state(state, conn, conn_state, i) {
+		if (conn_state->crtc == crtc)
+			return to_apple_conn(conn)->port_id;
+	}
+	return U32_MAX;
+}
+
+static u32 collect_planes(struct drm_crtc *crtc, struct drm_atomic_commit *state,
+			  struct appledrm_kms_plane_desc *out)
+{
+	struct drm_plane *plane;
+	struct drm_plane_state *pstate;
+	u32 count = 0;
+
+	drm_for_each_plane(plane, crtc->dev) {
+		struct drm_framebuffer *fb;
+		struct drm_gem_dma_object *dma_obj;
+		struct appledrm_kms_plane_desc *d;
+		unsigned int i;
+
+		if (!(plane->possible_crtcs & drm_crtc_mask(crtc)))
+			continue;
+		pstate = state ? drm_atomic_get_new_plane_state(state, plane) : plane->state;
+		if (!pstate || pstate->crtc != crtc || !pstate->fb || !pstate->visible)
+			continue;
+		if (count >= APPLEDRM_MAX_PLANES)
+			break;
+
+		fb = pstate->fb;
+		dma_obj = drm_fb_dma_get_gem_obj(fb, 0);
+		if (!dma_obj)
+			continue;
+
+		d = &out[count];
+		memset(d, 0, sizeof(*d));
+		d->plane_idx = count;
+		d->drm_format = fb->format->format;
+		d->modifier = fb->modifier;
+		d->fb_width = fb->width;
+		d->fb_height = fb->height;
+		d->src_x = pstate->src.x1 >> 16;
+		d->src_y = pstate->src.y1 >> 16;
+		d->src_w = drm_rect_width(&pstate->src) >> 16;
+		d->src_h = drm_rect_height(&pstate->src) >> 16;
+		d->dst_x = pstate->dst.x1;
+		d->dst_y = pstate->dst.y1;
+		d->dst_w = drm_rect_width(&pstate->dst);
+		d->dst_h = drm_rect_height(&pstate->dst);
+		d->num_planes = min_t(u8, fb->format->num_planes, 3);
+		d->full_range = (pstate->color_range == DRM_COLOR_YCBCR_FULL_RANGE) ? 1 : 0;
+		d->ycbcr_encoding = (pstate->color_encoding == DRM_COLOR_YCBCR_BT601) ? 0 :
+				    (pstate->color_encoding == DRM_COLOR_YCBCR_BT2020) ? 2 : 1;
+		d->premultiplied = 1;
+		d->buf_size = (u32)dma_obj->base.size;
+		for (i = 0; i < d->num_planes; i++) {
+			struct drm_gem_dma_object *pobj = drm_fb_dma_get_gem_obj(fb, i);
+
+			d->pitches[i] = fb->pitches[i];
+			d->offsets[i] = fb->offsets[i];
+			d->iovas[i] = pobj ? (u64)(pobj->dma_addr + fb->offsets[i]) : 0;
+		}
+		count++;
+	}
+	return count;
+}
+
+/* ---- Idle vblank fallback timer (ONLY runs when userspace holds vblank_get) ---- */
+
+static enum hrtimer_restart appledrm_idle_vblank_fn(struct hrtimer *timer)
+{
+	struct appledrm_crtc *ac = container_of(timer, struct appledrm_crtc, idle_timer);
+	unsigned long flags;
+	bool keep_running = false;
+
+	spin_lock_irqsave(&ac->event_lock, flags);
+	if (ac->vblank_enabled) {
+		keep_running = true;
+		if (!ac->swap_in_flight) {
+			spin_unlock_irqrestore(&ac->event_lock, flags);
+			drm_crtc_handle_vblank(&ac->base);
+			hrtimer_forward_now(timer, ac->period_ns);
+			return HRTIMER_RESTART;
+		}
+	}
+	spin_unlock_irqrestore(&ac->event_lock, flags);
+
+	if (keep_running) {
+		hrtimer_forward_now(timer, ac->period_ns);
+		return HRTIMER_RESTART;
+	}
+	return HRTIMER_NORESTART;
+}
+
+static int appledrm_crtc_enable_vblank(struct drm_crtc *crtc)
+{
+	struct appledrm_crtc *ac = to_apple_crtc(crtc);
+	unsigned long flags;
+
+	spin_lock_irqsave(&ac->event_lock, flags);
+	ac->vblank_enabled = true;
+	if (!ac->period_ns)
+		ac->period_ns = ns_to_ktime(16666667ULL);
+	hrtimer_start(&ac->idle_timer, ac->period_ns, HRTIMER_MODE_REL);
+	spin_unlock_irqrestore(&ac->event_lock, flags);
+	return 0;
+}
+
+static void appledrm_crtc_disable_vblank(struct drm_crtc *crtc)
+{
+	struct appledrm_crtc *ac = to_apple_crtc(crtc);
+	unsigned long flags;
+
+	spin_lock_irqsave(&ac->event_lock, flags);
+	ac->vblank_enabled = false;
+	spin_unlock_irqrestore(&ac->event_lock, flags);
+	hrtimer_cancel(&ac->idle_timer);
+}
+
+/* ---- CRTC helpers ---- */
+
+static int appledrm_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct appledrm_crtc *ac = to_apple_crtc(crtc);
+	struct drm_crtc_state *new_state = drm_atomic_get_new_crtc_state(state, crtc);
+	struct appledrm_kms_plane_desc planes[APPLEDRM_MAX_PLANES];
+	u32 nr_planes;
+	u32 port_id;
+
+	if (!new_state->active)
+		return 0;
+
+	port_id = find_port_for_crtc_state(state, crtc);
+	if (port_id == U32_MAX)
+		port_id = ac->active_port_id;
+
+	nr_planes = collect_planes(crtc, state, planes);
+	return appledrm_rs_crtc_atomic_check(ac->idx, port_id, planes, nr_planes);
+}
+
+static void appledrm_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct appledrm_crtc *ac = to_apple_crtc(crtc);
+	struct drm_crtc_state *cstate = crtc->state;
+	const struct drm_display_mode *m = &cstate->adjusted_mode;
+	u32 port_id = find_port_for_crtc_state(state, crtc);
+	u32 vrefresh = drm_mode_vrefresh(m) ? drm_mode_vrefresh(m) : 60;
+
+	if (port_id != U32_MAX)
+		ac->active_port_id = port_id;
+	ac->period_ns = ns_to_ktime(NSEC_PER_SEC / vrefresh);
+
+	appledrm_rs_crtc_enable(ac->idx, ac->active_port_id, m->hdisplay, m->vdisplay, vrefresh,
+				cstate->vrr_enabled, false);
+	drm_crtc_vblank_on(crtc);
+}
+
+static void appledrm_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct appledrm_crtc *ac = to_apple_crtc(crtc);
+	unsigned long flags;
+
+	drm_crtc_vblank_off(crtc);
+	appledrm_rs_crtc_disable(ac->idx, ac->active_port_id);
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (crtc->state->event) {
+		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+		crtc->state->event = NULL;
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
+static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct appledrm_crtc *ac = to_apple_crtc(crtc);
+	struct appledrm_kms_plane_desc planes[APPLEDRM_MAX_PLANES];
+	u32 nr_planes;
+	u64 ctm9[9];
+	bool has_ctm = false;
+	unsigned long flags;
+
+	if (!crtc->state->active)
+		return;
+
+	if (crtc->state->ctm && crtc->state->ctm->data) {
+		const struct drm_color_ctm *ctm = crtc->state->ctm->data;
+
+		memcpy(ctm9, ctm->matrix, sizeof(ctm9));
+		has_ctm = true;
+	}
+
+	nr_planes = collect_planes(crtc, state, planes);
+
+	spin_lock_irqsave(&ac->event_lock, flags);
+	if (crtc->state->event) {
+		ac->pending_event = crtc->state->event;
+		crtc->state->event = NULL;
+		ac->swap_in_flight = true;
+	}
+	spin_unlock_irqrestore(&ac->event_lock, flags);
+
+	appledrm_rs_crtc_flush(ac->idx, ac->active_port_id, planes, nr_planes, has_ctm,
+			       has_ctm ? ctm9 : NULL);
+}
+
+static bool appledrm_get_vblank_timestamp(struct drm_crtc *crtc, int *max_error,
+					  ktime_t *vblank_time, bool in_vblank_irq)
+{
+	struct appledrm_crtc *ac = to_apple_crtc(crtc);
+	unsigned long flags;
+	ktime_t hw_ts;
+
+	spin_lock_irqsave(&ac->event_lock, flags);
+	hw_ts = ac->last_hw_vblank_ts;
+	spin_unlock_irqrestore(&ac->event_lock, flags);
+
+	if (in_vblank_irq && hw_ts > 0) {
+		*vblank_time = hw_ts;
+		if (max_error)
+			*max_error = 1000; /* 1 us precision from 24 MHz CNTVCT */
+		return true;
+	}
+	*vblank_time = ktime_get();
+	return true;
+}
+
+static const struct drm_crtc_funcs appledrm_crtc_funcs = {
+	.reset = drm_atomic_helper_crtc_reset,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	.enable_vblank = appledrm_crtc_enable_vblank,
+	.disable_vblank = appledrm_crtc_disable_vblank,
+	.get_vblank_timestamp = appledrm_get_vblank_timestamp,
+};
+
+static const struct drm_crtc_helper_funcs appledrm_crtc_helper_funcs = {
+	.atomic_check = appledrm_crtc_atomic_check,
+	.atomic_enable = appledrm_crtc_atomic_enable,
+	.atomic_disable = appledrm_crtc_atomic_disable,
+	.atomic_flush = appledrm_crtc_atomic_flush,
+};
+
+/* ---- Plane helpers ---- */
+
+static void appledrm_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	/* Multi-plane submission happens atomically in crtc_atomic_flush. */
+}
+
+static const struct drm_plane_funcs appledrm_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.reset = drm_atomic_helper_plane_reset,
+	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+};
+
+static const struct drm_plane_helper_funcs appledrm_plane_helper_funcs = {
+	.atomic_update = appledrm_plane_atomic_update,
+};
+
+/* ---- Connector & Encoder helpers ---- */
+
+static enum drm_connector_status appledrm_conn_detect(struct drm_connector *conn, bool force)
+{
+	struct appledrm_connector *ac = to_apple_conn(conn);
+
+	return appledrm_rs_connector_detect(ac->port_id) ? connector_status_connected
+							 : connector_status_disconnected;
+}
+
+static int appledrm_conn_get_modes(struct drm_connector *conn)
+{
+	struct appledrm_connector *ac = to_apple_conn(conn);
+	struct appledrm_kms_mode_desc *descs;
+	int count, i, added = 0;
+
+	descs = kcalloc(64, sizeof(*descs), GFP_KERNEL);
+	if (!descs)
+		return 0;
+
+	count = appledrm_rs_connector_get_modes(ac->port_id, descs, 64);
+	for (i = 0; i < count; i++) {
+		struct drm_display_mode *mode = drm_mode_create(conn->dev);
+
+		if (!mode)
+			break;
+		mode->clock = descs[i].clock_khz;
+		mode->hdisplay = descs[i].hdisplay;
+		mode->hsync_start = descs[i].hsync_start;
+		mode->hsync_end = descs[i].hsync_end;
+		mode->htotal = descs[i].htotal;
+		mode->vdisplay = descs[i].vdisplay;
+		mode->vsync_start = descs[i].vsync_start;
+		mode->vsync_end = descs[i].vsync_end;
+		mode->vtotal = descs[i].vtotal;
+		mode->type = DRM_MODE_TYPE_DRIVER |
+			     (descs[i].is_preferred ? DRM_MODE_TYPE_PREFERRED : 0);
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(conn, mode);
+		added++;
+	}
+
+	if (ac->width_mm && ac->height_mm) {
+		conn->display_info.width_mm = ac->width_mm;
+		conn->display_info.height_mm = ac->height_mm;
+	}
+
+	kfree(descs);
+	return added;
+}
+
+static const struct drm_connector_funcs appledrm_conn_funcs = {
+	.detect = appledrm_conn_detect,
+	.fill_modes = drm_helper_probe_single_connector_modes,
+	.reset = drm_atomic_helper_connector_reset,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+};
+
+static const struct drm_connector_helper_funcs appledrm_conn_helper_funcs = {
+	.get_modes = appledrm_conn_get_modes,
+};
+
+static const struct drm_mode_config_funcs appledrm_mode_config_funcs = {
+	.fb_create = drm_gem_fb_create,
+	.atomic_check = drm_atomic_helper_check,
+	.atomic_commit = drm_atomic_helper_commit,
+};
+
+DEFINE_DRM_GEM_DMA_FOPS(appledrm_fops);
+
+static const struct drm_driver appledrm_driver = {
+	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
+	.fops = &appledrm_fops,
+	.name = "apple",
+	.desc = "Apple Silicon Rust DCP DRM driver",
+	.major = 2,
+	.minor = 0,
+	DRM_GEM_DMA_DRIVER_OPS_VMAP,
+};
+
+/* Optional simplefb aperture handoff — succeeds cleanly even when /vram is absent (Goal #4). */
+static void appledrm_remove_optional_boot_fb(void)
+{
+	struct device_node *fb_np;
+	struct resource res;
+
+	fb_np = of_find_node_by_path("/reserved-memory/framebuffer");
+	if (!fb_np)
+		return;
+	if (of_address_to_resource(fb_np, 0, &res) == 0)
+		aperture_remove_conflicting_devices(res.start, resource_size(&res),
+						    appledrm_driver.name);
+	of_node_put(fb_np);
+}
+
+struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
+						  const struct appledrm_kms_topology *topo)
+{
+	struct appledrm_kms_handle *kms;
+	u32 i, p;
+	int ret;
+
+	if (!parent || !topo || topo->nr_crtcs == 0 || topo->nr_crtcs > APPLEDRM_MAX_CRTCS ||
+	    topo->nr_ports > APPLEDRM_MAX_PORTS)
+		return ERR_PTR(-EINVAL);
+
+	appledrm_remove_optional_boot_fb();
+
+	kms = devm_drm_dev_alloc(parent, &appledrm_driver, struct appledrm_kms_handle, drm);
+	if (IS_ERR(kms))
+		return kms;
+
+	kms->nr_crtcs = topo->nr_crtcs;
+	kms->nr_ports = topo->nr_ports;
+
+	ret = drmm_mode_config_init(&kms->drm);
+	if (ret)
+		return ERR_PTR(ret);
+
+	kms->drm.mode_config.min_width = 32;
+	kms->drm.mode_config.min_height = 32;
+	kms->drm.mode_config.max_width = 7680;
+	kms->drm.mode_config.max_height = 4320;
+	kms->drm.mode_config.funcs = &appledrm_mode_config_funcs;
+	kms->drm.mode_config.async_page_flip = true;
+
+	for (i = 0; i < topo->nr_crtcs; i++) {
+		struct appledrm_crtc *ac = &kms->crtcs[i];
+		struct drm_plane *primary = NULL;
+		u32 nplanes = clamp_t(u32, topo->planes_per_crtc, 1, APPLEDRM_MAX_PLANES);
+
+		ac->idx = i;
+		ac->active_port_id = U32_MAX;
+		spin_lock_init(&ac->event_lock);
+		hrtimer_setup(&ac->idle_timer, appledrm_idle_vblank_fn, CLOCK_MONOTONIC,
+			      HRTIMER_MODE_REL);
+
+		for (p = 0; p < nplanes; p++) {
+			enum drm_plane_type ptype = (p == 0) ? DRM_PLANE_TYPE_PRIMARY
+							     : DRM_PLANE_TYPE_OVERLAY;
+			struct drm_plane *plane;
+
+			plane = drmm_universal_plane_alloc(&kms->drm, struct drm_plane, dev,
+							   BIT(i), &appledrm_plane_funcs,
+							   appledrm_plane_formats,
+							   ARRAY_SIZE(appledrm_plane_formats),
+							   appledrm_plane_modifiers, ptype,
+							   "dcp%u-plane%u", i, p);
+			if (IS_ERR(plane))
+				return ERR_CAST(plane);
+
+			drm_plane_helper_add(plane, &appledrm_plane_helper_funcs);
+			if (p == 0)
+				primary = plane;
+		}
+
+		ret = drmm_crtc_init_with_planes(&kms->drm, &ac->base, primary, NULL,
+						 &appledrm_crtc_funcs, "dcp-crtc-%u", i);
+		if (ret)
+			return ERR_PTR(ret);
+
+		drm_crtc_helper_add(&ac->base, &appledrm_crtc_helper_funcs);
+		drm_crtc_enable_color_mgmt(&ac->base, 0, true, 0);
+	}
+
+	for (i = 0; i < topo->nr_ports; i++) {
+		const struct appledrm_kms_port_info *pi = &topo->ports[i];
+		struct appledrm_connector *ac = &kms->conns[i];
+
+		ac->port_id = pi->port_id;
+		ac->width_mm = pi->width_mm;
+		ac->height_mm = pi->height_mm;
+
+		ac->encoder.possible_crtcs = pi->possible_crtcs ? pi->possible_crtcs
+								: GENMASK(topo->nr_crtcs - 1, 0);
+		ret = drmm_encoder_init(&kms->drm, &ac->encoder, NULL, DRM_MODE_ENCODER_TMDS,
+					"dcp-enc-%u", pi->port_id);
+		if (ret)
+			return ERR_PTR(ret);
+
+		ret = drmm_connector_init(&kms->drm, &ac->base, &appledrm_conn_funcs,
+					  pi->connector_type, NULL);
+		if (ret)
+			return ERR_PTR(ret);
+
+		drm_connector_helper_add(&ac->base, &appledrm_conn_helper_funcs);
+		ac->base.polled = DRM_CONNECTOR_POLL_HPD;
+		drm_connector_attach_encoder(&ac->base, &ac->encoder);
+		drm_connector_attach_vrr_capable_property(&ac->base);
+		drm_connector_attach_hdr_output_metadata_property(&ac->base);
+	}
+
+	ret = drm_vblank_init(&kms->drm, topo->nr_crtcs);
+	if (ret)
+		return ERR_PTR(ret);
+
+	drm_mode_config_reset(&kms->drm);
+
+	ret = drm_dev_register(&kms->drm, 0);
+	if (ret)
+		return ERR_PTR(ret);
+
+	drm_kms_helper_poll_init(&kms->drm);
+	drm_client_setup(&kms->drm, NULL);
+	return kms;
+}
+
+void appledrm_kms_unregister(struct appledrm_kms_handle *kms)
+{
+	u32 i;
+
+	if (!kms)
+		return;
+
+	drm_kms_helper_poll_fini(&kms->drm);
+	for (i = 0; i < kms->nr_crtcs; i++)
+		hrtimer_cancel(&kms->crtcs[i].idle_timer);
+	drm_dev_unregister(&kms->drm);
+	drm_atomic_helper_shutdown(&kms->drm);
+}
+
+void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms)
+{
+	if (kms)
+		drm_kms_helper_hotplug_event(&kms->drm);
+}
+
+void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, u64 hw_ktime_ns)
+{
+	struct appledrm_crtc *ac;
+	struct drm_pending_vblank_event *ev;
+	unsigned long flags;
+
+	if (!kms || crtc_idx >= kms->nr_crtcs)
+		return;
+
+	ac = &kms->crtcs[crtc_idx];
+	spin_lock_irqsave(&ac->event_lock, flags);
+	ac->last_hw_vblank_ts = ns_to_ktime(hw_ktime_ns);
+	spin_unlock_irqrestore(&ac->event_lock, flags);
+
+	drm_crtc_handle_vblank(&ac->base);
+
+	spin_lock_irqsave(&ac->event_lock, flags);
+	ev = ac->pending_event;
+	ac->pending_event = NULL;
+	ac->swap_in_flight = false;
+	spin_unlock_irqrestore(&ac->event_lock, flags);
+
+	if (ev) {
+		spin_lock_irqsave(&kms->drm.event_lock, flags);
+		drm_crtc_send_vblank_event(&ac->base, ev);
+		spin_unlock_irqrestore(&kms->drm.event_lock, flags);
+	}
+}

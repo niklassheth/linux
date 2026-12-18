@@ -29,10 +29,10 @@ use crate::hw::m4;
 use crate::hw::m5;
 use crate::hw::wire_common::{
     AbortSwapsReqV26, AllocateBufferReq, AllocateBufferResp, BoolArgV26, GetUintPropResp,
-    MapBufReq, MapBufRespV26, MapRegReqModern, MapRegRespModern, ObjPropIntReq, PropChunkReq,
-    PropEndReq, ReadEdtDataReq, ReadEdtDataRespV26, RectWire, RtBandwidthCompact,
-    RtBandwidthLegacy, SetDigitalOutModeReq, SetFrameSyncPropsReqV26, SetMatrixReq, SurfaceModern,
-    SwapCompleteIntentV26, SwapCompleteV26, SwapStartReqV26, UnmapPiodmaReqV26, SWAP_SURFACES,
+    MapBufReq, MapBufRespV26, MapRegReqModern, MapRegRespModern, ObjPropIntReq, PropEndReq,
+    ReadEdtDataReq, ReadEdtDataRespV26, RectWire, RtBandwidthCompact, RtBandwidthLegacy,
+    SetDigitalOutModeReq, SetFrameSyncPropsReqV26, SetMatrixReq, SurfaceModern,
+    SwapCompleteIntentV26, SwapStartReqV26, UnmapPiodmaReqV26, SWAP_SURFACES,
 };
 use crate::iface::{ModeSelection, PowerTransition, Rect, RefreshIntervals};
 use crate::iomfb_rpc::{
@@ -120,7 +120,8 @@ enum BootStep {
     AfterSetDisplayRefreshProps,
 }
 
-/// Mutable IOMFB RPC & property state protected by [`IomfbCore::state`].
+/// Mutable IOMFB RPC & property state heap-allocated inside [`IomfbCore::state`]
+/// so `IomfbCore::new()` uses minimal kernel stack (< 256 bytes).
 struct IomfbState {
     shmem_cpu: *mut u8,
     shmem_dva: u64,
@@ -156,6 +157,33 @@ struct IomfbState {
 // SAFETY: `shmem_cpu` is exclusively accessed while holding `IomfbCore::state`.
 unsafe impl Send for IomfbState {}
 
+impl IomfbState {
+    /// Allocates and initializes `IomfbState` directly on the heap via `KBox::new_uninit`
+    /// to avoid placing ~10 KiB on the 16 KiB kernel stack.
+    fn new_boxed(disp_regs: &[PhysRange]) -> Result<KBox<Self>> {
+        let mut uninit = KBox::<Self>::new_uninit(GFP_KERNEL)?;
+        let ptr = uninit.as_mut_ptr();
+        // SAFETY: zero-initializing the entire `IomfbState` sets all pointers to NULL,
+        // `Option` fields to `None`, `ChannelStack` depths to 0, `MemTable` slots to `None`,
+        // `BootStep` to `Idle` (discriminant 0), and then we overwrite the `KVec` fields
+        // cleanly with `KVec::new()`.
+        unsafe {
+            core::ptr::write_bytes(ptr, 0, 1);
+            core::ptr::addr_of_mut!((*ptr).prop_buf).write(KVec::new());
+            core::ptr::addr_of_mut!((*ptr).timing_modes).write(KVec::new());
+            core::ptr::addr_of_mut!((*ptr).color_modes).write(KVec::new());
+            core::ptr::addr_of_mut!((*ptr).mem).write(MemTable::new());
+            core::ptr::addr_of_mut!((*ptr).boot_step).write(BootStep::Idle);
+            core::ptr::addr_of_mut!((*ptr).boot_cb_ctx).write(None);
+            let mut boxed = uninit.assume_init();
+            for &r in disp_regs {
+                let _ = boxed.mem.push_disp_reg(r);
+            }
+            Ok(boxed)
+        }
+    }
+}
+
 /// Temporary callback host adapter allowing `dispatch_rx_callback` to mutate
 /// `IomfbState` while invoking `IomfbHostOps` without lifetime variance issues.
 struct CbHost {
@@ -184,56 +212,20 @@ pub struct IomfbCore {
     last_swap_id: AtomicU32,
     last_hw_ts: AtomicU64,
     #[pin]
-    state: Mutex<IomfbState>,
+    state: Mutex<KBox<IomfbState>>,
     #[pin]
     ack_wq: CondVar,
 }
 
 impl IomfbCore {
     /// Creates a new IOMFB core bound to `cfg` and host callbacks `ops`.
+    #[inline(never)]
     pub fn new(
         cfg: &'static ChipConfig,
         ops: Arc<dyn IomfbHostOps>,
         disp_regs: &[PhysRange],
     ) -> Result<Arc<Self>> {
-        let mut mem = MemTable::new();
-        for &r in disp_regs {
-            let _ = mem.push_disp_reg(r);
-        }
-
-        let st = IomfbState {
-            shmem_cpu: core::ptr::null_mut(),
-            shmem_dva: 0,
-            channels: [
-                ChannelStack::new(),
-                ChannelStack::new(),
-                ChannelStack::new(),
-                ChannelStack::new(),
-                ChannelStack::new(),
-                ChannelStack::new(),
-            ],
-            mem,
-            dma_ptrs: [None; crate::common::mem::MAX_MAPPINGS],
-            swaps: SwapTracker::new(),
-            prop_name: [0; 64],
-            prop_name_len: 0,
-            prop_buf: KVec::new(),
-            timing_modes: KVec::new(),
-            color_modes: KVec::new(),
-            attrs: ParsedDisplayAttrs::default(),
-            refresh_intervals: RefreshIntervals::default(),
-            ack_seq: 0,
-            last_ack_len: 0,
-            last_ack_buf: [0; 256],
-            boot_step: BootStep::Idle,
-            boot_cb_ctx: None,
-            fw_initialized: false,
-            boot_1_seen: false,
-            connected: false,
-            backlight_enabled: false,
-            power_state: 0,
-            active_mode: None,
-        };
+        let st = IomfbState::new_boxed(disp_regs)?;
 
         Arc::pin_init(
             try_pin_init!(Self {
@@ -352,7 +344,7 @@ impl IomfbCore {
             st.last_ack_len = copy_len;
 
             if st.boot_step != BootStep::Idle {
-                self.advance_boot_step(&mut st)?
+                self.advance_boot_step(&mut **st)?
             } else {
                 st.ack_seq = st.ack_seq.wrapping_add(1);
                 None
@@ -481,36 +473,29 @@ impl IomfbCore {
                 return Err(ENODEV);
             }
             let shmem_ptr = st.shmem_cpu;
-            let mut channels = [
-                ChannelStack::new(),
-                ChannelStack::new(),
-                ChannelStack::new(),
-                ChannelStack::new(),
-                ChannelStack::new(),
-                ChannelStack::new(),
-            ];
-            core::mem::swap(&mut channels, &mut st.channels);
+            let st_ptr: *mut IomfbState = &mut **st;
             let mut host = CbHost {
                 cfg: self.cfg,
                 ops: self.ops.clone(),
-                st: &mut *st as *mut IomfbState,
+                st: st_ptr,
                 deferred_hotplug: None,
                 deferred_swap: None,
             };
 
-            // SAFETY: `shmem_ptr` is exclusively accessed under `self.state`.
+            // SAFETY: `shmem_ptr` is exclusively accessed under `self.state`;
+            // `channels` inside `st_ptr` is disjoint from every other field accessed by callbacks.
             let shmem = unsafe { shmem_as_mut_slice(shmem_ptr) };
+            let channels = unsafe { &mut (*st_ptr).channels };
             let res = dispatch_rx_callback(
                 &mut host,
                 table,
                 self.cfg.rpc_quirks,
                 shmem,
-                &mut channels,
+                channels,
                 ctx,
                 offset,
                 length,
             );
-            core::mem::swap(&mut channels, &mut st.channels);
 
             let action = match res {
                 Ok((_tag, _name, act)) => act,
@@ -699,8 +684,13 @@ impl IomfbCore {
 
         match self.cfg.iomfb_abi {
             IomfbAbi::V26_6M4 => {
+                // Heap-allocate the 0x1bd8-byte SwapSubmitReq to avoid kernel stack overflow.
+                let mut req_uninit = KBox::<m4::wire::SwapSubmitReq>::new_uninit(GFP_KERNEL)?;
                 // SAFETY: all fields in `SwapSubmitReq` are zero-safe wire primitives.
-                let mut req: m4::wire::SwapSubmitReq = unsafe { core::mem::zeroed() };
+                let mut req = unsafe {
+                    core::ptr::write_bytes(req_uninit.as_mut_ptr(), 0, 1);
+                    req_uninit.assume_init()
+                };
                 req.swap.swap_id = Le32::new(swap_id);
                 req.swap.swap_enabled = Le32::new(1);
                 req.swap.has_completion = 1;
@@ -730,8 +720,13 @@ impl IomfbCore {
                 let _ = self.call::<m4::methods::SwapSubmit>(false, &req)?;
             }
             IomfbAbi::V27_3M5 => {
+                // Heap-allocate the 0x1e80-byte SwapSubmitReq to avoid kernel stack overflow.
+                let mut req_uninit = KBox::<m5::wire::SwapSubmitReq>::new_uninit(GFP_KERNEL)?;
                 // SAFETY: all fields in M5 `SwapSubmitReq` are zero-safe wire primitives.
-                let mut req: m5::wire::SwapSubmitReq = unsafe { core::mem::zeroed() };
+                let mut req = unsafe {
+                    core::ptr::write_bytes(req_uninit.as_mut_ptr(), 0, 1);
+                    req_uninit.assume_init()
+                };
                 req.swap.swap_id = Le32::new(swap_id);
                 req.swap.swap_enabled = Le32::new(1);
                 req.swap.has_completion = 1;
@@ -967,15 +962,21 @@ fn cb_prop_chunk(
     raw_in: &[u8],
     _raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
-    if raw_in.len() >= core::mem::size_of::<PropChunkReq>() {
-        let req = PropChunkReq::read_from_slice(&raw_in[..core::mem::size_of::<PropChunkReq>()])?;
-        let chunk_len = (req.length.get() as usize).min(req.data.len());
+    // `PropChunkReq`: data[0x1000], offset: Le32 @ 0x1000, length: Le32 @ 0x1004.
+    if raw_in.len() >= 0x1008 {
+        let raw_len = u32::from_le_bytes([
+            raw_in[0x1004],
+            raw_in[0x1005],
+            raw_in[0x1006],
+            raw_in[0x1007],
+        ]) as usize;
+        let chunk_len = raw_len.min(0x1000);
         // Cap untrusted firmware property blobs at 1 MiB.
         if host.st().prop_buf.len().saturating_add(chunk_len) <= 1024 * 1024 {
             let _ = host
                 .st()
                 .prop_buf
-                .extend_from_slice(&req.data[..chunk_len], GFP_KERNEL);
+                .extend_from_slice(&raw_in[..chunk_len], GFP_KERNEL);
         }
     }
     Ok(CallbackAction::AckNow)
@@ -1284,12 +1285,19 @@ fn cb_swap_complete(
     raw_in: &[u8],
     _raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
-    if raw_in.len() >= core::mem::size_of::<SwapCompleteV26>() {
-        let req = SwapCompleteV26::read_from_slice(
-            &raw_in[..core::mem::size_of::<SwapCompleteV26>()],
-        )?;
-        let swap_id = req.swap_id.get();
-        let hw_ts = req.timestamps[0].get();
+    // `SwapCompleteV26`: swap_id @ 0x0, timestamps[0] @ 0x27 (avoid copying 0x730B onto stack).
+    if raw_in.len() >= 0x2f {
+        let swap_id = u32::from_le_bytes([raw_in[0], raw_in[1], raw_in[2], raw_in[3]]);
+        let hw_ts = u64::from_le_bytes([
+            raw_in[0x27],
+            raw_in[0x28],
+            raw_in[0x29],
+            raw_in[0x2a],
+            raw_in[0x2b],
+            raw_in[0x2c],
+            raw_in[0x2d],
+            raw_in[0x2e],
+        ]);
         host.st().swaps.record_complete(swap_id, Some(hw_ts));
         host.deferred_swap = Some((swap_id, hw_ts));
     }

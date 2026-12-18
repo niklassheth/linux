@@ -318,49 +318,56 @@ fn try_bind_kms() {
     let Some(f) = fabric() else {
         return;
     };
-    let mut st = f.state.lock();
-    if !st.kms_handle.is_null() || st.parent_dev.is_null() || st.engines.is_empty() {
-        return;
-    }
-
-    let mut topo = KmsTopology::default();
-    topo.nr_crtcs = st.engines.len().min(shim::MAX_CRTCS) as u32;
-    topo.planes_per_crtc = st
-        .engines
-        .first()
-        .map(|e| e.cfg.plane_caps.max_planes as u32)
-        .unwrap_or(4);
-
-    let xbar = st.xbar.as_ref();
-    let nports = st.ports.len().min(MAX_PORTS);
-    topo.nr_ports = nports as u32;
-    let mut initial_hpd_ports = KVec::new();
-    for i in 0..nports {
-        let p = &st.ports[i].port;
-        let (w_mm, h_mm) = p.panel_size_mm().unwrap_or((0, 0));
-        topo.ports[i] = KmsPortInfo {
-            port_id: p.id().0,
-            connector_type: p.connector_type() as u32,
-            possible_crtcs: xbar.map(|x| x.possible_engines_mask(p.id())).unwrap_or(0),
-            width_mm: w_mm,
-            height_mm: h_mm,
-        };
-        if p.link_state().hpd {
-            let _ = initial_hpd_ports.push(p.id(), GFP_KERNEL);
+    let (parent_dev, topo, initial_hpd_ports) = {
+        let st = f.state.lock();
+        if !st.kms_handle.is_null() || st.parent_dev.is_null() || st.engines.is_empty() {
+            return;
         }
-    }
 
-    // SAFETY: `st.parent_dev` is the bound `apple,display-subsystem` platform device.
-    let handle = unsafe { shim::appledrm_kms_register(st.parent_dev, &topo) };
+        let mut topo = KmsTopology::default();
+        topo.nr_crtcs = st.engines.len().min(shim::MAX_CRTCS) as u32;
+        topo.planes_per_crtc = st
+            .engines
+            .first()
+            .map(|e| e.cfg.plane_caps.max_planes as u32)
+            .unwrap_or(4);
+
+        let xbar = st.xbar.as_ref();
+        let nports = st.ports.len().min(MAX_PORTS);
+        topo.nr_ports = nports as u32;
+        let mut initial_hpd_ports = KVec::new();
+        for i in 0..nports {
+            let p = &st.ports[i].port;
+            let (w_mm, h_mm) = p.panel_size_mm().unwrap_or((0, 0));
+            topo.ports[i] = KmsPortInfo {
+                port_id: p.id().0,
+                connector_type: p.connector_type() as u32,
+                possible_crtcs: xbar.map(|x| x.possible_engines_mask(p.id())).unwrap_or(0),
+                width_mm: w_mm,
+                height_mm: h_mm,
+            };
+            if p.link_state().hpd {
+                let _ = initial_hpd_ports.push(p.id(), GFP_KERNEL);
+            }
+        }
+        (st.parent_dev, topo, initial_hpd_ports)
+    };
+
+    // Call `appledrm_kms_register` OUTSIDE `f.state` lock because `drm_client_setup`
+    // immediately invokes `connector_detect` / `get_modes` callbacks into Rust.
+    // SAFETY: `parent_dev` is the bound `apple,display-subsystem` platform device.
+    let handle = unsafe { shim::appledrm_kms_register(parent_dev, &topo) };
     if !handle.is_null() && (handle as isize) > 0 {
-        st.kms_handle = handle;
+        {
+            let mut st = f.state.lock();
+            st.kms_handle = handle;
+        }
         pr_info!(
             "appledrm: registered Rust DCP DRM card ({} CRTCs, {} ports, headless-ready)\n",
             topo.nr_crtcs,
             topo.nr_ports
         );
     }
-    drop(st);
 
     for pid in initial_hpd_ports.iter() {
         notify_port_event(*pid, true, false, 0);

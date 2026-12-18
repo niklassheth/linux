@@ -21,6 +21,7 @@
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_crtc_helper.h>
@@ -524,6 +525,10 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 				return ERR_CAST(plane);
 
 			drm_plane_helper_add(plane, &appledrm_plane_helper_funcs);
+			drm_plane_create_blend_mode_property(plane,
+							     BIT(DRM_MODE_BLEND_PREMULTI) |
+							     BIT(DRM_MODE_BLEND_COVERAGE) |
+							     BIT(DRM_MODE_BLEND_PIXEL_NONE));
 			if (p == 0)
 				primary = plane;
 		}

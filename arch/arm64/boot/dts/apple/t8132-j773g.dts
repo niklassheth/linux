@@ -114,6 +114,8 @@
 
 &dcp {
 	status = "okay";
+	power-domains = <&ps_disp_fe>, <&ps_disp_cpu>;
+	power-domain-names = "fe", "cpu";
 	/* Expose the primary and overlay surfaces. */
 	apple,iomfb-surfaces = <1 1 0 0>;
 	apple,iomfb-surface-order = <0 1>;

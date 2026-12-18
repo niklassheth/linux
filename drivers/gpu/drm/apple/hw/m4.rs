@@ -189,14 +189,14 @@ pub mod wire {
 pub mod methods {
     use super::*;
 
-    iomfb_method!(pub struct LateInitSignal, tag = b"A000", name = "IOMFB::late_init_signal", req = (), resp = ());
+    iomfb_method!(pub struct LateInitSignal, tag = b"A000", name = "IOMFB::late_init_signal", req = BoolArgV26 [4], resp = Le32 [4]);
     iomfb_method!(pub struct SetupVideoLimits, tag = b"A029", name = "IOMFB::setup_video_limits", req = (), resp = ());
     iomfb_method!(pub struct UpdateNotifyClients, tag = b"A035", name = "IOMFB::update_notify_clients", req = [u8; 108] [108], resp = ());
     iomfb_method!(pub struct PmuServiceMatched, tag = b"A131", name = "IOMFB::pmu_service_matched", req = (), resp = ());
     iomfb_method!(pub struct BacklightServiceMatched, tag = b"A132", name = "IOMFB::backlight_service_matched", req = (), resp = ());
-    iomfb_method!(pub struct SetCreateDfb, tag = b"A385", name = "IOMFB::set_create_dfb", req = BoolArgV26 [4], resp = ());
+    iomfb_method!(pub struct SetCreateDfb, tag = b"A385", name = "IOMFB::set_create_dfb", req = (), resp = ());
     iomfb_method!(pub struct SetTemperatureHint, tag = b"A386", name = "IOMFB::vi_set_temperature_hint", req = Le32 [4], resp = ());
-    iomfb_method!(pub struct StartSignal, tag = b"A401", name = "IOMFB::start_signal", req = (), resp = ());
+    iomfb_method!(pub struct StartSignal, tag = b"A401", name = "IOMFB::start_signal", req = (), resp = Le32 [4]);
     iomfb_method!(pub struct SwapStart, tag = b"A406", name = "IOMFB::swap_start", req = SwapStartReqV26 [0x10], resp = SwapStartRespV26 [0x8]);
     iomfb_method!(pub struct SwapSubmit, tag = b"A407", name = "IOMFB::swap_submit", req = wire::SwapSubmitReq [0x1bd8], resp = SwapSubmitRespV26 [0xc]);
     iomfb_method!(pub struct SetDisplayDevice, tag = b"A411", name = "IOMFB::set_display_device", req = Le32 [4], resp = Le32 [4]);
@@ -206,12 +206,12 @@ pub mod methods {
     iomfb_method!(pub struct SetMatrix, tag = b"A423", name = "IOMFB::set_matrix", req = SetMatrixReq [0x50], resp = Le32 [4]);
     iomfb_method!(pub struct GetColorRemapMode, tag = b"A427", name = "IOMFB::get_color_remap_mode", req = GetColorRemapModeReq [8], resp = GetColorRemapModeResp [8]);
     iomfb_method!(pub struct SetParameter, tag = b"A442", name = "IOMFB::set_parameter_dcp", req = SetParameterReq [0x28], resp = Le32 [4]);
-    iomfb_method!(pub struct CreateDefaultFb, tag = b"A446", name = "IOMFB::create_default_fb", req = (), resp = ());
+    iomfb_method!(pub struct CreateDefaultFb, tag = b"A446", name = "IOMFB::create_default_fb", req = (), resp = Le32 [4]);
     iomfb_method!(pub struct EnableVideoPowerSavings, tag = b"A450", name = "IOMFB::enable_disable_video_power_savings", req = BoolArgV26 [4], resp = Le32 [4]);
     iomfb_method!(pub struct FirstClientOpen, tag = b"A457", name = "IOMFB::first_client_open", req = (), resp = Le32 [4]);
     iomfb_method!(pub struct LastClientClose, tag = b"A458", name = "IOMFB::last_client_close", req = LastClientCloseReq [4], resp = Le32 [4]);
-    iomfb_method!(pub struct SetDisplayRefreshProperties, tag = b"A465", name = "IOMFB::set_display_refresh_properties", req = [u8; 0x34] [0x34], resp = Le32 [4]);
-    iomfb_method!(pub struct FlushSupportsPower, tag = b"A468", name = "IOMFB::flush_supports_power", req = BoolArgV26 [4], resp = Le32 [4]);
+    iomfb_method!(pub struct SetDisplayRefreshProperties, tag = b"A465", name = "IOMFB::set_display_refresh_properties", req = (), resp = Le32 [4]);
+    iomfb_method!(pub struct FlushSupportsPower, tag = b"A468", name = "IOMFB::flush_supports_power", req = BoolArgV26 [4], resp = ());
     iomfb_method!(pub struct AbortSwaps, tag = b"A469", name = "IOMFB::abort_swaps_dcp", req = AbortSwapsReqV26 [8], resp = Le32 [4]);
     iomfb_method!(pub struct SetPowerState, tag = b"A473", name = "IOMFB::set_power_state", req = SetPowerStateReqV26 [0x10], resp = SetPowerStateResp [8]);
     iomfb_method!(pub struct FinishWake, tag = b"A474", name = "IOMFB::finish_wake", req = (), resp = Le32 [4]);

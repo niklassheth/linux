@@ -110,6 +110,7 @@ impl rtkit::Operations for DcpRtkitOps {
     fn crashed(data: ArcBorrow<'_, DcpEngine>, _crashlog: Option<&[u8]>) {
         pr_err!("engine {} ({}) RTKit crashed!\n", data.id.0, data.cfg.name);
         data.lifecycle.lock().mark_crashed();
+        data.iomfb.mark_crashed();
     }
 
     fn recv_message(data: ArcBorrow<'_, DcpEngine>, endpoint: u8, message: u64) {

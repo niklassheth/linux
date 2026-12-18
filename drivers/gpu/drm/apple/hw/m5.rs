@@ -179,15 +179,15 @@ pub(crate) mod wire {
 pub(crate) mod methods {
     use super::*;
 
-    iomfb_method!(pub(crate) struct LateInitSignal, tag = b"A000", name = "IOMFB::late_init_signal", req = (), resp = ());
+    iomfb_method!(pub(crate) struct LateInitSignal, tag = b"A000", name = "IOMFB::late_init_signal", req = wire::BoolArgM5 [4], resp = Le32 [4]);
     iomfb_method!(pub(crate) struct SetupVideoLimits, tag = b"A027", name = "IOMFB::setup_video_limits", req = (), resp = ());
     iomfb_method!(pub(crate) struct UpdateNotifyClients, tag = b"A033", name = "IOMFB::update_notify_clients", req = [u8; 108] [108], resp = ());
     iomfb_method!(pub(crate) struct PmuServiceMatched, tag = b"A136", name = "IOMFB::pmu_service_matched", req = (), resp = ());
     iomfb_method!(pub(crate) struct BacklightServiceMatched, tag = b"A137", name = "IOMFB::backlight_service_matched", req = (), resp = ());
     iomfb_method!(pub(crate) struct GetModeInfo, tag = b"A364", name = "IOMFB::get_mode_info", req = GetModeInfoReqV26 [0x7c], resp = GetModeInfoRespV26 [0x74]);
-    iomfb_method!(pub(crate) struct SetCreateDfb, tag = b"A390", name = "IOMFB::set_create_dfb", req = wire::BoolArgM5 [4], resp = ());
+    iomfb_method!(pub(crate) struct SetCreateDfb, tag = b"A390", name = "IOMFB::set_create_dfb", req = (), resp = ());
     iomfb_method!(pub(crate) struct SetTemperatureHint, tag = b"A391", name = "IOMFB::vi_set_temperature_hint", req = Le32 [4], resp = ());
-    iomfb_method!(pub(crate) struct StartSignal, tag = b"A400", name = "IOMFB::start_signal", req = (), resp = ());
+    iomfb_method!(pub(crate) struct StartSignal, tag = b"A400", name = "IOMFB::start_signal", req = (), resp = Le32 [4]);
     iomfb_method!(pub(crate) struct FirstClientOpen, tag = b"A451", name = "IOMFB::first_client_open", req = (), resp = Le32 [4]);
     iomfb_method!(pub(crate) struct SwapStart, tag = b"A456", name = "IOMFB::swap_start", req = SwapStartReqV26 [0x10], resp = SwapStartRespV26 [0x8]);
     iomfb_method!(pub(crate) struct SwapSubmit, tag = b"A457", name = "IOMFB::swap_submit", req = wire::SwapSubmitReq [0x1e80], resp = SwapSubmitRespV26 [0xc]);
@@ -198,10 +198,10 @@ pub(crate) mod methods {
     iomfb_method!(pub(crate) struct SetMatrix, tag = b"A473", name = "IOMFB::set_matrix", req = SetMatrixReq [0x50], resp = Le32 [4]);
     iomfb_method!(pub(crate) struct GetColorRemapMode, tag = b"A477", name = "IOMFB::get_color_remap_mode", req = GetColorRemapModeReq [8], resp = GetColorRemapModeResp [8]);
     iomfb_method!(pub(crate) struct SetParameter, tag = b"A500", name = "IOMFB::set_parameter_dcp", req = SetParameterReq [0x28], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct CreateDefaultFb, tag = b"A504", name = "IOMFB::create_default_fb", req = (), resp = ());
+    iomfb_method!(pub(crate) struct CreateDefaultFb, tag = b"A504", name = "IOMFB::create_default_fb", req = (), resp = Le32 [4]);
     iomfb_method!(pub(crate) struct EnableVideoPowerSavings, tag = b"A508", name = "IOMFB::enable_disable_video_power_savings", req = wire::BoolArgM5 [4], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SetDisplayRefreshProperties, tag = b"A526", name = "IOMFB::set_display_refresh_properties", req = [u8; 0x34] [0x34], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct FlushSupportsPower, tag = b"A529", name = "IOMFB::flush_supports_power", req = wire::BoolArgM5 [4], resp = Le32 [4]);
+    iomfb_method!(pub(crate) struct SetDisplayRefreshProperties, tag = b"A526", name = "IOMFB::set_display_refresh_properties", req = (), resp = Le32 [4]);
+    iomfb_method!(pub(crate) struct FlushSupportsPower, tag = b"A529", name = "IOMFB::flush_supports_power", req = wire::BoolArgM5 [4], resp = ());
     iomfb_method!(pub(crate) struct SetPowerState, tag = b"A535", name = "IOMFB::set_power_state", req = SetPowerStateReqV26 [0x10], resp = SetPowerStateResp [8]);
     iomfb_method!(pub(crate) struct FinishWake, tag = b"A536", name = "IOMFB::finish_wake", req = (), resp = Le32 [4]);
 }

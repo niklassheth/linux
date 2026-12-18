@@ -208,6 +208,7 @@ pub struct IomfbCore {
     cfg: &'static ChipConfig,
     ops: Arc<dyn IomfbHostOps>,
     ready: AtomicBool,
+    crashed: AtomicBool,
     connected_flag: AtomicBool,
     last_swap_id: AtomicU32,
     last_hw_ts: AtomicU64,
@@ -232,6 +233,7 @@ impl IomfbCore {
                 cfg,
                 ops,
                 ready: AtomicBool::new(false),
+                crashed: AtomicBool::new(false),
                 connected_flag: AtomicBool::new(false),
                 last_swap_id: AtomicU32::new(0),
                 last_hw_ts: AtomicU64::new(0),
@@ -240,6 +242,13 @@ impl IomfbCore {
             }),
             GFP_KERNEL,
         )
+    }
+
+    /// Marks the IOMFB coprocessor crashed and wakes any blocked RPC waiters.
+    pub fn mark_crashed(&self) {
+        self.crashed.store(true, Ordering::Release);
+        self.ready.store(false, Ordering::Release);
+        self.ack_wq.notify_all();
     }
 
     /// Allocates the 1 MiB IOMFB shmem window, sends `SET_SHMEM` on EP `0x37`,
@@ -266,11 +275,11 @@ impl IomfbCore {
 
         let mut st = self.state.lock();
         while !st.fw_initialized {
+            if self.crashed.load(Ordering::Acquire) || st.shmem_cpu.is_null() {
+                return Err(ENODEV);
+            }
             if self.ack_wq.wait_interruptible(&mut st) {
                 return Err(EINTR);
-            }
-            if st.shmem_cpu.is_null() {
-                return Err(ENODEV);
             }
         }
         Ok(())
@@ -415,25 +424,30 @@ impl IomfbCore {
             BootStep::AfterFlushSupportsPower => {
                 st.boot_step = BootStep::AfterLateInitSignal;
                 let (c, off, len, _) = match abi {
-                    IomfbAbi::V26_6M4 => {
-                        prepare_tx_packet::<m4::methods::LateInitSignal>(shmem, &mut st.channels, false, &())?
-                    }
-                    IomfbAbi::V27_3M5 => {
-                        prepare_tx_packet::<m5::methods::LateInitSignal>(shmem, &mut st.channels, false, &())?
-                    }
+                    IomfbAbi::V26_6M4 => prepare_tx_packet::<m4::methods::LateInitSignal>(
+                        shmem,
+                        &mut st.channels,
+                        false,
+                        &BoolArgV26::new(true),
+                    )?,
+                    IomfbAbi::V27_3M5 => prepare_tx_packet::<m5::methods::LateInitSignal>(
+                        shmem,
+                        &mut st.channels,
+                        false,
+                        &m5::wire::BoolArgM5::new(true),
+                    )?,
                 };
                 IomfbRtkitMsg::encode_msg(c, len, off)
             }
             BootStep::AfterLateInitSignal => {
                 st.boot_step = BootStep::AfterSetDisplayRefreshProps;
-                let empty = [0u8; 0x34];
                 let (c, off, len, _) = match abi {
                     IomfbAbi::V26_6M4 => {
                         prepare_tx_packet::<m4::methods::SetDisplayRefreshProperties>(
                             shmem,
                             &mut st.channels,
                             false,
-                            &empty,
+                            &(),
                         )?
                     }
                     IomfbAbi::V27_3M5 => {
@@ -441,7 +455,7 @@ impl IomfbCore {
                             shmem,
                             &mut st.channels,
                             false,
-                            &empty,
+                            &(),
                         )?
                     }
                 };
@@ -500,7 +514,10 @@ impl IomfbCore {
 
             let action = match res {
                 Ok((_tag, _name, act)) => act,
-                Err(_e) => CallbackAction::AckNow,
+                Err(e) => {
+                    pr_warn!("IOMFB cb dispatch err {:?} (ctx={:?}, off={:#x}, len={:#x})\n", e, ctx, offset, length);
+                    CallbackAction::AckNow
+                }
             };
 
             let boot_doorbell = if action == CallbackAction::DeferAck && st.boot_step == BootStep::AfterSetCreateDfb {
@@ -511,13 +528,13 @@ impl IomfbCore {
                         shmem2,
                         &mut st.channels,
                         false,
-                        &BoolArgV26::new(false),
+                        &(),
                     ),
                     IomfbAbi::V27_3M5 => prepare_tx_packet::<m5::methods::SetCreateDfb>(
                         shmem2,
                         &mut st.channels,
                         false,
-                        &m5::wire::BoolArgM5::new(false),
+                        &(),
                     ),
                 };
                 tx.ok().map(|(c, off, len, _)| IomfbRtkitMsg::encode_msg(c, len, off))
@@ -570,9 +587,11 @@ impl IomfbCore {
 
         let mut st = self.state.lock();
         while st.ack_seq != expected_seq {
-            let _ = self.ack_wq.wait_interruptible(&mut st);
-            if st.shmem_cpu.is_null() {
+            if self.crashed.load(Ordering::Acquire) || st.shmem_cpu.is_null() {
                 return Err(ENODEV);
+            }
+            if self.ack_wq.wait_interruptible(&mut st) {
+                return Err(EINTR);
             }
         }
         let resp_len = core::mem::size_of::<M::Resp>();
@@ -603,6 +622,7 @@ impl IomfbCore {
                 let _ = self.call::<m5::methods::StartSignal>(false, &())?;
             }
         }
+        pr_info!("IOMFB run_startup complete!\n");
         Ok(())
     }
 

@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple MacBook Pro (14-inch, M5 Pro, 2026)
+ *
+ * target-type: K114s (Mac17,13)
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t6050.dtsi"
+#include "t6050-cpufreq.dtsi"
+#include "t6050-gpu.dtsi"
+#include "t6050-aop.dtsi"
+#include "t6050-mtp.dtsi"
+#include "t6050-sep.dtsi"
+#include "t6050-ane.dtsi"
+#include "t6050-avd.dtsi"
+#include "t6050-ave.dtsi"
+#include <dt-bindings/leds/common.h>
+
+/ {
+	compatible = "apple,k114s", "apple,t6050", "apple,arm-platform";
+	model = "Apple MacBook Pro (14-inch, M5 Pro, 2026)";
+	chassis-type = "laptop";
+
+	aliases {
+		keyboard = &keyboard;
+		pmp = &pmp;
+		rtc1 = &wdt;
+		serial0 = &serial0;
+		wifi-control = &centauri_control;
+		bluetooth0 = &bluetooth0;
+		wifi0 = &wifi0;
+	};
+
+	led-controller {
+		compatible = "pwm-leds";
+
+		led-0 {
+			pwms = <&fpwm0 0 40000>;
+			label = "kbd_backlight";
+			function = LED_FUNCTION_KBD_BACKLIGHT;
+			color = <LED_COLOR_ID_WHITE>;
+			max-brightness = <255>;
+			default-state = "keep";
+		};
+
+		/* Rear glowing Apple logo backlight (ADT /arm-io/pwm1/bklb-backlight, 25 kHz) */
+		led-1 {
+			pwms = <&fpwm1 0 40000>;
+			label = "logo_backlight";
+			color = <LED_COLOR_ID_WHITE>;
+			max-brightness = <255>;
+			default-state = "keep";
+		};
+	};
+
+	vreg_pcie0_port0: regulator-pcie0-port0 {
+		compatible = "regulator-fixed";
+		regulator-name = "pwren-pcie0-port0";
+		gpio = <&smc_gpio 19 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <100000>;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		stdout-path = "serial0:115200n8";
+		linux,pci-probe-only = <1>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+	};
+
+	memory@10000000000 {
+		device_type = "memory";
+		reg = <0x100 0 0xc 0>; /* To be filled by loader */
+	};
+};
+
+&serial0 {
+	status = "okay";
+};
+
+&fpwm0 {
+	status = "okay";
+};
+
+&fpwm1 {
+	status = "okay";
+};
+
+&dwc3_0 {
+	status = "okay";
+};
+
+&dwc3_1 {
+	status = "disabled";
+};
+
+&pmp_report_soc_ni0 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni1 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni2 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni3 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni4 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni5 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni6 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni7 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni8 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni9 {
+	apple,always-on;
+};
+
+&pmp_report_atc0 {
+	apple,always-on;
+};
+
+&pmp_report_atc1 {
+	apple,always-on;
+};
+
+&pmp_report_atc2 {
+	apple,always-on;
+};
+
+&pmp_report_ans {
+	apple,always-on;
+};
+
+&pmp_report {
+	status = "okay";
+};
+
+/* MTP keyboard and Force Touch trackpad */
+&mtp {
+	status = "okay";
+};
+
+&mtp_mbox {
+	status = "okay";
+};
+
+&mtp_dart {
+	status = "okay";
+};
+
+&mtp_dockchannel {
+	status = "okay";
+};
+
+&mtp_hid {
+	status = "okay";
+	wakeup-source;
+
+	multi-touch {
+		firmware-name = "apple/tpmtfw-k114s.bin";
+		reset-gpios = <&smc_pcio_gpio 0x1c GPIO_ACTIVE_LOW>;
+	};
+
+	mtp {
+	};
+
+	keyboard: keyboard {
+		hid-country-code = <0>;
+		apple,keyboard-layout-id = <0>;
+	};
+
+	stm {
+	};
+
+	actuator {
+	};
+
+	tp-accel {
+	};
+};
+
+&aop_dart {
+	status = "okay";
+};
+
+&aop_mbox {
+	status = "okay";
+};
+
+&aop_second_host_mbox {
+	status = "okay";
+};
+
+&aop_second_host {
+	status = "okay";
+};
+
+&aop {
+	status = "okay";
+};
+
+&sep_dart {
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
+};
+
+&ane_dart0 {
+	status = "okay";
+};
+
+&ane_dart1 {
+	status = "okay";
+};
+
+&ane_dart2 {
+	status = "okay";
+};
+
+&ane {
+	status = "okay";
+};
+
+&avd_dart {
+	status = "okay";
+};
+
+&avd {
+	status = "okay";
+};
+
+&ave0_dart0 {
+	status = "okay";
+};
+
+&ave0_dart1 {
+	status = "okay";
+};
+
+&ave0 {
+	status = "okay";
+};
+
+/* Headphone jack codec on i2c2 (ADT /arm-io/i2c2/audio-codec-output) */
+&i2c2 {
+	status = "okay";
+
+	jack_codec: codec@4b {
+		compatible = "cirrus,cs42l84";
+		reg = <0x4b>;
+		#sound-dai-cells = <0>;
+		reset-gpios = <&pinctrl_ap 139 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 134 IRQ_TYPE_LEVEL_LOW>;
+		sound-name-prefix = "Jack";
+	};
+};
+
+/* PCIe0: Centauri N1 wireless on port 0, SDXC card reader on port 1 */
+&pcie1_dart {
+	status = "okay";
+};
+
+&pcie0 {
+	iommu-map = <0x100 &pcie0_dart 1 3>,
+		    <0x200 &pcie1_dart 1 1>;
+};
+
+&port00 {
+	power-supply = <&vreg_pcie0_port0>;
+	bus-range = <1 1>;
+
+	centauri_control: control@0 {
+		compatible = "apple,t2026-centauri-control", "pci106b,1900",
+			     "pci106b,1901";
+		reg = <0x10000 0 0 0 0>;
+		firmware-name = "apple/centauri/experimental-prepared.ftab";
+	};
+
+	wifi0: wifi@0,1 {
+		compatible = "apple,t2026-centauri-wifi", "pci106b,1902";
+		reg = <0x10100 0 0 0 0>;
+		apple,control = <&centauri_control>;
+		local-mac-address = [00 00 00 00 00 00];
+	};
+
+	bluetooth0: bluetooth@0,2 {
+		compatible = "apple,t2026-centauri-bluetooth", "pci106b,1903";
+		reg = <0x10200 0 0 0 0>;
+		apple,control = <&centauri_control>;
+		local-bd-address = [00 00 00 00 00 00];
+	};
+};
+
+&port01 {
+	/* ADT function-sd_pwr_en: SMC pcIO pin 0x19 (25). */
+	pwren-gpios = <&smc_pcio_gpio 25 GPIO_ACTIVE_HIGH>;
+	bus-range = <2 2>;
+	status = "okay";
+
+	sdhci0: mmc@0,0 {
+		compatible = "pci17a0,9755";
+		reg = <0x20000 0 0 0 0>;
+		cd-inverted;
+		wp-inverted;
+	};
+};
+
+&port02 {
+	status = "disabled";
+};
+
+#include "hwmon-common.dtsi"
+#include "hwmon-laptop.dtsi"
+
+&smc_hwmon {
+	fan-F0Ac {
+		apple,key-id = "F0Ac";
+		apple,fan-mode = "F0md";
+		label = "Fan 1";
+	};
+
+	fan-F1Ac {
+		apple,key-id = "F1Ac";
+		apple,fan-mode = "F1md";
+		label = "Fan 2";
+	};
+};

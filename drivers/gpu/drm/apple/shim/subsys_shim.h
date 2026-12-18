@@ -42,8 +42,8 @@ void *appledrm_subsys_ioremap_res0(struct device *dev);
 void appledrm_subsys_expected_counts(u32 *nr_engines_out, u32 *nr_ports_out);
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
 				 u8 *out_buf, size_t max_len);
-int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *paddr_out, u32 *size_out,
-				      u32 *doorbell_bit_out);
+int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *res_start_out, u64 *res_size_out,
+				      u32 *disp_idx_out, u32 *offset_out);
 u64 appledrm_subsys_clk_get_rate(struct device *dev);
 u64 appledrm_subsys_cntvct(void);
 u64 appledrm_subsys_ktime_get_ns(void);

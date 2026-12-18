@@ -12,11 +12,17 @@
  */
 
 #include <linux/aperture.h>
+#include <linux/dma-mapping.h>
 #include <linux/hrtimer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/scatterlist.h>
+#include <linux/set_memory.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+
+#include <asm/cacheflush.h>
+#include <asm/tlbflush.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic.h>
@@ -442,16 +448,142 @@ static const struct drm_mode_config_funcs appledrm_mode_config_funcs = {
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
+#define APPLEDRM_DART_PAGE_SIZE 16384
+
+struct appledrm_gem_object {
+	struct drm_gem_dma_object dma;
+	struct sg_table *scanout_sgt;
+};
+
+static void appledrm_gem_restore_direct_map(struct appledrm_gem_object *obj)
+{
+	struct scatterlist *sg;
+	unsigned int i;
+
+	if (!obj->scanout_sgt)
+		return;
+
+	for_each_sg(obj->scanout_sgt->sgl, sg, obj->scanout_sgt->orig_nents, i) {
+		struct page *page = sg_page(sg);
+		unsigned int nr_pages = PAGE_ALIGN(sg->offset + sg->length) >> PAGE_SHIFT;
+		unsigned int j;
+
+		for (j = 0; j < nr_pages; j++)
+			set_direct_map_default_noflush(page + j);
+	}
+
+	flush_tlb_all();
+	sg_free_table(obj->scanout_sgt);
+	kfree(obj->scanout_sgt);
+	obj->scanout_sgt = NULL;
+}
+
+static void appledrm_gem_free(struct drm_gem_object *gem_obj)
+{
+	struct appledrm_gem_object *obj =
+		container_of(to_drm_gem_dma_obj(gem_obj), struct appledrm_gem_object, dma);
+
+	appledrm_gem_restore_direct_map(obj);
+	drm_gem_dma_free(&obj->dma);
+}
+
+static const struct drm_gem_object_funcs appledrm_gem_funcs = {
+	.free = appledrm_gem_free,
+	.print_info = drm_gem_dma_object_print_info,
+	.get_sg_table = drm_gem_dma_object_get_sg_table,
+	.vmap = drm_gem_dma_object_vmap,
+	.mmap = drm_gem_dma_object_mmap,
+	.vm_ops = &drm_gem_dma_vm_ops,
+};
+
+static struct drm_gem_object *appledrm_gem_create_object(struct drm_device *drm, size_t size)
+{
+	struct appledrm_gem_object *obj = kzalloc(sizeof(*obj), GFP_KERNEL);
+
+	if (!obj)
+		return ERR_PTR(-ENOMEM);
+	obj->dma.base.funcs = &appledrm_gem_funcs;
+	return &obj->dma.base;
+}
+
+static int appledrm_gem_remove_direct_map(struct drm_gem_dma_object *dma_obj)
+{
+	struct appledrm_gem_object *obj =
+		container_of(dma_obj, struct appledrm_gem_object, dma);
+	struct scatterlist *sg;
+	unsigned int i;
+	int ret = 0;
+
+	if (!can_set_direct_map())
+		return 0;
+
+	obj->scanout_sgt = drm_gem_dma_get_sg_table(dma_obj);
+	if (IS_ERR(obj->scanout_sgt)) {
+		ret = PTR_ERR(obj->scanout_sgt);
+		obj->scanout_sgt = NULL;
+		return ret;
+	}
+
+	for_each_sg(obj->scanout_sgt->sgl, sg, obj->scanout_sgt->orig_nents, i) {
+		struct page *page = sg_page(sg);
+		unsigned int nr_pages = PAGE_ALIGN(sg->offset + sg->length) >> PAGE_SHIFT;
+		unsigned int j;
+
+		for (j = 0; j < nr_pages; j++) {
+			unsigned long start = (unsigned long)page_address(page + j);
+
+			/* Retire AMCC cache-directory entries before removing linear WB alias. */
+			dcache_clean_inval_poc(start, start + PAGE_SIZE);
+			ret = set_direct_map_invalid_noflush(page + j);
+			if (ret)
+				goto err_restore;
+		}
+	}
+
+	flush_tlb_all();
+	return 0;
+
+err_restore:
+	appledrm_gem_restore_direct_map(obj);
+	return ret;
+}
+
+static int appledrm_gem_dumb_create(struct drm_file *file_priv, struct drm_device *drm,
+				    struct drm_mode_create_dumb *args)
+{
+	struct drm_gem_dma_object *dma_obj;
+	int ret;
+
+	args->pitch = ALIGN(DIV_ROUND_UP(args->width * args->bpp, 8), 64);
+	args->size = round_up(args->pitch * args->height, APPLEDRM_DART_PAGE_SIZE);
+
+	dma_obj = drm_gem_dma_create(drm, args->size);
+	if (IS_ERR(dma_obj))
+		return PTR_ERR(dma_obj);
+
+	ret = appledrm_gem_remove_direct_map(dma_obj);
+	if (ret) {
+		drm_gem_object_put(&dma_obj->base);
+		return ret;
+	}
+
+	ret = drm_gem_handle_create(file_priv, &dma_obj->base, &args->handle);
+	drm_gem_object_put(&dma_obj->base);
+	return ret;
+}
+
 DEFINE_DRM_GEM_DMA_FOPS(appledrm_fops);
 
 static const struct drm_driver appledrm_driver = {
-	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
+	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC |
+			   DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
 	.fops = &appledrm_fops,
 	.name = "apple",
 	.desc = "Apple Silicon Rust DCP DRM driver",
 	.major = 2,
 	.minor = 0,
-	DRM_GEM_DMA_DRIVER_OPS_VMAP,
+	.gem_create_object = appledrm_gem_create_object,
+	DRM_GEM_DMA_DRIVER_OPS_VMAP_WITH_DUMB_CREATE(appledrm_gem_dumb_create),
 	DRM_FBDEV_DMA_DRIVER_OPS,
 };
 
@@ -482,6 +614,10 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 		return ERR_PTR(-EINVAL);
 
 	appledrm_remove_optional_boot_fb();
+
+	ret = dma_set_mask_and_coherent(parent, DMA_BIT_MASK(42));
+	if (ret)
+		return ERR_PTR(ret);
 
 	kms = devm_drm_dev_alloc(parent, &appledrm_driver, struct appledrm_kms_handle, drm);
 	if (IS_ERR(kms))

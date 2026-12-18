@@ -147,9 +147,10 @@ extern "C" {
     ) -> c_int;
     pub fn appledrm_subsys_of_get_bw_scratch(
         dev: *mut c_void,
-        paddr_out: *mut u64,
-        size_out: *mut u32,
-        doorbell_bit_out: *mut u32,
+        res_start_out: *mut u64,
+        res_size_out: *mut u64,
+        disp_idx_out: *mut u32,
+        offset_out: *mut u32,
     ) -> c_int;
     pub fn appledrm_subsys_clk_get_rate(dev: *mut c_void) -> u64;
     pub fn appledrm_subsys_cntvct() -> u64;

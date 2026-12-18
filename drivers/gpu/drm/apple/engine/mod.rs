@@ -473,8 +473,8 @@ impl DcpEngine {
     /// Programs display mode & enables display power on this engine.
     pub fn enable_output(&self, sel: ModeSelection) -> Result<()> {
         self.wake_and_boot()?;
-        self.iomfb.set_mode(sel)?;
-        self.iomfb.set_power_state(true, PowerTransition::None)
+        self.iomfb.set_power_state(true, PowerTransition::None)?;
+        self.iomfb.set_mode(sel)
     }
 
     /// Aborts swaps and powers off display output.
@@ -640,41 +640,59 @@ impl platform::Driver for DcpEngineDriver {
         // SAFETY: `dev_raw` is valid; attaches `fe` (and `cpu` only if `DirectPmgrCpu`) + PMP.
         let _ = unsafe { shim::appledrm_subsys_pm_attach(dev_raw, allow_cpu, &mut pm) };
 
-        let mut bw_paddr = 0u64;
-        let mut bw_size = 0u32;
-        let mut bw_db_bit = 0u32;
-        // SAFETY: reads optional `apple,bw-scratch` DT phandle (3-cell or 0-cell).
-        let bw_scratch = if unsafe {
+        let mut bw_res_start = 0u64;
+        let mut bw_res_size = 0u64;
+        let mut bw_disp_idx = 0u32;
+        let mut bw_offset = 0u32;
+        // SAFETY: reads optional `apple,bw-scratch` DT phandle (3-cell `<addr_idx disp_idx offset>`).
+        let (bw_scratch, bw_reg_slot) = if unsafe {
             shim::appledrm_subsys_of_get_bw_scratch(
                 dev_raw,
-                &mut bw_paddr,
-                &mut bw_size,
-                &mut bw_db_bit,
+                &mut bw_res_start,
+                &mut bw_res_size,
+                &mut bw_disp_idx,
+                &mut bw_offset,
             )
         } == 0
+            && bw_res_size > 0
         {
-            Some((bw_paddr, bw_db_bit))
+            let range = PhysRange {
+                start: bw_res_start,
+                end: bw_res_start.saturating_add(bw_res_size - 1),
+            };
+            (
+                Some((bw_res_start.saturating_add(bw_offset as u64), 0u32)),
+                Some((bw_disp_idx as usize, range)),
+            )
         } else {
-            None
+            (None, None)
         };
         // SAFETY: reads optional display clock rate.
         let clk_hz = unsafe { shim::appledrm_subsys_clk_get_rate(dev_raw) };
 
-        // Collect all DT display MMIO windows (`reg` index 1..N) into `MemTable` allowlist.
-        let mut disp_regs = KVec::new();
+        // Collect all DT display MMIO windows (`reg` index 1..N) plus optional
+        // `apple,bw-scratch` window at its explicit `disp_idx` slot.
+        let mut disp_regs = [None; crate::common::mem::MAX_DISP_REGISTERS];
+        let mut slot = 0usize;
         for idx in 1u32..8u32 {
+            if slot >= disp_regs.len() {
+                break;
+            }
             if let Some(res) = pdev.resource_by_index(idx) {
                 let start = res.start() as u64;
                 let size = res.size() as u64;
                 if size > 0 {
-                    let _ = disp_regs.push(
-                        PhysRange {
-                            start,
-                            end: start.saturating_add(size - 1),
-                        },
-                        GFP_KERNEL,
-                    );
+                    disp_regs[slot] = Some(PhysRange {
+                        start,
+                        end: start.saturating_add(size - 1),
+                    });
+                    slot += 1;
                 }
+            }
+        }
+        if let Some((bw_idx, bw_range)) = bw_reg_slot {
+            if bw_idx < disp_regs.len() {
+                disp_regs[bw_idx] = Some(bw_range);
             }
         }
 

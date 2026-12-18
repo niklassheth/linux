@@ -305,43 +305,34 @@ int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
 	return (int)copy_len;
 }
 
-int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *paddr_out, u32 *size_out,
-				      u32 *doorbell_bit_out)
+int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *res_start_out, u64 *res_size_out,
+				      u32 *disp_idx_out, u32 *offset_out)
 {
 	struct of_phandle_args args;
 	struct resource res;
 	int ret;
 
-	if (!dev || !dev->of_node || !paddr_out || !size_out || !doorbell_bit_out)
+	if (!dev || !dev->of_node || !res_start_out || !res_size_out ||
+	    !disp_idx_out || !offset_out)
 		return -EINVAL;
 
-	ret = of_parse_phandle_with_fixed_args(dev->of_node, "apple,bw-scratch", 3, 0, &args);
-	if (ret == 0) {
+	ret = of_parse_phandle_with_args(dev->of_node, "apple,bw-scratch",
+					 "#apple,bw-scratch-cells", 0, &args);
+	if (ret == 0 && args.args_count == 3) {
 		ret = of_address_to_resource(args.np, args.args[0], &res);
 		of_node_put(args.np);
 		if (ret)
 			return ret;
-		*paddr_out = (u64)res.start + (u64)args.args[2];
-		*size_out = (u32)resource_size(&res);
-		*doorbell_bit_out = args.args[1];
+		*res_start_out = (u64)res.start;
+		*res_size_out = (u64)resource_size(&res);
+		*disp_idx_out = args.args[1];
+		*offset_out = args.args[2];
 		return 0;
 	}
+	if (ret == 0)
+		of_node_put(args.np);
 
-	/* Fallback for simple 0-arg phandle */
-	{
-		struct device_node *np = of_parse_phandle(dev->of_node, "apple,bw-scratch", 0);
-
-		if (!np)
-			return -ENOENT;
-		ret = of_address_to_resource(np, 0, &res);
-		of_node_put(np);
-		if (ret)
-			return ret;
-		*paddr_out = (u64)res.start;
-		*size_out = (u32)resource_size(&res);
-		*doorbell_bit_out = 0;
-		return 0;
-	}
+	return -ENOENT;
 }
 
 u64 appledrm_subsys_clk_get_rate(struct device *dev)

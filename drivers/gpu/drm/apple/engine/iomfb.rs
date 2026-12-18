@@ -148,6 +148,7 @@ struct IomfbState {
     /// Boot handshake completion flag (`D121`/`D120` `boot_1` + `Initialized`).
     fw_initialized: bool,
     boot_1_seen: bool,
+    surfaces_cleared: bool,
     connected: bool,
     backlight_enabled: bool,
     power_state: u64,
@@ -160,7 +161,7 @@ unsafe impl Send for IomfbState {}
 impl IomfbState {
     /// Allocates and initializes `IomfbState` directly on the heap via `KBox::new_uninit`
     /// to avoid placing ~10 KiB on the 16 KiB kernel stack.
-    fn new_boxed(disp_regs: &[PhysRange]) -> Result<KBox<Self>> {
+    fn new_boxed(disp_regs: &[Option<PhysRange>]) -> Result<KBox<Self>> {
         let mut uninit = KBox::<Self>::new_uninit(GFP_KERNEL)?;
         let ptr = uninit.as_mut_ptr();
         // SAFETY: zero-initializing the entire `IomfbState` sets all pointers to NULL,
@@ -176,8 +177,10 @@ impl IomfbState {
             core::ptr::addr_of_mut!((*ptr).boot_step).write(BootStep::Idle);
             core::ptr::addr_of_mut!((*ptr).boot_cb_ctx).write(None);
             let mut boxed = uninit.assume_init();
-            for &r in disp_regs {
-                let _ = boxed.mem.push_disp_reg(r);
+            for (idx, slot) in disp_regs.iter().enumerate() {
+                if let Some(r) = *slot {
+                    let _ = boxed.mem.set_disp_reg(idx, r);
+                }
             }
             Ok(boxed)
         }
@@ -224,7 +227,7 @@ impl IomfbCore {
     pub fn new(
         cfg: &'static ChipConfig,
         ops: Arc<dyn IomfbHostOps>,
-        disp_regs: &[PhysRange],
+        disp_regs: &[Option<PhysRange>],
     ) -> Result<Arc<Self>> {
         let st = IomfbState::new_boxed(disp_regs)?;
 
@@ -703,6 +706,14 @@ impl IomfbCore {
             }
         };
 
+        let first_swap = {
+            let mut st = self.state.lock();
+            let first = !st.surfaces_cleared;
+            st.surfaces_cleared = true;
+            first
+        };
+        const IOMFB_SET_BACKGROUND: u32 = 1 << 31;
+
         match self.cfg.iomfb_abi {
             IomfbAbi::V26_6M4 => {
                 // Heap-allocate the 0x1bd8-byte SwapSubmitReq to avoid kernel stack overflow.
@@ -713,15 +724,22 @@ impl IomfbCore {
                     req_uninit.assume_init()
                 };
                 req.swap.swap_id = Le32::new(swap_id);
-                req.swap.swap_enabled = Le32::new(1);
                 req.swap.has_completion = 1;
-                req.clear = Le32::new(if sub.clear { 1 } else { 0 });
                 req.surf2_null = [1; 6];
+                req.unk_u32_ptr_null = 1;
+                req.unk_u32_out_null = 1;
 
+                let mut swap_enabled = if first_swap {
+                    req.swap.bg_color = Le32::new(0xFF00_0000);
+                    IOMFB_SET_BACKGROUND | 0x7
+                } else {
+                    0u32
+                };
                 let mut any_surface = false;
                 for i in 0..SWAP_SURFACES {
                     if let Some((surf, iova, src, dst)) = sub.surfaces[i] {
                         any_surface = true;
+                        swap_enabled |= 1u32 << i;
                         req.surf[i] = surf;
                         req.surf_iova[i] = Le64::new(iova);
                         req.surf_null[i] = 0;
@@ -732,7 +750,13 @@ impl IomfbCore {
                         req.surf_null[i] = 1;
                     }
                 }
-                req.swap.presents_surface = if any_surface { 1 } else { 0 };
+                if !any_surface || sub.clear {
+                    swap_enabled |= IOMFB_SET_BACKGROUND;
+                    req.swap.bg_color = Le32::new(0xFF00_0000);
+                    req.clear = Le32::new(1);
+                }
+                req.swap.swap_enabled = Le32::new(swap_enabled);
+                req.swap.presents_surface = 1;
                 if let Some(nits) = sub.brightness_nits {
                     if self.cfg.backlight_model == BacklightModel::Binary64Nits {
                         req.swap.set_brightness(nits);
@@ -749,15 +773,22 @@ impl IomfbCore {
                     req_uninit.assume_init()
                 };
                 req.swap.swap_id = Le32::new(swap_id);
-                req.swap.swap_enabled = Le32::new(1);
                 req.swap.has_completion = 1;
-                req.clear = Le32::new(if sub.clear { 1 } else { 0 });
                 req.surf2_null = [1; 6];
+                req.unk_u32_ptr_null = 1;
+                req.unk_u32_out_null = 1;
 
+                let mut swap_enabled = if first_swap {
+                    req.swap.bg_color = Le32::new(0xFF00_0000);
+                    IOMFB_SET_BACKGROUND | 0x7
+                } else {
+                    0u32
+                };
                 let mut any_surface = false;
                 for i in 0..SWAP_SURFACES {
                     if let Some((surf, iova, src, dst)) = sub.surfaces[i] {
                         any_surface = true;
+                        swap_enabled |= 1u32 << i;
                         req.surf[i] = surf;
                         req.surf_iova[i] = Le64::new(iova);
                         req.surf_null[i] = 0;
@@ -768,7 +799,13 @@ impl IomfbCore {
                         req.surf_null[i] = 1;
                     }
                 }
-                req.swap.presents_surface = if any_surface { 1 } else { 0 };
+                if !any_surface || sub.clear {
+                    swap_enabled |= IOMFB_SET_BACKGROUND;
+                    req.swap.bg_color = Le32::new(0xFF00_0000);
+                    req.clear = Le32::new(1);
+                }
+                req.swap.swap_enabled = Le32::new(swap_enabled);
+                req.swap.presents_surface = 1;
                 if let Some(nits) = sub.brightness_nits {
                     match self.cfg.backlight_model {
                         BacklightModel::LinearNitsWithPlanes | BacklightModel::OledPanel => {
@@ -1113,25 +1150,36 @@ fn cb_map_reg(
     let req = MapRegReqModern::read_from_slice(
         &raw_in[..core::mem::size_of::<MapRegReqModern>().min(raw_in.len())],
     )?;
-    let range = host.st().mem.get_disp_reg(req.index.get())?;
-    let size = range.len() as usize;
-    let dva = host.ops.dma_map_reg(range.start, size)?;
-    let _id = match host.st().mem.insert(MemEntryKind::PhysReg {
-        paddr: range.start,
-        dva,
-        size: range.len(),
-    }) {
-        Ok(id) => id,
-        Err(e) => {
-            host.ops.dma_unmap_reg(dva, size);
-            return Err(e);
+    let resp = match host.st().mem.get_disp_reg(req.index.get()) {
+        Ok(range) => {
+            let dva = if host.cfg.map_reg_direct_pa {
+                range.start
+            } else {
+                let size = range.len() as usize;
+                let mapped = host.ops.dma_map_reg(range.start, size)?;
+                let _ = host.st().mem.insert(MemEntryKind::PhysReg {
+                    paddr: range.start,
+                    dva: mapped,
+                    size: range.len(),
+                });
+                mapped
+            };
+            MapRegRespModern {
+                dva: Le64::new(dva),
+                addr: Le64::new(range.start),
+                length: Le64::new(range.len()),
+                ret: Le32::new(0),
+            }
         }
-    };
-    let resp = MapRegRespModern {
-        dva: Le64::new(dva),
-        addr: Le64::new(range.start),
-        length: Le64::new(range.len()),
-        ret: Le32::new(0),
+        Err(_) => {
+            pr_warn!("IOMFB D411 map_reg: invalid reg index {}\n", req.index.get());
+            MapRegRespModern {
+                dva: Le64::new(0),
+                addr: Le64::new(0),
+                length: Le64::new(0),
+                ret: Le32::new(1),
+            }
+        }
     };
     if raw_out.len() >= core::mem::size_of_val(&resp) {
         resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;

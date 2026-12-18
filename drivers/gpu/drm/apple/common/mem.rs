@@ -98,10 +98,22 @@ impl MemTable {
         Ok(())
     }
 
+    /// Registers a DT-declared display register window at an explicit slot index.
+    pub fn set_disp_reg(&mut self, index: usize, range: PhysRange) -> Result<()> {
+        if index >= MAX_DISP_REGISTERS || range.start > range.end {
+            return Err(EINVAL);
+        }
+        self.disp_regs[index] = Some(range);
+        if index + 1 > self.nr_disp_regs {
+            self.nr_disp_regs = index + 1;
+        }
+        Ok(())
+    }
+
     /// Looks up a DT-declared display register window by index (`D411` `map_reg`).
     pub fn get_disp_reg(&self, index: u32) -> Result<PhysRange> {
         let idx = usize::try_from(index).map_err(|_| EINVAL)?;
-        if idx >= self.nr_disp_regs {
+        if idx >= MAX_DISP_REGISTERS {
             return Err(EINVAL);
         }
         self.disp_regs[idx].ok_or(EINVAL)
@@ -119,7 +131,7 @@ impl MemTable {
             .and_then(|v| v.checked_sub(1))
             .ok_or(EINVAL)?;
 
-        for slot in &self.disp_regs[..self.nr_disp_regs] {
+        for slot in &self.disp_regs {
             if let Some(range) = slot {
                 if range.contains_range(paddr, end) {
                     return Ok(aligned);

@@ -166,6 +166,8 @@ pub struct ChipConfig {
     pub has_second_host: bool,
     /// Startup opens `FirstClientOpen` before `StartSignal` (M5 27.3.0).
     pub first_client_before_start: bool,
+    /// `D411` `map_reg` returns register-window physical addresses directly (DART-bypass stream).
+    pub map_reg_direct_pa: bool,
 }
 
 impl ChipConfig {
@@ -188,6 +190,7 @@ impl ChipConfig {
         has_aop_dcp_control: false,
         has_second_host: false,
         first_client_before_start: false,
+        map_reg_direct_pa: true,
     };
 
     /// M4 (`t8132`) internal eDP panel display engine (MacBook Air `J713`/`J715`, iMac `J623`).
@@ -220,6 +223,7 @@ impl ChipConfig {
         has_aop_dcp_control: false,
         has_second_host: false,
         first_client_before_start: false,
+        map_reg_direct_pa: true,
     };
 
     /// M4 Pro (`t6040`) internal panel display engine.
@@ -266,6 +270,7 @@ impl ChipConfig {
         has_aop_dcp_control: false,
         has_second_host: false,
         first_client_before_start: true,
+        map_reg_direct_pa: true,
     };
 
     /// M5 (`t8142`) internal LCD panel display engine.

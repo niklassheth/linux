@@ -89,11 +89,9 @@ fn convert_plane_desc(raw: &KmsPlaneDesc) -> PlaneFrameDesc {
 pub extern "C" fn appledrm_rs_connector_detect(port_id: u32) -> bool {
     let pid = PortId(port_id);
     if let Some(eng) = coordinator::engine_for_port(pid) {
-        if eng.iomfb.is_connected() {
-            return true;
-        }
+        return eng.iomfb.is_connected();
     }
-    coordinator::get_port(pid).map_or(false, |p| p.link_state().hpd)
+    false
 }
 
 /// Connector `get_modes` hook called by `shim/kms_shim.c`.

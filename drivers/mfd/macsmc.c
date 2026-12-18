@@ -157,16 +157,20 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
 		return ret;
 
 	if (rsize) {
+		size_t copy_size = min_t(size_t, ret, rsize);
+
 		/*
 		 * Small data <= 4 bytes is returned as part of the reply
 		 * message which is sent over the mailbox FIFO. Everything
 		 * bigger has to be copied from SRAM which is mapped as
-		 * Device memory.
+		 * Device memory. Clamp to the actual reply size so callers
+		 * passing a larger destination buffer do not read past the
+		 * SMC SRAM shared-memory window.
 		 */
 		if (rsize <= 4)
-			memcpy(rbuf, &rdata, rsize);
-		else
-			memcpy_fromio(rbuf, smc->shmem.iomem, rsize);
+			memcpy(rbuf, &rdata, copy_size);
+		else if (copy_size)
+			memcpy_fromio(rbuf, smc->shmem.iomem, copy_size);
 	}
 
 	return ret;

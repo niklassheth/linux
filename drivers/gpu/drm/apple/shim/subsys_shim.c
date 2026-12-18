@@ -13,6 +13,7 @@
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
+#include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/ktime.h>
 #include <linux/mux/consumer.h>
@@ -52,6 +53,32 @@ void appledrm_subsys_dma_free(struct device *dev, size_t size, void *cpu_ptr, u6
 {
 	if (dev && cpu_ptr && size)
 		dma_free_coherent(dev, size, cpu_ptr, (dma_addr_t)dva);
+}
+
+void *appledrm_subsys_rtkit_map_iova(struct device *dev, u64 iova, size_t size)
+{
+	struct iommu_domain *dom;
+	phys_addr_t paddr;
+
+	if (!dev || !iova || !size)
+		return NULL;
+
+	dom = iommu_get_domain_for_dev(dev);
+	if (!dom)
+		return NULL;
+
+	paddr = iommu_iova_to_phys(dom, (dma_addr_t)iova);
+	if (!paddr)
+		return NULL;
+
+	/* Map write-combined to avoid WB AMCC directory state faults on DCP RAM. */
+	return memremap(paddr, size, MEMREMAP_WC);
+}
+
+void appledrm_subsys_rtkit_unmap_iova(void *cpu_ptr)
+{
+	if (cpu_ptr)
+		memunmap(cpu_ptr);
 }
 
 int appledrm_subsys_dma_map_reg(struct device *dev, u64 paddr, size_t size, u64 *dva_out)

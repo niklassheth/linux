@@ -305,6 +305,7 @@ impl IomfbCore {
                 }
                 self.ready.store(true, Ordering::Release);
                 self.ack_wq.notify_all();
+                pr_info!("IOMFB firmware Initialized (abi={:?})\n", self.cfg.iomfb_abi);
                 Ok(())
             }
             IomfbRtkitMsg::Rpc {
@@ -999,6 +1000,7 @@ fn cb_prop_end(
     match name {
         "TimingElements" => {
             if let Ok(modes) = parse_timing_elements(&host.st().prop_buf) {
+                pr_info!("IOMFB parsed {} timing modes from TimingElements\n", modes.len());
                 host.st().timing_modes = modes;
             }
         }
@@ -1274,6 +1276,7 @@ fn cb_hotplug_v26(
     _raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
     let connected = raw_in.first().copied().unwrap_or(0) != 0;
+    pr_info!("IOMFB D575 hotplug: connected={}\n", connected);
     host.st().connected = connected;
     host.deferred_hotplug = Some(connected);
     Ok(CallbackAction::AckNow)

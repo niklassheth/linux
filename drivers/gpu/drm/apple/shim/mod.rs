@@ -110,6 +110,8 @@ pub type BlGetCallback = unsafe extern "C" fn(ctx: *mut c_void) -> u32;
 extern "C" {
     pub fn appledrm_subsys_dma_alloc(dev: *mut c_void, size: usize, dva_out: *mut u64) -> *mut u8;
     pub fn appledrm_subsys_dma_free(dev: *mut c_void, size: usize, cpu_ptr: *mut u8, dva: u64);
+    pub fn appledrm_subsys_rtkit_map_iova(dev: *mut c_void, iova: u64, size: usize) -> *mut u8;
+    pub fn appledrm_subsys_rtkit_unmap_iova(cpu_ptr: *mut u8);
     pub fn appledrm_subsys_dma_map_reg(
         dev: *mut c_void,
         paddr: u64,

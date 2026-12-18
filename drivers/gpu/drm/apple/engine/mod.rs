@@ -57,16 +57,17 @@ use crate::xbar::EngineId;
 /// Size of the ASC coprocessor register window (`ASC_CPU_CONTROL` at `0x44`).
 const ASC_MMIO_SIZE: usize = 0x1000;
 
-/// Coherent DMA buffer implementing `rtkit::Buffer` for RTKit system endpoints
-/// (crashlog, syslog, oslog, ioreport).
+/// Coherent DMA or WC-remapped RTKit buffer implementing `rtkit::Buffer` for
+/// RTKit system endpoints (crashlog, syslog, oslog, ioreport).
 pub struct DcpRtkitBuf {
     dev_raw: *mut c_void,
     cpu_ptr: *mut u8,
     dva: u64,
     size: usize,
+    is_mapped: bool,
 }
 
-// SAFETY: `DcpRtkitBuf` owns a unique coherent DMA allocation freed on Drop.
+// SAFETY: `DcpRtkitBuf` owns a unique coherent DMA or WC-remapped region freed on Drop.
 unsafe impl Send for DcpRtkitBuf {}
 
 impl rtkit::Buffer for DcpRtkitBuf {
@@ -76,7 +77,7 @@ impl rtkit::Buffer for DcpRtkitBuf {
 
     fn buf(&mut self) -> Result<IoSysMap<'_, Region>> {
         let region = Region::ptr_try_from_raw_parts_mut(self.cpu_ptr, self.size)?;
-        // SAFETY: `cpu_ptr` is a valid coherent DMA mapping of `self.size` bytes.
+        // SAFETY: `cpu_ptr` is a valid coherent DMA or WC-remapped region of `self.size` bytes.
         Ok(IoSysMap::Sys(unsafe { SysMem::new(region) }))
     }
 }
@@ -84,9 +85,14 @@ impl rtkit::Buffer for DcpRtkitBuf {
 impl Drop for DcpRtkitBuf {
     fn drop(&mut self) {
         if !self.cpu_ptr.is_null() && self.size > 0 {
-            // SAFETY: frees the matching coherent DMA buffer allocated via `dma_alloc`.
-            unsafe {
-                shim::appledrm_subsys_dma_free(self.dev_raw, self.size, self.cpu_ptr, self.dva);
+            if self.is_mapped {
+                // SAFETY: unmaps WC region created by `appledrm_subsys_rtkit_map_iova`.
+                unsafe { shim::appledrm_subsys_rtkit_unmap_iova(self.cpu_ptr) };
+            } else {
+                // SAFETY: frees coherent DMA buffer allocated via `dma_alloc`.
+                unsafe {
+                    shim::appledrm_subsys_dma_free(self.dev_raw, self.size, self.cpu_ptr, self.dva);
+                }
             }
         }
     }
@@ -102,7 +108,7 @@ impl rtkit::Operations for DcpRtkitOps {
     type Buffer = DcpRtkitBuf;
 
     fn crashed(data: ArcBorrow<'_, DcpEngine>, _crashlog: Option<&[u8]>) {
-        pr_err!("appledrm: engine {} ({}) RTKit crashed!\n", data.id.0, data.cfg.name);
+        pr_err!("engine {} ({}) RTKit crashed!\n", data.id.0, data.cfg.name);
         data.lifecycle.lock().mark_crashed();
     }
 
@@ -122,6 +128,23 @@ impl rtkit::Operations for DcpRtkitOps {
             cpu_ptr,
             dva,
             size,
+            is_mapped: false,
+        })
+    }
+
+    fn shmem_map(data: ArcBorrow<'_, DcpEngine>, iova: usize, size: usize) -> Result<DcpRtkitBuf> {
+        // SAFETY: `data.dev_raw` is valid for the lifetime of `DcpEngine`.
+        let cpu_ptr =
+            unsafe { shim::appledrm_subsys_rtkit_map_iova(data.dev_raw, iova as u64, size) };
+        if cpu_ptr.is_null() {
+            return Err(EINVAL);
+        }
+        Ok(DcpRtkitBuf {
+            dev_raw: data.dev_raw,
+            cpu_ptr,
+            dva: iova as u64,
+            size,
+            is_mapped: true,
         })
     }
 }
@@ -150,7 +173,7 @@ impl EngineTransportBridge {
         }
         // SAFETY: `ptr` points to the pinned `rtkit::RtKit<DcpRtkitOps>` while engine is alive.
         let rtk = unsafe { &*(ptr as *const rtkit::RtKit<DcpRtkitOps>) };
-        rtk.send_message_shared(ep, msg, false)
+        rtk.send_message_shared(ep, msg, true)
     }
 }
 
@@ -358,10 +381,11 @@ impl DcpEngine {
         if let Some(afk) = self.afk_endpoint(endpoint) {
             if let Err(e) = afk.handle_rtkit_msg(message) {
                 pr_warn!(
-                    "appledrm: engine {} AFK ep {:#x} err {:?}\n",
+                    "engine {} AFK ep {:#x} err {:?} (raw={:#x})\n",
                     self.id.0,
                     endpoint,
-                    e
+                    e,
+                    message
                 );
             }
         }
@@ -531,7 +555,8 @@ impl LifecycleOps for DcpEngine {
             rtk.as_mut().prepare_retained_resume()?;
             rtk.as_mut().boot_retained()
         } else {
-            rtk.as_mut().boot()
+            // `wake()` performs full RTKit boot + IOP_PWR_STATE_ON handshake.
+            rtk.as_mut().wake()
         }
     }
 

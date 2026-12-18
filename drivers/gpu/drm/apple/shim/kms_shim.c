@@ -29,6 +29,7 @@
 #include <drm/drm_edid.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_fb_dma_helper.h>
+#include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_dma_helper.h>
@@ -451,6 +452,7 @@ static const struct drm_driver appledrm_driver = {
 	.major = 2,
 	.minor = 0,
 	DRM_GEM_DMA_DRIVER_OPS_VMAP,
+	DRM_FBDEV_DMA_DRIVER_OPS,
 };
 
 /* Optional simplefb aperture handoff — succeeds cleanly even when /vram is absent (Goal #4). */

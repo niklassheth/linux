@@ -22,6 +22,8 @@ struct appledrm_pm_handles {
 /* DMA & PIODMA helpers */
 void *appledrm_subsys_dma_alloc(struct device *dev, size_t size, u64 *dva_out);
 void appledrm_subsys_dma_free(struct device *dev, size_t size, void *cpu_ptr, u64 dva);
+void *appledrm_subsys_rtkit_map_iova(struct device *dev, u64 iova, size_t size);
+void appledrm_subsys_rtkit_unmap_iova(void *cpu_ptr);
 int appledrm_subsys_dma_map_reg(struct device *dev, u64 paddr, size_t size, u64 *dva_out);
 void appledrm_subsys_dma_unmap_reg(struct device *dev, u64 dva, size_t size);
 int appledrm_subsys_piodma_map(struct device *piodma_dev, struct device *dcp_dev,

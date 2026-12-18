@@ -105,8 +105,9 @@ impl EngineLifecycle {
             EngineState::Running => return Ok(()),
             EngineState::Booting => {
                 // Already powered (e.g. iBoot-active engine being adopted):
-                // ensure PMP report and RTKit are online.
+                // ensure ASC CPU_RUN is asserted, PMP reported, and RTKit woken.
                 ops.pmp_report(true)?;
+                ops.set_asc_cpu_run(true)?;
                 ops.rtkit_wake(false)?;
                 return Ok(());
             }

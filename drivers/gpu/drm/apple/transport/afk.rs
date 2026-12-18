@@ -307,6 +307,10 @@ impl AfkEndpoint {
 
     /// Dispatches one 64-bit RTKit message received on `self.ep`.
     pub fn handle_rtkit_msg(&self, raw: u64) -> Result<()> {
+        // Firmware replies `RBEP_INIT_ACK` (`0xa0`) to our `RBEP_INIT` (`0x80`).
+        if (raw >> 48) == (RbepOpcode::InitAck as u64) {
+            return Ok(());
+        }
         let msg = RbepMessage::decode(raw)?;
         match msg {
             RbepMessage::Init => {

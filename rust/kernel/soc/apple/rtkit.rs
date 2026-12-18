@@ -65,6 +65,14 @@ impl Quirks {
 
     /// Omit the size field when replying to an oslog buffer allocation request.
     pub const OSLOG_NO_SIZE: Self = Self(bindings::apple_rtkit_quirks_APPLE_RTKIT_QUIRK_OSLOG_NO_SIZE);
+
+    /// Echo oslog cursor notifications before entering AP idle.
+    pub const OSLOG_ACK: Self = Self(bindings::apple_rtkit_quirks_APPLE_RTKIT_QUIRK_OSLOG_ACK);
+
+    /// Combines two quirk flags.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
 }
 
 /// Callback operations for an RTKit client.
@@ -309,9 +317,107 @@ impl<T: Operations> RtKit<T> {
         })
     }
 
-    /// Checks if an endpoint is present
-    pub fn has_endpoint(self: Pin<&mut Self>, endpoint: u8) -> bool {
+    /// Checks if an endpoint is present.
+    pub fn has_endpoint(&self, endpoint: u8) -> bool {
+        // SAFETY: `rtk` is valid per the type invariant.
         unsafe { bindings::apple_rtkit_has_endpoint(self.rtk, endpoint) }
+    }
+
+    /// Reinitializes internal RTKit state while the coprocessor is held in reset.
+    pub fn reinit(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_reinit(self.rtk) })
+    }
+
+    /// Quiesces the coprocessor.
+    pub fn quiesce(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_quiesce(self.rtk) })
+    }
+
+    /// Puts the coprocessor into idle mode (AP + IOP).
+    pub fn idle(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_idle(self.rtk) })
+    }
+
+    /// Transitions the AP side of the RTKit session into idle.
+    pub fn idle_ap(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_idle_ap(self.rtk) })
+    }
+
+    /// Transitions the IOP side of the RTKit session into idle.
+    pub fn idle_iop(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_idle_iop(self.rtk) })
+    }
+
+    /// Parks an acknowledged IDLE transport without freeing endpoint/buffer state.
+    pub fn park(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_park(self.rtk) })
+    }
+
+    /// Rearms retained RTKit state while the coprocessor CPU is stopped.
+    pub fn rearm_retained(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_rearm_retained(self.rtk) })
+    }
+
+    /// Waits for the retained-resume Hello handshake after restarting the CPU.
+    pub fn boot_retained(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_boot_retained(self.rtk) })
+    }
+
+    /// Finishes retained idle and stops the receive FIFO before CPU gating.
+    pub fn suspend_retained(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_suspend_retained(self.rtk) })
+    }
+
+    /// Prepares an existing idle RTKit session for retained resume.
+    pub fn prepare_retained_resume(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_prepare_retained_resume(self.rtk) })
+    }
+
+    /// Returns the current `(ap_power_state, iop_power_state)` pair.
+    pub fn power_state(&self) -> (u32, u32) {
+        let mut ap = 0u32;
+        let mut iop = 0u32;
+        // SAFETY: `rtk` is valid and `ap`/`iop` are valid out-pointers.
+        unsafe { bindings::apple_rtkit_power_state(self.rtk, &mut ap, &mut iop) };
+        (ap, iop)
+    }
+
+    /// Returns whether RTKit is currently running and accepting messages.
+    pub fn is_running(&self) -> bool {
+        // SAFETY: `rtk` is valid per the type invariant.
+        unsafe { bindings::apple_rtkit_is_running(self.rtk) }
+    }
+
+    /// Returns whether RTKit has reported a crash.
+    pub fn is_crashed(&self) -> bool {
+        // SAFETY: `rtk` is valid per the type invariant.
+        unsafe { bindings::apple_rtkit_is_crashed(self.rtk) }
+    }
+
+    /// Starts a client-known endpoint omitted from the firmware endpoint bitmap.
+    pub fn start_endpoint_implicit(self: Pin<&mut Self>, endpoint: u8) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_start_ep_implicit(self.rtk, endpoint) })
+    }
+
+    /// Sends a message to an endpoint without requiring mutable borrow of `RtKit`.
+    ///
+    /// `apple_rtkit_send_message` is internally serialized by the mailbox layer.
+    pub fn send_message_shared(&self, endpoint: u8, message: u64, atomic: bool) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe {
+            bindings::apple_rtkit_send_message(self.rtk, endpoint, message, ptr::null_mut(), atomic)
+        })
     }
 }
 

@@ -1043,6 +1043,16 @@
 			power-domains = <&ps_apcie_sys_gp>;
 		};
 
+		pcie1_dart: iommu@411000000 {
+			compatible = "apple,t6050-dart", "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x4 0x11000000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1532 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_apcie_sys_gp>;
+			status = "disabled";
+		};
+
 		pcie2_dart: iommu@412000000 {
 			compatible = "apple,t6050-dart", "apple,t8142-dart", "apple,t8110-dart";
 			reg = <0x4 0x12000000 0x0 0x20000>;
@@ -1050,6 +1060,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1540 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&ps_apcie_sys_gp>;
+			status = "disabled";
 		};
 
 		pcie0: pcie@1cb0000000 {
@@ -1059,9 +1070,11 @@
 			      <0x4 0x14000000 0x0 0x4000>,
 			      <0x4 0x10028000 0x0 0x8000>,
 			      <0x4 0x17010000 0x0 0x4000>,
+			      <0x4 0x11028000 0x0 0x8000>,
+			      <0x4 0x17014000 0x0 0x4000>,
 			      <0x4 0x12028000 0x0 0x8000>,
 			      <0x4 0x17018000 0x0 0x4000>;
-			reg-names = "config", "rc", "port0", "phy0", "port2", "phy2";
+			reg-names = "config", "rc", "port0", "phy0", "port1", "phy1", "port2", "phy2";
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1523 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 1531 IRQ_TYPE_LEVEL_HIGH>,
@@ -1095,6 +1108,25 @@
 						<0 0 0 2 &port00 0 0 0 1>,
 						<0 0 0 3 &port00 0 0 0 2>,
 						<0 0 0 4 &port00 0 0 0 3>;
+			};
+
+			port01: pci@1,0 {
+				compatible = "pciclass,0604";
+				device_type = "pci";
+				reg = <0x800 0 0 0 0>;
+				reset-gpios = <&pinctrl_ap 81 GPIO_ACTIVE_LOW>;
+				bus-range = <2 2>;
+				#address-cells = <3>;
+				#size-cells = <2>;
+				ranges;
+				interrupt-controller;
+				#interrupt-cells = <1>;
+				interrupt-map-mask = <0 0 0 7>;
+				interrupt-map = <0 0 0 1 &port01 0 0 0 0>,
+						<0 0 0 2 &port01 0 0 0 1>,
+						<0 0 0 3 &port01 0 0 0 2>,
+						<0 0 0 4 &port01 0 0 0 3>;
+				status = "disabled";
 			};
 
 			port02: pci@2,0 {
@@ -1677,6 +1709,45 @@
 			power-domain-names = "ans", "apcie0", "apcie1";
 			resets = <&ps_ans>;
 			apple,sart = <&sart>;
+		};
+
+		i2c3: i2c@50501c000 {
+			compatible = "apple,t6050-i2c", "apple,t8103-i2c";
+			reg = <0x5 0x0501c000 0x0 0x4000>;
+			clocks = <&clkref>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1378 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			power-domains = <&ps_i2c3>;
+			status = "disabled";
+		};
+
+		fpwm0: pwm@505040000 {
+			compatible = "apple,t6050-fpwm", "apple,s5l-fpwm";
+			reg = <0x5 0x05040000 0x0 0x4000>;
+			power-domains = <&ps_fpwm0>;
+			clocks = <&clkref>;
+			#pwm-cells = <2>;
+			status = "disabled";
+		};
+
+		fpwm1: pwm@505044000 {
+			compatible = "apple,t6050-fpwm", "apple,s5l-fpwm";
+			reg = <0x5 0x05044000 0x0 0x4000>;
+			power-domains = <&ps_fpwm1>;
+			clocks = <&clkref>;
+			#pwm-cells = <2>;
+			status = "disabled";
+		};
+
+		fpwm2: pwm@505048000 {
+			compatible = "apple,t6050-fpwm", "apple,s5l-fpwm";
+			reg = <0x5 0x05048000 0x0 0x4000>;
+			power-domains = <&ps_fpwm2>;
+			clocks = <&clkref>;
+			#pwm-cells = <2>;
+			status = "disabled";
 		};
 
 		spi3: spi@50510c000 {

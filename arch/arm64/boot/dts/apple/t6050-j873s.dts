@@ -729,6 +729,10 @@
 	};
 };
 
+&pcie2_dart {
+	status = "okay";
+};
+
 &port02 {
 	bus-range = <2 2>;
 	status = "okay";

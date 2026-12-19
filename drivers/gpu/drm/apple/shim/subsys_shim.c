@@ -209,15 +209,23 @@ int appledrm_subsys_pm_attach(struct device *dev, bool allow_cpu_domain,
 
 	pd = dev_pm_domain_attach_by_name(dev, "fe");
 	if (!IS_ERR_OR_NULL(pd)) {
-		pm_runtime_enable(pd);
-		out->fe_dev = pd;
+		if (pm_runtime_resume_and_get(pd) < 0) {
+			dev_pm_domain_detach(pd, false);
+		} else {
+			device_link_add(dev, pd, DL_FLAG_STATELESS);
+			out->fe_dev = pd;
+		}
 	}
 
 	if (allow_cpu_domain) {
 		pd = dev_pm_domain_attach_by_name(dev, "cpu");
 		if (!IS_ERR_OR_NULL(pd)) {
-			pm_runtime_enable(pd);
-			out->cpu_dev = pd;
+			if (pm_runtime_resume_and_get(pd) < 0) {
+				dev_pm_domain_detach(pd, false);
+			} else {
+				device_link_add(dev, pd, DL_FLAG_STATELESS);
+				out->cpu_dev = pd;
+			}
 		}
 	}
 

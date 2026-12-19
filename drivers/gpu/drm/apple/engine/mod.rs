@@ -324,6 +324,10 @@ pub struct DcpEngine {
     dev_raw: *mut c_void,
     /// Power domain & PMP report handles.
     pm: PmHandles,
+    /// Tracks balanced runtime-PM holds for `fe`, `cpu`, and `pmp` handles.
+    fe_pm_held: AtomicBool,
+    cpu_pm_held: AtomicBool,
+    pmp_pm_held: AtomicBool,
     /// Coprocessor ASC MMIO base pointer (`ASC_CPU_CONTROL` at `+0x44`).
     asc_mmio_raw: *mut c_void,
     /// Shared transport bridge used by `AfkEndpoint`s and `IomfbCore`.
@@ -540,17 +544,27 @@ impl DcpEngine {
 
 impl LifecycleOps for DcpEngine {
     fn power_fe(&self, on: bool) -> Result<()> {
-        // SAFETY: `pm.fe_dev` is an optional attached PM domain device.
+        if self.pm.fe_dev.is_null() {
+            return Ok(());
+        }
+        if on == self.fe_pm_held.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // SAFETY: `pm.fe_dev` is an attached PM domain device.
         let ret = unsafe { shim::appledrm_subsys_pm_power(self.pm.fe_dev, on) };
         if ret < 0 {
             Err(Error::from_errno(ret))
         } else {
+            self.fe_pm_held.store(on, Ordering::Release);
             Ok(())
         }
     }
 
     fn power_cpu(&self, on: bool) -> Result<()> {
-        if self.cfg.power_model != PowerModel::DirectPmgrCpu {
+        if self.cfg.power_model != PowerModel::DirectPmgrCpu || self.pm.cpu_dev.is_null() {
+            return Ok(());
+        }
+        if on == self.cpu_pm_held.load(Ordering::Acquire) {
             return Ok(());
         }
         // SAFETY: `pm.cpu_dev` is only populated when `PowerModel::DirectPmgrCpu`.
@@ -558,16 +572,24 @@ impl LifecycleOps for DcpEngine {
         if ret < 0 {
             Err(Error::from_errno(ret))
         } else {
+            self.cpu_pm_held.store(on, Ordering::Release);
             Ok(())
         }
     }
 
     fn pmp_report(&self, active: bool) -> Result<()> {
+        if self.pm.pmp_dev.is_null() {
+            return Ok(());
+        }
+        if active == self.pmp_pm_held.load(Ordering::Acquire) {
+            return Ok(());
+        }
         // SAFETY: `pm.pmp_dev` is an optional devm-managed PMP report owner.
         let ret = unsafe { shim::appledrm_subsys_pmp_set(self.pm.pmp_dev, active) };
         if ret < 0 {
             Err(Error::from_errno(ret))
         } else {
+            self.pmp_pm_held.store(active, Ordering::Release);
             Ok(())
         }
     }
@@ -874,6 +896,9 @@ impl platform::Driver for DcpEngineDriver {
             }
         }
 
+        let fe_held = !pm.fe_dev.is_null();
+        let cpu_held = !pm.cpu_dev.is_null();
+        let pmp_held = !pm.pmp_dev.is_null();
         let bridge_for_rtk = bridge.clone();
         let engine = Arc::pin_init(
             try_pin_init!(DcpEngine {
@@ -881,6 +906,9 @@ impl platform::Driver for DcpEngineDriver {
                 cfg,
                 dev_raw,
                 pm,
+                fe_pm_held: AtomicBool::new(fe_held),
+                cpu_pm_held: AtomicBool::new(cpu_held),
+                pmp_pm_held: AtomicBool::new(pmp_held),
                 asc_mmio_raw,
                 bridge,
                 iomfb,
@@ -909,12 +937,13 @@ impl platform::Driver for DcpEngineDriver {
         bridge_for_rtk.rtkit_ptr.store(rtk_raw, Ordering::Release);
 
         pr_info!(
-            "appledrm: probed Layer-1 engine {} ({}, abi={:?}, power={:?}, planes={})\n",
+            "appledrm: probed Layer-1 engine {} ({}, abi={:?}, power={:?}, planes={}, iboot_active={})\n",
             engine.id.0,
             cfg.name,
             cfg.iomfb_abi,
             cfg.power_model,
-            cfg.plane_caps.max_planes
+            cfg.plane_caps.max_planes,
+            iboot_active
         );
 
         coordinator::register_engine(engine.clone())?;

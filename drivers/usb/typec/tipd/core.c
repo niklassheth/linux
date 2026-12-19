@@ -830,14 +830,21 @@ static void cd321x_update_work(struct work_struct *work)
 
 	/* If there was a disconnection, set PHY to off */
 	if (!new_connected || was_disconnected) {
+		bool was_dp = cd321x->state.alt == cd321x->port_altmode_dp;
+
 		typec_thunderbolt_switch_set(cd321x->tbt_switch, &tbt_switch_data);
 		cd321x->state.alt = NULL;
 		cd321x->state.mode = TYPEC_STATE_SAFE;
 		cd321x->state.data = NULL;
 		typec_set_mode(tps->port, TYPEC_STATE_SAFE);
 		cd321x->hpd_irq_asserted = false;
-		/* T8132 leaves the mux to the next mode update. */
-		if (!of_machine_is_compatible("apple,t8132"))
+		/*
+		 * T8132 leaves the mux to the next mode update across transient
+		 * bounces, except when a DisplayPort Alt-Mode partner leaves
+		 * completely (no subsequent mode update runs after disconnect).
+		 */
+		if (!of_machine_is_compatible("apple,t8132") ||
+		    (!new_connected && was_dp))
 			typec_mux_set(cd321x->mux, &cd321x->state);
 	}
 

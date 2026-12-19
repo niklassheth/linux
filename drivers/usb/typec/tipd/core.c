@@ -772,6 +772,23 @@ static void cd321x_update_work(struct work_struct *work)
 	bool usb_connection = st.data_status &
 			      (TPS_DATA_STATUS_USB2_CONNECTION | TPS_DATA_STATUS_USB3_CONNECTION);
 
+	/*
+	 * After a partner enters an Apple debug mode (e.g. a serial-claim VDM),
+	 * the controller can report a data connection in the device role
+	 * without the USB2/USB3 bits. D+/D- still carry USB2 then; treat it as
+	 * USB2 unless an alternate mode or tunnel owns the port.
+	 */
+	if (!usb_connection &&
+	    (st.data_status & TPS_DATA_STATUS_DATA_CONNECTION) &&
+	    (st.data_status & TPS_DATA_STATUS_USB_DATA_ROLE) &&
+	    !(st.data_status & (TPS_DATA_STATUS_DP_CONNECTION |
+				TPS_DATA_STATUS_TBT_CONNECTION |
+				CD321X_DATA_STATUS_USB4_CONNECTION))) {
+		dev_dbg(tps->dev, "data connection without USB bits (%08x): USB2 device\n",
+			st.data_status);
+		usb_connection = true;
+	}
+
 	enum usb_role old_role = usb_role_switch_get_role(tps->role_sw);
 	enum usb_role new_role = USB_ROLE_NONE;
 	enum typec_pwr_opmode pwr_opmode = TYPEC_PWR_MODE_USB;

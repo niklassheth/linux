@@ -100,6 +100,16 @@ pub trait OutputPort: Send + Sync {
     fn take_pending_nits(&self) -> Option<u32> {
         None
     }
+    /// Stages the current backlight target again, so that the next swap
+    /// carries it (after the output was powered up, or when a swap carrying
+    /// it failed).
+    fn restage_nits(&self) {}
+    /// Whether the sink is permanently attached (built-in panel). Such a
+    /// port is always connected, and its engine has nothing to listen for
+    /// while the output is blanked, so blanking parks it.
+    fn has_fixed_sink(&self) -> bool {
+        false
+    }
     /// Maximum brightness in nits if this port has an internal panel.
     fn panel_max_nits(&self) -> u32 {
         0

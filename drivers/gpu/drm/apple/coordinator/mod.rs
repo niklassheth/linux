@@ -117,6 +117,34 @@ unsafe impl Send for FabricState {}
 pub struct DisplayFabric {
     #[pin]
     state: Mutex<FabricState>,
+    /// Serializes everything that changes or relies on the engine <-> port
+    /// routing: hotplug handling, boot retirement, port and engine removal,
+    /// and the KMS enable / disable / flush paths. Taken before `state` and
+    /// before any engine lock; DRM modeset locks are taken before it.
+    #[pin]
+    route_lock: Mutex<()>,
+}
+
+/// Proof that the fabric's routing is held stable.
+pub struct RouteGuard<'a> {
+    _guard: kernel::sync::MutexGuard<'a, ()>,
+}
+
+/// The fabric together with its routing lock, for the KMS paths.
+pub struct RoutedFabric(Arc<DisplayFabric>);
+
+impl RoutedFabric {
+    /// Blocks routing changes until the guard is dropped.
+    pub fn lock(&self) -> RouteGuard<'_> {
+        RouteGuard {
+            _guard: self.0.route_lock.lock(),
+        }
+    }
+}
+
+/// Returns the handle used to hold the routing stable across a KMS operation.
+pub fn routed_fabric() -> Option<RoutedFabric> {
+    fabric().map(RoutedFabric)
 }
 
 static GLOBAL_FABRIC: AtomicPtr<DisplayFabric> = AtomicPtr::new(core::ptr::null_mut());
@@ -138,6 +166,7 @@ pub fn init_fabric() -> Result<()> {
                 },
                 "dcp_fabric"
             ),
+            route_lock <- kernel::new_mutex!((), "dcp_fabric_route"),
         }),
         GFP_KERNEL,
     )?;
@@ -189,6 +218,9 @@ pub fn register_engine(engine: Arc<DcpEngine>) -> Result<()> {
         return Err(ENODEV);
     };
     let mut st = f.state.lock();
+    if st.engines.iter().any(|e| e.id == engine.id) {
+        return Err(EEXIST);
+    }
     st.engines.push(engine.clone(), GFP_KERNEL)?;
     st.engines.as_mut_slice().sort_unstable_by_key(|e| e.id.0);
 
@@ -206,11 +238,20 @@ pub fn register_engine(engine: Arc<DcpEngine>) -> Result<()> {
 }
 
 /// Unregisters a Layer-1 [`DcpEngine`] on driver remove.
+///
+/// Returns once no routing or KMS operation uses the engine any more; its
+/// route, if any, is given up.
 pub fn unregister_engine(id: EngineId) {
     if let Some(f) = fabric() {
+        let _route = f.route_lock.lock();
         let mut st = f.state.lock();
+        if let Some(xbar) = st.xbar.as_ref() {
+            if let Some(pid) = xbar.port_for_engine(id) {
+                let _ = xbar.release_route(pid);
+            }
+        }
         if let Some(idx) = st.engines.iter().position(|e| e.id == id) {
-            let _ = st.engines.swap_remove(idx);
+            let _ = st.engines.remove(idx);
         }
     }
 }
@@ -249,14 +290,19 @@ pub fn register_port(
 }
 
 /// Unregisters a Layer-2 physical [`OutputPort`].
+///
+/// An engine still routed to the port is disconnected from it and retired
+/// before the port goes away.
 pub fn unregister_port(id: PortId) {
     if let Some(f) = fabric() {
+        let _route = f.route_lock.lock();
+        port_event_locked(&f, id, false, false, 0);
         let mut st = f.state.lock();
-        if let Some(xbar) = st.xbar.as_ref() {
-            let _ = xbar.release_route(id);
+        if let Some(pos) = st.pending_hpd.iter().position(|(pid, _)| *pid == id) {
+            let _ = st.pending_hpd.remove(pos);
         }
         if let Some(idx) = st.ports.iter().position(|p| p.port.id() == id) {
-            let _ = st.ports.swap_remove(idx);
+            let _ = st.ports.remove(idx);
         }
     }
 }
@@ -291,6 +337,12 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_mode: u32) {
     let Some(f) = fabric() else {
         return;
     };
+    let _route = f.route_lock.lock();
+    port_event_locked(&f, port_id, hpd, irq, dp_mode);
+}
+
+/// [`notify_port_event`] with `route_lock` held.
+fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, dp_mode: u32) {
     let (port, phy, xbar, kms_handle, preferred_engine, prev_dp_mode) = {
         let mut st = f.state.lock();
         if let Some(pos) = st.pending_hpd.iter().position(|(pid, _)| *pid == port_id) {
@@ -454,7 +506,7 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_mode: u32) {
                     wpid.0,
                     old_route.engine.0
                 );
-                notify_port_event(wpid, true, false, wmode);
+                port_event_locked(f, wpid, true, false, wmode);
                 return;
             }
 
@@ -477,26 +529,34 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_mode: u32) {
     }
 }
 
-/// Asynchronously flushes a staged non-blocking panel brightness update when
-/// the desktop is static (`bl_update_status` workqueue callback).
+/// Delivers a staged panel brightness when no frame is being presented
+/// (backlight worker): commits the routed CRTC once, so that the value rides
+/// on a swap of the planes' current framebuffers. With the output off it
+/// stays staged for the next enable.
 pub fn flush_port_brightness(port_id: PortId) {
-    let Some(port) = get_port(port_id) else {
+    let Some(f) = fabric() else {
         return;
     };
-    let Some(eng) = engine_for_port(port_id) else {
+    let (kms_handle, eid) = {
+        let st = f.state.lock();
+        let eid = st.xbar.as_ref().and_then(|x| x.engine_for_port(port_id));
+        (st.kms_handle, eid)
+    };
+    let Some(eid) = eid else {
         return;
     };
-    if !eng.iomfb.is_powered_on() {
+    if kms_handle.is_null() {
         return;
     }
-    if let Some(nits) = port.take_pending_nits() {
-        if let Err(e) = eng.iomfb.flush_brightness(nits, port.panel_max_nits()) {
-            pr_warn!(
-                "appledrm: port {} async brightness flush failed: {:?}\n",
-                port_id.0,
-                e
-            );
-        }
+    // SAFETY: `kms_handle` is the registered card; the backlight device whose
+    // worker runs this is unregistered before the card.
+    let ret = unsafe { shim::appledrm_kms_commit_crtc(kms_handle, eid.0) };
+    if ret < 0 && ret != -(kernel::bindings::ENOLINK as i32) {
+        pr_warn!(
+            "appledrm: port {} brightness commit failed: {}\n",
+            port_id.0,
+            ret
+        );
     }
 }
 
@@ -520,7 +580,7 @@ pub fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
 /// Handles a hardware swap completion (`D590`/`D594`) carrying a 24 MHz `CNTVCT`
 /// timestamp, converting it directly to `ktime_ns` and delivering DRM vblank +
 /// page-flip completion with zero software vblank grid.
-pub fn notify_engine_swap_complete(engine_id: EngineId, _swap_id: u32, hw_ts_ticks: u64) {
+pub fn notify_engine_swap_complete(engine_id: EngineId, swap_id: u32, hw_ts_ticks: u64) {
     let Some(f) = fabric() else {
         return;
     };
@@ -530,7 +590,7 @@ pub fn notify_engine_swap_complete(engine_id: EngineId, _swap_id: u32, hw_ts_tic
     }
     let hw_ktime_ns = kms::cntvct_to_ktime_ns(hw_ts_ticks);
     // SAFETY: delivers vblank + pending flip event to DRM CRTC `engine_id.0`.
-    unsafe { shim::appledrm_kms_deliver_vblank(kms_handle, engine_id.0, hw_ktime_ns) };
+    unsafe { shim::appledrm_kms_deliver_vblank(kms_handle, engine_id.0, swap_id, hw_ktime_ns) };
 }
 
 /// Registers the DRM KMS card once `apple,display-subsystem` and at least one
@@ -613,15 +673,17 @@ fn try_bind_kms() {
     unsafe { shim::appledrm_subsys_schedule_boot_retire() };
 }
 
-/// Retires any registered engines left unrouted after initial HPD settles so
-/// unused display domains (`fe`, `cpu`, `sys`), PMP votes, and
-/// `PMGR-DISP-SHARED` bits power down cleanly just like macOS headless idle.
+/// Retires the engines left unrouted once the initial hotplug state has
+/// settled, so that their power domains and votes are dropped. The order
+/// follows the captured headless retirement: external engines by index, the
+/// primary engine last ([`crate::config::ChipConfig::boot_retire_rank`]).
 #[no_mangle]
 pub extern "C" fn appledrm_rs_retire_idle_engines() {
     let Some(f) = fabric() else {
         return;
     };
-    let idle_engines = {
+    let _route = f.route_lock.lock();
+    let mut idle_engines = {
         let st = f.state.lock();
         let mut v = KVec::new();
         if let Some(xbar) = st.xbar.as_ref() {
@@ -633,16 +695,10 @@ pub extern "C" fn appledrm_rs_retire_idle_engines() {
         }
         v
     };
+    idle_engines
+        .as_mut_slice()
+        .sort_unstable_by_key(|e| (e.cfg.boot_retire_rank, e.id.0));
     for eng in idle_engines.iter() {
-        let still_idle = fabric()
-            .and_then(|fab| {
-                let st = fab.state.lock();
-                st.xbar.as_ref()?.port_for_engine(eng.id)
-            })
-            .is_none();
-        if !still_idle {
-            continue;
-        }
         if let Err(e) = eng.retire() {
             pr_warn!(
                 "appledrm: boot retirement of idle engine {} failed: {:?}\n",
@@ -800,6 +856,37 @@ impl platform::Driver for DisplayFabricDriver {
     type Data<'bound> = DisplayFabricDriver;
 
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&DISPLAY_FABRIC_OF_TABLE);
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    const HAS_PM: bool = true;
+
+    /// System sleep turns every output off through DRM; panel engines park
+    /// with their CRTC and the saved state is restored on resume.
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        _this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        let Some(f) = fabric() else {
+            return Ok(());
+        };
+        let kms_handle = f.state.lock().kms_handle;
+        // SAFETY: `kms_handle` is null or the registered card.
+        kernel::error::to_result(unsafe { shim::appledrm_kms_suspend(kms_handle) })
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        _this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        let Some(f) = fabric() else {
+            return Ok(());
+        };
+        let kms_handle = f.state.lock().kms_handle;
+        // SAFETY: `kms_handle` is null or the registered card.
+        kernel::error::to_result(unsafe { shim::appledrm_kms_resume(kms_handle) })
+    }
 
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,

@@ -20,6 +20,7 @@ struct appledrm_pm_handles {
 	struct device *cpu_dev;
 	struct device *pmp_dev;
 	struct regmap *shared_pmgr;
+	u32 shared_base;
 	u32 shared_mask_bit;
 	u32 shared_pwr_bit;
 	bool has_shared_pmgr;
@@ -50,6 +51,8 @@ int appledrm_subsys_dev_rpm_power(struct device *dev, bool on);
 
 /* Device Tree & Clock helpers */
 void *appledrm_subsys_ioremap_res0(struct device *dev);
+bool appledrm_subsys_asc_cpu_is_running(void *base);
+int appledrm_subsys_asc_cpu_run(void *base, bool run);
 void appledrm_subsys_expected_counts(u32 *nr_engines_out, u32 *nr_ports_out);
 const void *appledrm_subsys_dev_of_node(struct device *dev);
 const void *appledrm_subsys_of_parse_phandle(struct device *dev, const char *prop, int index);

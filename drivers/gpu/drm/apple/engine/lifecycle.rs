@@ -10,7 +10,7 @@
 /// Clean lifecycle state of one Layer-1 `DcpEngine`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum EngineState {
-    /// Coprocessor powered down / idle (consumes zero power until claimed by a port).
+    /// Never started by Linux and powered down.
     ColdOff,
     /// Power rails enabled, ASC released, RTKit + AFK + IOMFB startup in progress.
     Booting,
@@ -18,7 +18,8 @@ pub enum EngineState {
     Running,
     /// Retained firmware parked (`idle_ap` -> `idle_iop` -> `park`) awaiting fast wake.
     Parked,
-    /// Coprocessor reported an RTKit crash and requires full cold reset.
+    /// The coprocessor crashed or a power transition failed part-way. Terminal:
+    /// no other state is entered until the driver is rebound.
     Crashed,
 }
 
@@ -56,25 +57,33 @@ impl EngineLifecycle {
     /// Marks the engine as booting/waking.
     #[inline]
     pub fn mark_booting(&mut self) {
-        self.state = EngineState::Booting;
+        if self.state != EngineState::Crashed {
+            self.state = EngineState::Booting;
+        }
     }
 
     /// Marks the engine as fully running once IOMFB startup / retained wake finishes.
     #[inline]
     pub fn mark_running(&mut self) {
-        self.state = EngineState::Running;
+        if self.state != EngineState::Crashed {
+            self.state = EngineState::Running;
+        }
     }
 
     /// Marks the engine as parked in retained sleep (`Parked`).
     #[inline]
     pub fn mark_parked(&mut self) {
-        self.state = EngineState::Parked;
+        if self.state != EngineState::Crashed {
+            self.state = EngineState::Parked;
+        }
     }
 
     /// Marks the engine powered down cold (`ColdOff`).
     #[inline]
     pub fn mark_cold_off(&mut self) {
-        self.state = EngineState::ColdOff;
+        if self.state != EngineState::Crashed {
+            self.state = EngineState::ColdOff;
+        }
     }
 
     /// Marks the engine crashed after an RTKit crash callback.

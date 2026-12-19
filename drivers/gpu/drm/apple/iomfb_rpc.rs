@@ -24,9 +24,6 @@ pub const PACKET_ALIGNMENT: usize = 0x40;
 /// Maximum nested RPC call depth on a single channel.
 pub const MAX_CALL_DEPTH: usize = 8;
 
-/// Maximum numeric callback tag (`D000`..`D999`).
-pub const MAX_CALLBACK_TAG: usize = 1000;
-
 /// Size of each half-region inside `SHMEM_SIZE` (`0x8000` bytes).
 const REGION_SIZE: usize = 0x8000;
 
@@ -416,10 +413,12 @@ impl ChannelStack {
         Ok(frame)
     }
 
-    /// Returns a slice of all active frames from outermost to innermost for
-    /// call-stack diagnostics.
-    pub fn active_frames(&self) -> &[CallFrame] {
-        &self.frames[..self.depth as usize]
+    /// Returns the innermost in-flight frame without removing it.
+    pub fn top(&self) -> Option<&CallFrame> {
+        match self.depth {
+            0 => None,
+            d => Some(&self.frames[(d - 1) as usize]),
+        }
     }
 }
 
@@ -564,19 +563,19 @@ pub fn prepare_tx_packet<M: IomfbMethod>(
     Ok((ctx, offset, data_len as u32, depth))
 }
 
-/// Looks up a callback tag in a chip's registered static dispatch table.
-pub fn lookup_callback<H>(
-    table: &'static [CallbackEntry<H>],
-    tag: u16,
-) -> Option<&'static CallbackEntry<H>> {
+/// Looks up a callback tag in a chip's registered dispatch table.
+pub fn lookup_callback<H>(table: &[CallbackEntry<H>], tag: u16) -> Option<&CallbackEntry<H>> {
     table.iter().find(|entry| entry.tag == tag)
 }
 
 /// Dispatches one incoming firmware callback against `table` with full bounds
 /// validation and optional output-buffer zeroing.
+///
+/// The output payload is cleared before the handler lookup, so a callback
+/// without a handler is acknowledged with an all-zero reply.
 pub fn dispatch_rx_callback<H>(
     host: &mut H,
-    table: &'static [CallbackEntry<H>],
+    table: &[CallbackEntry<H>],
     quirks: RpcQuirks,
     shmem: &mut [u8],
     channels: &mut [ChannelStack; 6],
@@ -586,11 +585,20 @@ pub fn dispatch_rx_callback<H>(
 ) -> Result<(u16, &'static str, CallbackAction)> {
     let pkt = validate_rx_packet(shmem, ctx, offset, length)?;
     let tag = pkt.cb_tag.ok_or(EPROTO)?;
-    let entry = lookup_callback(table, tag).ok_or(ENOENT)?;
 
     if pkt.out_len > 0 && !quirks.preserves_output(tag) {
         shmem[pkt.out_offset..pkt.out_offset + pkt.out_len].fill(0);
     }
+
+    let Some(entry) = lookup_callback(table, tag) else {
+        pr_warn!(
+            "IOMFB callback D{:03} has no handler (in={:#x} out={:#x})\n",
+            tag,
+            pkt.in_len,
+            pkt.out_len
+        );
+        return Err(ENOENT);
+    };
 
     let ch = &mut channels[ctx.idx()];
     let _depth = ch.push(CallFrame {
@@ -623,6 +631,10 @@ pub fn dispatch_rx_callback<H>(
 }
 
 /// Resolves an ACK packet's output slice inside `shmem` according to `quirks`.
+///
+/// The ACK is validated against the innermost in-flight frame of `ctx` before
+/// that frame is removed: a reply that does not describe the outstanding call
+/// leaves the call stack untouched and is reported as a protocol error.
 pub fn resolve_rx_ack<'a>(
     quirks: RpcQuirks,
     shmem: &'a [u8],
@@ -631,22 +643,29 @@ pub fn resolve_rx_ack<'a>(
     offset: u16,
     length: u32,
 ) -> Result<(CallFrame, &'a [u8])> {
-    let frame = channels[ctx.idx()].pop()?;
-    if quirks.ack_uses_saved_output_ptr || length == 0 {
-        let start = frame.output_shmem_offset;
-        let end = start.checked_add(frame.expected_out_len).ok_or(EPROTO)?;
-        if end > shmem.len() {
-            return Err(EPROTO);
-        }
-        Ok((frame, &shmem[start..end]))
+    let ch = &mut channels[ctx.idx()];
+    let frame = *ch.top().ok_or(EPROTO)?;
+    let (start, len) = if quirks.ack_uses_saved_output_ptr || length == 0 {
+        (frame.output_shmem_offset, frame.expected_out_len)
     } else {
         let pkt = validate_rx_packet(shmem, ctx, offset, length)?;
-        let end = pkt.out_offset.checked_add(pkt.out_len).ok_or(EPROTO)?;
-        if end > shmem.len() {
+        // Command contexts are acknowledged in place: the packet named by the
+        // ACK is the one the host wrote, so it must still describe the call.
+        // Calls nested in a callback context are answered through that
+        // context's own receive region and can only be bounds-checked.
+        if ctx.tx_offset() == Some(ctx.rx_offset())
+            && (reverse_tag(pkt.wire_tag) != frame.tag || pkt.out_len != frame.expected_out_len)
+        {
             return Err(EPROTO);
         }
-        Ok((frame, &shmem[pkt.out_offset..end]))
+        (pkt.out_offset, pkt.out_len)
+    };
+    let end = start.checked_add(len).ok_or(EPROTO)?;
+    if end > shmem.len() {
+        return Err(EPROTO);
     }
+    let _ = ch.pop();
+    Ok((frame, &shmem[start..end]))
 }
 
 /// Copies a slice from raw untrusted shmem pointer safely into a `KVec<u8>`.

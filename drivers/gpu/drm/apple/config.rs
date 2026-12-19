@@ -122,12 +122,15 @@ pub struct ChipConfig {
     pub hdr_caps: HdrCaps,
     /// Startup opens `FirstClientOpen` before `StartSignal` (M5 27.3.0).
     pub first_client_before_start: bool,
+    /// Order in which unrouted engines are retired after boot: lower ranks
+    /// first, engine index within a rank. The primary engine goes last.
+    pub boot_retire_rank: u8,
 }
 
 impl ChipConfig {
-    /// M4 (`t8132`) display engine (`dcp`, `dcpext0..1`).
+    /// M4 (`t8132`) external display engine (`dcpext0..1`).
     pub const T8132_EXT: Self = Self {
-        name: "t8132",
+        name: "t8132-ext",
         iomfb_abi: IomfbAbi::V26_6M4,
         dptx_endpoint: 0x2a,
         num_dptx_ports: 2,
@@ -139,6 +142,14 @@ impl ChipConfig {
         plane_caps: PlaneCaps::M4_FULL,
         hdr_caps: HdrCaps::STANDARD,
         first_client_before_start: false,
+        boot_retire_rank: 0,
+    };
+
+    /// M4 (`t8132`) primary display engine (`dcp`).
+    pub const T8132_DCP: Self = Self {
+        name: "t8132-dcp",
+        boot_retire_rank: 1,
+        ..Self::T8132_EXT
     };
 
     /// M4 Pro (`t6040`) external display engine (`cpu` domain omitted in DT).
@@ -155,10 +166,12 @@ impl ChipConfig {
         plane_caps: PlaneCaps::M4_FULL,
         hdr_caps: HdrCaps::STANDARD,
         first_client_before_start: false,
+        boot_retire_rank: 0,
     };
 
     /// M4 Pro (`t6040`) internal panel display engine.
     pub const T6040_PANEL: Self = Self {
+        boot_retire_rank: 1,
         name: "t6040-panel",
         num_dptx_ports: 0,
         backlight_model: BacklightModel::Binary64Nits,
@@ -175,6 +188,7 @@ impl ChipConfig {
 
     /// M4 Max (`t6041`) internal panel display engine.
     pub const T6041_PANEL: Self = Self {
+        boot_retire_rank: 1,
         name: "t6041-panel",
         dptx_endpoint: 0x2a,
         ..Self::T6040_PANEL
@@ -194,10 +208,12 @@ impl ChipConfig {
         plane_caps: PlaneCaps::M5_FULL,
         hdr_caps: HdrCaps::STANDARD,
         first_client_before_start: true,
+        boot_retire_rank: 0,
     };
 
     /// M5 (`t8142`) internal LCD panel display engine.
     pub const T8142_PANEL: Self = Self {
+        boot_retire_rank: 1,
         name: "t8142-panel",
         num_dptx_ports: 0,
         backlight_model: BacklightModel::LinearNitsWithPlanes,
@@ -213,6 +229,7 @@ impl ChipConfig {
 
     /// M5 Pro (`t6050` / `K114s`) internal PROLED XDR OLED panel engine.
     pub const T6050_OLED: Self = Self {
+        boot_retire_rank: 1,
         name: "t6050-oled",
         num_dptx_ports: 0,
         backlight_model: BacklightModel::OledPanel,

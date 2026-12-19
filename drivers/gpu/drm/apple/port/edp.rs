@@ -360,6 +360,14 @@ impl OutputPort for EdpPanelPort {
         self.take_pending_nits_inner()
     }
 
+    fn restage_nits(&self) {
+        self.brightness_dirty.store(true, Ordering::Release);
+    }
+
+    fn has_fixed_sink(&self) -> bool {
+        true
+    }
+
     fn panel_max_nits(&self) -> u32 {
         self.max_nits
     }

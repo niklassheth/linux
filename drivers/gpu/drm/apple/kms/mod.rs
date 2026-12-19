@@ -86,6 +86,11 @@ fn convert_plane_desc(raw: &KmsPlaneDesc) -> PlaneFrameDesc {
 #[no_mangle]
 pub extern "C" fn appledrm_rs_connector_detect(port_id: u32) -> bool {
     let pid = PortId(port_id);
+    // A built-in panel stays attached while its engine is blanked or parked,
+    // even though firmware drops the sink for that time.
+    if coordinator::get_port(pid).is_some_and(|p| p.has_fixed_sink()) {
+        return true;
+    }
     if let Some(eng) = coordinator::engine_for_port(pid) {
         return eng.iomfb.is_connected();
     }
@@ -213,13 +218,31 @@ pub extern "C" fn appledrm_rs_crtc_enable(
     vrr_enabled: bool,
     hdr_enabled: bool,
 ) {
-    let Some(eng) = coordinator::get_engine(EngineId(crtc_idx)) else {
+    let Some(fab) = coordinator::routed_fabric() else {
         return;
     };
-    let notch = coordinator::get_port(PortId(port_id))
-        .map(|p| p.panel_notch_height())
-        .unwrap_or(0);
+    let _route = fab.lock();
+    let Some(eng) = routed_engine(crtc_idx, port_id) else {
+        return;
+    };
+    let port = coordinator::get_port(PortId(port_id));
+    let notch = port.as_ref().map(|p| p.panel_notch_height()).unwrap_or(0);
     let hw_vdisplay = vdisplay.saturating_add(notch);
+
+    if let Some(p) = port.as_ref() {
+        if p.has_fixed_sink() {
+            // Undo the blanking park: PHY first, then the engine.
+            if let Err(e) = p.wake_phy() {
+                pr_warn!("appledrm: port {} wake_phy failed: {:?}\n", port_id, e);
+            }
+            if let Err(e) = eng.wake_and_boot() {
+                pr_err!("appledrm: engine {} wake failed: {:?}\n", crtc_idx, e);
+                return;
+            }
+        }
+        // The backlight target has to follow the output power-up.
+        p.restage_nits();
+    }
 
     let Ok(modes) = eng.iomfb.timing_modes() else {
         return;
@@ -292,14 +315,40 @@ pub extern "C" fn appledrm_rs_crtc_enable(
 
 /// CRTC `atomic_disable` hook aborting swaps and powering down display pipe.
 #[no_mangle]
-pub extern "C" fn appledrm_rs_crtc_disable(crtc_idx: u32, _port_id: u32) {
-    if let Some(eng) = coordinator::get_engine(EngineId(crtc_idx)) {
-        eng.disable_output();
+pub extern "C" fn appledrm_rs_crtc_disable(crtc_idx: u32, port_id: u32) {
+    let Some(fab) = coordinator::routed_fabric() else {
+        return;
+    };
+    let _route = fab.lock();
+    // An engine whose port went away was already shut off by the unplug.
+    let Some(eng) = routed_engine(crtc_idx, port_id) else {
+        return;
+    };
+    eng.disable_output();
+    if let Some(port) = coordinator::get_port(PortId(port_id)) {
+        if port.has_fixed_sink() {
+            let _ = port.sleep_phy();
+            if let Err(e) = eng.park() {
+                pr_warn!("appledrm: engine {} park failed: {:?}\n", crtc_idx, e);
+            }
+        }
+    }
+}
+
+/// Returns the engine behind CRTC `crtc_idx` if `port_id` is routed to it.
+/// Only stable while the caller holds the fabric's routing lock.
+fn routed_engine(crtc_idx: u32, port_id: u32) -> Option<kernel::sync::Arc<crate::engine::DcpEngine>> {
+    let eng = coordinator::engine_for_port(PortId(port_id))?;
+    if eng.id == EngineId(crtc_idx) {
+        Some(eng)
+    } else {
+        None
     }
 }
 
 /// CRTC `atomic_flush` hook submitting up to 4 planes + optional CTM + staged
-/// non-blocking panel brightness to firmware.
+/// panel brightness to firmware. Returns the id of the submitted swap, or a
+/// negative errno if no swap was submitted.
 #[no_mangle]
 pub unsafe extern "C" fn appledrm_rs_crtc_flush(
     crtc_idx: u32,
@@ -308,9 +357,14 @@ pub unsafe extern "C" fn appledrm_rs_crtc_flush(
     nr_planes: u32,
     has_ctm: bool,
     ctm9: *const u64,
-) {
-    let Some(eng) = coordinator::get_engine(EngineId(crtc_idx)) else {
-        return;
+) -> i64 {
+    let Some(fab) = coordinator::routed_fabric() else {
+        return ENODEV.to_errno() as i64;
+    };
+    let _route = fab.lock();
+    // The port may have been unplugged since the commit was checked.
+    let Some(eng) = routed_engine(crtc_idx, port_id) else {
+        return ENODEV.to_errno() as i64;
     };
 
     if has_ctm && !ctm9.is_null() && eng.cfg.hdr_caps.supports_ctm {
@@ -322,7 +376,8 @@ pub unsafe extern "C" fn appledrm_rs_crtc_flush(
 
     let mut sub = SwapSubmission::default();
     let mut notch = 0u32;
-    if let Some(port) = coordinator::get_port(PortId(port_id)) {
+    let port = coordinator::get_port(PortId(port_id));
+    if let Some(port) = port.as_ref() {
         sub.brightness_nits = port.take_pending_nits();
         sub.max_nits = port.panel_max_nits();
         notch = port.panel_notch_height();
@@ -347,7 +402,16 @@ pub unsafe extern "C" fn appledrm_rs_crtc_flush(
         sub.clear = true;
     }
 
-    if let Err(e) = eng.submit_swap(&sub) {
-        pr_warn!("appledrm: engine {} submit_swap failed: {:?}\n", crtc_idx, e);
+    match eng.submit_swap(&sub) {
+        Ok(swap_id) => swap_id as i64,
+        Err(e) => {
+            pr_warn!("appledrm: engine {} submit_swap failed: {:?}\n", crtc_idx, e);
+            if sub.brightness_nits.is_some() {
+                if let Some(port) = port.as_ref() {
+                    port.restage_nits();
+                }
+            }
+            e.to_errno() as i64
+        }
     }
 }

@@ -14,6 +14,7 @@ pub struct PmHandles {
     pub cpu_dev: *mut c_void,
     pub pmp_dev: *mut c_void,
     pub shared_pmgr: *mut c_void,
+    pub shared_base: u32,
     pub shared_mask_bit: u32,
     pub shared_pwr_bit: u32,
     pub has_shared_pmgr: bool,
@@ -26,6 +27,7 @@ impl Default for PmHandles {
             cpu_dev: core::ptr::null_mut(),
             pmp_dev: core::ptr::null_mut(),
             shared_pmgr: core::ptr::null_mut(),
+            shared_base: 0,
             shared_mask_bit: 0,
             shared_pwr_bit: 0,
             has_shared_pmgr: false,
@@ -157,6 +159,8 @@ extern "C" {
     pub fn appledrm_subsys_dev_rpm_power(dev: *mut c_void, on: bool) -> c_int;
 
     pub fn appledrm_subsys_ioremap_res0(dev: *mut c_void) -> *mut c_void;
+    pub fn appledrm_subsys_asc_cpu_is_running(base: *mut c_void) -> bool;
+    pub fn appledrm_subsys_asc_cpu_run(base: *mut c_void, run: bool) -> c_int;
     pub fn appledrm_subsys_expected_counts(nr_engines_out: *mut u32, nr_ports_out: *mut u32);
     pub fn appledrm_subsys_dev_of_node(dev: *mut c_void) -> *const c_void;
     pub fn appledrm_subsys_of_parse_phandle(
@@ -277,5 +281,13 @@ extern "C" {
     ) -> *mut c_void;
     pub fn appledrm_kms_unregister(kms: *mut c_void);
     pub fn appledrm_kms_hotplug_event(kms: *mut c_void);
-    pub fn appledrm_kms_deliver_vblank(kms: *mut c_void, crtc_idx: u32, hw_ktime_ns: u64);
+    pub fn appledrm_kms_deliver_vblank(
+        kms: *mut c_void,
+        crtc_idx: u32,
+        swap_id: u32,
+        hw_ktime_ns: u64,
+    );
+    pub fn appledrm_kms_commit_crtc(kms: *mut c_void, crtc_idx: u32) -> c_int;
+    pub fn appledrm_kms_suspend(kms: *mut c_void) -> c_int;
+    pub fn appledrm_kms_resume(kms: *mut c_void) -> c_int;
 }

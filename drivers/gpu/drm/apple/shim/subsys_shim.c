@@ -204,8 +204,23 @@ void appledrm_subsys_piodma_unmap(struct device *piodma_dev, u64 iova, size_t si
 		iommu_unmap(pio_dom, iova, size);
 }
 
+/*
+ * Shared display power-manager block. Offsets are relative to the block base
+ * given in `apple,display-shared-pmgr`.
+ */
+#define APPLEDRM_SHARED_REQUEST	0x4000	/* active engine mask */
+#define APPLEDRM_SHARED_COUNT	0x9c14	/* number of active engines */
+#define APPLEDRM_SHARED_POWER	0xc020	/* per-engine power bits */
+#define APPLEDRM_SHARED_ENABLE	0xc028	/* active engine mask | BASE */
+#define APPLEDRM_SHARED_ENABLE_BASE	BIT(3)
+#define APPLEDRM_SHARED_ENGINES	GENMASK(2, 0)
+
 static DEFINE_MUTEX(appledrm_shared_pmgr_lock);
+/* Authoritative active-engine mask, seeded once from the boot state. */
+static u32 appledrm_shared_active;
+static bool appledrm_shared_active_valid;
 static struct regmap *appledrm_debug_shared_pmgr;
+static u32 appledrm_debug_shared_base;
 
 int appledrm_subsys_mapping_context_init(struct device *dev)
 {
@@ -339,28 +354,39 @@ static int appledrm_parse_shared_pmgr(struct device *dev,
 {
 	struct of_phandle_args args = {};
 	struct regmap *map;
+	int max_register;
 	int ret;
 
-	if (!dev || !dev->of_node)
+	if (!dev || !dev->of_node ||
+	    !of_property_present(dev->of_node, "apple,display-shared-pmgr"))
 		return 0;
 
+	/* <&syscon block-offset engine-mask-bit engine-power-bit> */
 	ret = of_parse_phandle_with_fixed_args(dev->of_node,
 					       "apple,display-shared-pmgr",
-					       2, 0, &args);
-	if (!ret) {
-		map = syscon_node_to_regmap(args.np);
-		of_node_put(args.np);
-		if (IS_ERR(map))
-			return PTR_ERR(map);
-		if (args.args[0] > 2 || args.args[1] > 31)
-			return -EINVAL;
-		out->shared_pmgr = map;
-		out->shared_mask_bit = args.args[0];
-		out->shared_pwr_bit = args.args[1];
-		out->has_shared_pmgr = true;
-		WRITE_ONCE(appledrm_debug_shared_pmgr, map);
-	}
+					       3, 0, &args);
+	if (ret)
+		return ret;
 
+	map = syscon_node_to_regmap(args.np);
+	of_node_put(args.np);
+	if (IS_ERR(map))
+		return PTR_ERR(map);
+	max_register = regmap_get_max_register(map);
+	if (max_register < 0)
+		return max_register;
+	if ((args.args[0] & 3) || args.args[1] > 2 || args.args[2] > 31 ||
+	    args.args[0] > max_register ||
+	    APPLEDRM_SHARED_ENABLE > max_register - args.args[0])
+		return -EINVAL;
+
+	out->shared_pmgr = map;
+	out->shared_base = args.args[0];
+	out->shared_mask_bit = args.args[1];
+	out->shared_pwr_bit = args.args[2];
+	out->has_shared_pmgr = true;
+	WRITE_ONCE(appledrm_debug_shared_base, args.args[0]);
+	WRITE_ONCE(appledrm_debug_shared_pmgr, map);
 	return 0;
 }
 
@@ -530,52 +556,57 @@ int appledrm_subsys_dev_rpm_power(struct device *dev, bool on)
 }
 
 /*
- * Serialized shared display PMGR (`0x3828a0000`) update matching native macOS
- * HV ground truth:
- *   1. `0xc028` = `0x8 | active_engine_mask`
- *   2. `0x4000` = `active_engine_mask`
- *   3. `0x9c14` = `popcount(active_engine_mask)`
- *   4. `0xc020` = `active_pwr_mask`
- * NEVER writes `0xc024` (owned by DCP/PMP firmware).
+ * Update the shared display power-manager block for one engine. The four
+ * words are written in the captured order: enable mask, request mask, engine
+ * count, power bits. The power word shares its register with other owners
+ * (the PMP report driver toggles a bit in it through the same syscon), so
+ * only this engine's bit is changed there. Software state is committed only
+ * after every write succeeded; a failed update is retried in full next time.
  */
 int appledrm_subsys_shared_pmgr_set(const struct appledrm_pm_handles *pm, bool active)
 {
-	unsigned int enable = 0, req = 0, pwr = 0;
-	unsigned int val_c028, val_4000, val_9c14, val_c020;
+	struct regmap *map;
+	u32 base, mask;
 	int ret;
 
 	if (!pm || !pm->has_shared_pmgr || !pm->shared_pmgr)
 		return 0;
+	map = pm->shared_pmgr;
+	base = pm->shared_base;
 
 	guard(mutex)(&appledrm_shared_pmgr_lock);
 
-	ret = regmap_read(pm->shared_pmgr, 0xc028, &enable);
+	if (!appledrm_shared_active_valid) {
+		unsigned int req;
+
+		ret = regmap_read(map, base + APPLEDRM_SHARED_REQUEST, &req);
+		if (ret)
+			return ret;
+		appledrm_shared_active = req & APPLEDRM_SHARED_ENGINES;
+		appledrm_shared_active_valid = true;
+	}
+
+	mask = appledrm_shared_active;
+	if (active)
+		mask |= BIT(pm->shared_mask_bit);
+	else
+		mask &= ~BIT(pm->shared_mask_bit);
+
+	ret = regmap_write(map, base + APPLEDRM_SHARED_ENABLE,
+			   mask | APPLEDRM_SHARED_ENABLE_BASE);
 	if (!ret)
-		ret = regmap_read(pm->shared_pmgr, 0x4000, &req);
+		ret = regmap_write(map, base + APPLEDRM_SHARED_REQUEST, mask);
 	if (!ret)
-		ret = regmap_read(pm->shared_pmgr, 0xc020, &pwr);
+		ret = regmap_write(map, base + APPLEDRM_SHARED_COUNT, hweight32(mask));
+	if (!ret)
+		ret = regmap_update_bits(map, base + APPLEDRM_SHARED_POWER,
+					 BIT(pm->shared_pwr_bit),
+					 active ? BIT(pm->shared_pwr_bit) : 0);
 	if (ret)
 		return ret;
 
-	if (active) {
-		val_c028 = (enable | BIT(pm->shared_mask_bit)) | 0x8;
-		val_4000 = req | BIT(pm->shared_mask_bit);
-		val_c020 = pwr | BIT(pm->shared_pwr_bit);
-	} else {
-		val_c028 = (enable & ~BIT(pm->shared_mask_bit)) | 0x8;
-		val_4000 = req & ~BIT(pm->shared_mask_bit);
-		val_c020 = pwr & ~BIT(pm->shared_pwr_bit);
-	}
-	val_9c14 = hweight32(val_4000 & 0x7);
-
-	ret = regmap_write(pm->shared_pmgr, 0xc028, val_c028);
-	if (!ret)
-		ret = regmap_write(pm->shared_pmgr, 0x4000, val_4000);
-	if (!ret)
-		ret = regmap_write(pm->shared_pmgr, 0x9c14, val_9c14);
-	if (!ret)
-		ret = regmap_write(pm->shared_pmgr, 0xc020, val_c020);
-	return ret;
+	appledrm_shared_active = mask;
+	return 0;
 }
 
 int appledrm_subsys_dart_retained_streams(struct device *dcp_dev,
@@ -608,6 +639,39 @@ void *appledrm_subsys_ioremap_res0(struct device *dev)
 	pdev = to_platform_device(dev);
 	base = devm_platform_ioremap_resource(pdev, 0);
 	return IS_ERR(base) ? NULL : (__force void *)base;
+}
+
+/* Coprocessor CPU control: one word, RUN is the only bit software sets. */
+#define APPLEDRM_ASC_CPU_CONTROL	0x44
+#define APPLEDRM_ASC_CPU_CONTROL_RUN	BIT(4)
+
+bool appledrm_subsys_asc_cpu_is_running(void *base)
+{
+	void __iomem *asc = (void __iomem *)base;
+
+	return asc && (readl(asc + APPLEDRM_ASC_CPU_CONTROL) & APPLEDRM_ASC_CPU_CONTROL_RUN);
+}
+
+/*
+ * Whole-word writes as captured: RUN alone to start, zero written twice to
+ * stop. The read-back confirms the CPU took the request before the caller
+ * goes on to change its power votes.
+ */
+int appledrm_subsys_asc_cpu_run(void *base, bool run)
+{
+	void __iomem *asc = (void __iomem *)base;
+
+	if (!asc)
+		return -ENXIO;
+	if (run) {
+		writel(APPLEDRM_ASC_CPU_CONTROL_RUN, asc + APPLEDRM_ASC_CPU_CONTROL);
+	} else {
+		writel(0, asc + APPLEDRM_ASC_CPU_CONTROL);
+		writel(0, asc + APPLEDRM_ASC_CPU_CONTROL);
+	}
+	if (appledrm_subsys_asc_cpu_is_running(base) != run)
+		return -EIO;
+	return 0;
 }
 
 static const struct of_device_id appledrm_count_engines[] = {
@@ -1243,11 +1307,12 @@ static int appledrm_dbg_status_show(struct seq_file *m, void *unused)
 	shared_map = READ_ONCE(appledrm_debug_shared_pmgr);
 	if (shared_map) {
 		unsigned int c028 = 0, r4000 = 0, r9c14 = 0, c020 = 0;
+		u32 base = READ_ONCE(appledrm_debug_shared_base);
 
-		regmap_read(shared_map, 0xc028, &c028);
-		regmap_read(shared_map, 0x4000, &r4000);
-		regmap_read(shared_map, 0x9c14, &r9c14);
-		regmap_read(shared_map, 0xc020, &c020);
+		regmap_read(shared_map, base + APPLEDRM_SHARED_ENABLE, &c028);
+		regmap_read(shared_map, base + APPLEDRM_SHARED_REQUEST, &r4000);
+		regmap_read(shared_map, base + APPLEDRM_SHARED_COUNT, &r9c14);
+		regmap_read(shared_map, base + APPLEDRM_SHARED_POWER, &c020);
 		seq_printf(m, "pmgr_disp_shared: c028=%#x 4000=%#x 9c14=%#x c020=%#x\n",
 			   c028, r4000, r9c14, c020);
 	}

@@ -73,7 +73,17 @@ struct appledrm_crtc {
 	u32 idx;
 	u32 active_port_id;
 	spinlock_t event_lock;
+	/*
+	 * Page-flip event of the swap identified by pending_swap_id. While
+	 * pending_swap_valid is false the swap is still being submitted and
+	 * its id is not known yet; completed_swap_id then records a completion
+	 * that raced with the submission.
+	 */
 	struct drm_pending_vblank_event *pending_event;
+	u32 pending_swap_id;
+	u32 completed_swap_id;
+	bool pending_swap_valid;
+	bool completed_swap_valid;
 	/* Lightweight idle-vblank fallback timer ONLY active while userspace holds vblank_get */
 	struct hrtimer idle_timer;
 	ktime_t period_ns;
@@ -125,9 +135,6 @@ static u32 find_port_for_crtc_state(struct drm_atomic_commit *state, struct drm_
 	struct drm_connector_state *conn_state;
 	int i;
 
-	if (!state)
-		return U32_MAX;
-
 	for_each_new_connector_in_state(state, conn, conn_state, i) {
 		if (conn_state->crtc == crtc)
 			return to_apple_conn(conn)->port_id;
@@ -150,7 +157,13 @@ static u32 collect_planes(struct drm_crtc *crtc, struct drm_atomic_commit *state
 
 		if (!(plane->possible_crtcs & drm_crtc_mask(crtc)))
 			continue;
-		pstate = state ? drm_atomic_get_new_plane_state(state, plane) : plane->state;
+		/*
+		 * A commit that leaves a plane untouched does not carry its
+		 * state; the plane keeps showing what it showed before.
+		 */
+		pstate = drm_atomic_get_new_plane_state(state, plane);
+		if (!pstate)
+			pstate = plane->state;
 		if (!pstate || pstate->crtc != crtc || !pstate->fb || !pstate->visible)
 			continue;
 		if (count >= APPLEDRM_MAX_PLANES)
@@ -251,7 +264,26 @@ static void appledrm_crtc_disable_vblank(struct drm_crtc *crtc)
 	spin_lock_irqsave(&ac->event_lock, flags);
 	ac->vblank_enabled = false;
 	spin_unlock_irqrestore(&ac->event_lock, flags);
-	hrtimer_cancel(&ac->idle_timer);
+	/*
+	 * Called under the DRM vblank spinlocks, which the timer callback
+	 * takes in drm_crtc_handle_vblank(): waiting for a running callback
+	 * here would deadlock. A callback that is running sees vblank_enabled
+	 * cleared and does not rearm.
+	 */
+	hrtimer_try_to_cancel(&ac->idle_timer);
+}
+
+/* Sends @ev, if any. Must not be called with ac->event_lock held. */
+static void appledrm_crtc_send_event(struct appledrm_crtc *ac,
+				     struct drm_pending_vblank_event *ev)
+{
+	unsigned long flags;
+
+	if (!ev)
+		return;
+	spin_lock_irqsave(&ac->base.dev->event_lock, flags);
+	drm_crtc_send_vblank_event(&ac->base, ev);
+	spin_unlock_irqrestore(&ac->base.dev->event_lock, flags);
 }
 
 /* ---- CRTC helpers ---- */
@@ -308,17 +340,17 @@ static void appledrm_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomi
 	spin_lock_irqsave(&ac->event_lock, flags);
 	ev = ac->pending_event;
 	ac->pending_event = NULL;
+	ac->pending_swap_valid = false;
+	ac->completed_swap_valid = false;
 	ac->swap_in_flight = false;
 	ac->hw_ts_fresh = false;
 	spin_unlock_irqrestore(&ac->event_lock, flags);
 
-	if (ev) {
-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		drm_crtc_send_vblank_event(crtc, ev);
-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-	}
+	appledrm_crtc_send_event(ac, ev);
 
 	drm_crtc_vblank_off(crtc);
+	/* No DRM vblank lock is held here, so a running callback can be waited for. */
+	hrtimer_cancel(&ac->idle_timer);
 	appledrm_rs_crtc_disable(ac->idx, ac->active_port_id);
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
@@ -334,9 +366,12 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 	struct appledrm_crtc *ac = to_apple_crtc(crtc);
 	struct appledrm_kms_plane_desc planes[APPLEDRM_MAX_PLANES];
 	u32 nr_planes;
+	struct drm_pending_vblank_event *ev = NULL, *stale;
 	u64 ctm9[9];
 	bool has_ctm = false;
+	bool has_event = false;
 	unsigned long flags;
+	s64 swap;
 
 	if (!crtc->state->active)
 		return;
@@ -351,15 +386,41 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 	nr_planes = collect_planes(crtc, state, planes);
 
 	spin_lock_irqsave(&ac->event_lock, flags);
+	/*
+	 * Commits on one CRTC are serialized, so an event still pending here
+	 * belongs to a swap the firmware never completed.
+	 */
+	stale = ac->pending_event;
+	ac->pending_event = NULL;
 	if (crtc->state->event) {
 		ac->pending_event = crtc->state->event;
 		crtc->state->event = NULL;
-		ac->swap_in_flight = true;
+		has_event = true;
+	}
+	ac->pending_swap_valid = false;
+	ac->completed_swap_valid = false;
+	ac->swap_in_flight = true;
+	spin_unlock_irqrestore(&ac->event_lock, flags);
+
+	appledrm_crtc_send_event(ac, stale);
+
+	swap = appledrm_rs_crtc_flush(ac->idx, ac->active_port_id, planes, nr_planes, has_ctm,
+				      has_ctm ? ctm9 : NULL);
+
+	spin_lock_irqsave(&ac->event_lock, flags);
+	if (swap < 0 || (ac->completed_swap_valid && ac->completed_swap_id == (u32)swap)) {
+		/* Nothing was submitted, or the swap already completed. */
+		ev = ac->pending_event;
+		ac->pending_event = NULL;
+		ac->swap_in_flight = false;
+	} else {
+		ac->pending_swap_id = (u32)swap;
+		ac->pending_swap_valid = true;
 	}
 	spin_unlock_irqrestore(&ac->event_lock, flags);
 
-	appledrm_rs_crtc_flush(ac->idx, ac->active_port_id, planes, nr_planes, has_ctm,
-			       has_ctm ? ctm9 : NULL);
+	if (has_event)
+		appledrm_crtc_send_event(ac, ev);
 }
 
 static bool appledrm_get_vblank_timestamp(struct drm_crtc *crtc, int *max_error,
@@ -852,10 +913,61 @@ void appledrm_kms_unregister(struct appledrm_kms_handle *kms)
 
 	drm_kms_helper_poll_fini(&kms->drm);
 	cancel_work_sync(&kms->hpd_work);
-	for (i = 0; i < kms->nr_crtcs; i++)
-		hrtimer_cancel(&kms->crtcs[i].idle_timer);
 	drm_dev_unregister(&kms->drm);
 	drm_atomic_helper_shutdown(&kms->drm);
+	for (i = 0; i < kms->nr_crtcs; i++)
+		hrtimer_cancel(&kms->crtcs[i].idle_timer);
+}
+
+/*
+ * Runs an otherwise empty atomic commit on an active CRTC, so that state
+ * staged outside DRM (the panel brightness) reaches the firmware through the
+ * normal flush path with the planes' current framebuffers.
+ */
+int appledrm_kms_commit_crtc(struct appledrm_kms_handle *kms, u32 crtc_idx)
+{
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_atomic_commit *state;
+	struct drm_crtc_state *cstate;
+	int ret;
+
+	if (!kms || crtc_idx >= kms->nr_crtcs)
+		return -EINVAL;
+
+	state = drm_atomic_commit_alloc(&kms->drm);
+	if (!state)
+		return -ENOMEM;
+
+	drm_modeset_acquire_init(&ctx, 0);
+	state->acquire_ctx = &ctx;
+retry:
+	cstate = drm_atomic_get_crtc_state(state, &kms->crtcs[crtc_idx].base);
+	if (IS_ERR(cstate))
+		ret = PTR_ERR(cstate);
+	else if (!cstate->active)
+		ret = -ENOLINK;
+	else
+		ret = drm_atomic_commit(state);
+	if (ret == -EDEADLK) {
+		drm_atomic_commit_clear(state);
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+
+	drm_atomic_commit_put(state);
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	return ret;
+}
+
+int appledrm_kms_suspend(struct appledrm_kms_handle *kms)
+{
+	return kms ? drm_mode_config_helper_suspend(&kms->drm) : 0;
+}
+
+int appledrm_kms_resume(struct appledrm_kms_handle *kms)
+{
+	return kms ? drm_mode_config_helper_resume(&kms->drm) : 0;
 }
 
 void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms)
@@ -864,10 +976,11 @@ void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms)
 		schedule_work(&kms->hpd_work);
 }
 
-void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, u64 hw_ktime_ns)
+void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, u32 swap_id,
+				 u64 hw_ktime_ns)
 {
 	struct appledrm_crtc *ac;
-	struct drm_pending_vblank_event *ev;
+	struct drm_pending_vblank_event *ev = NULL;
 	unsigned long flags;
 
 	if (!kms || crtc_idx >= kms->nr_crtcs)
@@ -882,16 +995,21 @@ void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, 
 	drm_crtc_handle_vblank(&ac->base);
 
 	spin_lock_irqsave(&ac->event_lock, flags);
-	ev = ac->pending_event;
-	ac->pending_event = NULL;
-	ac->swap_in_flight = false;
+	if (!ac->swap_in_flight) {
+		/* Completion of a swap nobody waits for any more. */
+	} else if (!ac->pending_swap_valid) {
+		/* The submitter has not learned its swap id yet; leave it a note. */
+		ac->completed_swap_id = swap_id;
+		ac->completed_swap_valid = true;
+	} else if (ac->pending_swap_id == swap_id) {
+		ev = ac->pending_event;
+		ac->pending_event = NULL;
+		ac->pending_swap_valid = false;
+		ac->swap_in_flight = false;
+	}
 	if (ac->vblank_enabled && ac->period_ns > 0)
 		hrtimer_start(&ac->idle_timer, ac->period_ns, HRTIMER_MODE_REL);
 	spin_unlock_irqrestore(&ac->event_lock, flags);
 
-	if (ev) {
-		spin_lock_irqsave(&kms->drm.event_lock, flags);
-		drm_crtc_send_vblank_event(&ac->base, ev);
-		spin_unlock_irqrestore(&kms->drm.event_lock, flags);
-	}
+	appledrm_crtc_send_event(ac, ev);
 }

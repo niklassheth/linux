@@ -88,6 +88,15 @@ impl MemTable {
         }
     }
 
+    /// Initializes an empty memory descriptor table in place.
+    pub fn init() -> impl Init<Self> {
+        init!(Self {
+            slots <- pin_init::init_array_from_fn(|_| None),
+            disp_regs: [None; MAX_DISP_REGISTERS],
+            nr_disp_regs: 0,
+        })
+    }
+
     /// Registers a DT-declared display register window in the physical allowlist.
     pub fn push_disp_reg(&mut self, range: PhysRange) -> Result<()> {
         if self.nr_disp_regs >= MAX_DISP_REGISTERS || range.start > range.end {

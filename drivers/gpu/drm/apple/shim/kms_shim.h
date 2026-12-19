@@ -75,9 +75,10 @@ extern void appledrm_rs_crtc_enable(u32 crtc_idx, u32 port_id,
 				    u32 hdisplay, u32 vdisplay, u32 vrefresh_hz,
 				    bool vrr_enabled, bool hdr_enabled);
 extern void appledrm_rs_crtc_disable(u32 crtc_idx, u32 port_id);
-extern void appledrm_rs_crtc_flush(u32 crtc_idx, u32 port_id,
-				   const struct appledrm_kms_plane_desc *planes,
-				   u32 nr_planes, bool has_ctm, const u64 *ctm9);
+/* Returns the id of the submitted swap, or a negative errno if none was submitted. */
+extern s64 appledrm_rs_crtc_flush(u32 crtc_idx, u32 port_id,
+				  const struct appledrm_kms_plane_desc *planes,
+				  u32 nr_planes, bool has_ctm, const u64 *ctm9);
 
 /* C KMS lifecycle & event entrypoints called from Rust */
 struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
@@ -85,6 +86,9 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 void appledrm_kms_unregister(struct appledrm_kms_handle *kms);
 void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms);
 void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx,
-				 u64 hw_ktime_ns);
+				 u32 swap_id, u64 hw_ktime_ns);
+int appledrm_kms_commit_crtc(struct appledrm_kms_handle *kms, u32 crtc_idx);
+int appledrm_kms_suspend(struct appledrm_kms_handle *kms);
+int appledrm_kms_resume(struct appledrm_kms_handle *kms);
 
 #endif /* _APPLEDRM_KMS_SHIM_H_ */

@@ -82,37 +82,20 @@ struct RegisteredPort {
 unsafe impl Send for RegisteredPort {}
 
 fn edge_for(engine: &DcpEngine, rp: &RegisteredPort) -> Option<XbarEdge> {
-    if !rp.targets.is_empty() {
-        let eng_np = engine.of_node();
-        if eng_np.is_null() {
-            return None;
-        }
-        for &(target_np, mux_idx) in rp.targets.iter() {
-            if target_np == eng_np {
-                return Some(XbarEdge {
-                    engine: engine.id,
-                    port: rp.port.id(),
-                    ufp_index: mux_idx,
-                });
-            }
-        }
+    let eng_np = engine.of_node();
+    if eng_np.is_null() {
         return None;
     }
-
-    let altmode = engine.is_dp_altmode();
-    let matches = match rp.port.kind() {
-        PortKind::TypecDp => altmode,
-        PortKind::FixedHdmi | PortKind::EdpPanel | PortKind::Usb4DpIn => !altmode,
-    };
-    if matches {
-        Some(XbarEdge {
-            engine: engine.id,
-            port: rp.port.id(),
-            ufp_index: engine.id.0,
-        })
-    } else {
-        None
+    for &(target_np, mux_idx) in rp.targets.iter() {
+        if target_np == eng_np {
+            return Some(XbarEdge {
+                engine: engine.id,
+                port: rp.port.id(),
+                ufp_index: mux_idx,
+            });
+        }
     }
+    None
 }
 
 /// Global display fabric state protected by [`FABRIC_LOCK`].
@@ -362,19 +345,10 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_mode: u32) {
 
         match xbar.claim_route(port_id, preferred_engine) {
             Ok(route) => {
-                // Power/initialize PHY before selecting `dpxbar` UFP source.
                 if let Err(e) = port.wake_phy() {
                     pr_err!(
                         "appledrm: port {} wake_phy failed: {:?}\n",
                         port_id.0,
-                        e
-                    );
-                }
-                if let Err(e) = port.select_xbar_mux(route.ufp_index) {
-                    pr_err!(
-                        "appledrm: port {} select_xbar_mux({}) failed: {:?}\n",
-                        port_id.0,
-                        route.ufp_index,
                         e
                     );
                 }
@@ -383,6 +357,18 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_mode: u32) {
                         pr_err!(
                             "appledrm: engine {} wake_and_boot_with_phy failed: {:?}\n",
                             route.engine.0,
+                            e
+                        );
+                        let _ = xbar.release_route(port_id);
+                        let _ = port.sleep_phy();
+                        return;
+                    }
+                    // Select `dpxbar` UFP source AFTER engine wake & AFK/DPTX bring-up (HV step 8).
+                    if let Err(e) = port.select_xbar_mux(route.ufp_index) {
+                        pr_err!(
+                            "appledrm: port {} select_xbar_mux({}) failed: {:?}\n",
+                            port_id.0,
+                            route.ufp_index,
                             e
                         );
                     }
@@ -394,6 +380,10 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_mode: u32) {
                             let _ = dptx.hpd_irq(ep);
                         }
                     }
+                } else {
+                    let _ = xbar.release_route(port_id);
+                    let _ = port.sleep_phy();
+                    return;
                 }
                 let mut st = f.state.lock();
                 if let Some(rp) = st.ports.iter_mut().find(|p| p.port.id() == port_id) {
@@ -427,19 +417,20 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_mode: u32) {
             }
         }
         if let Some(old_route) = xbar.release_route(port_id) {
+            // Deselect `dpxbar` BEFORE disabling output / retiring engine (HV step 1).
+            let _ = port.sleep_phy();
             if let Some(eng) = get_engine(old_route.engine) {
                 eng.disable_output();
                 eng.detach_dptx_phy();
                 eng.iomfb.mark_disconnected();
             }
-            let _ = port.sleep_phy();
 
             if !kms_handle.is_null() {
                 // SAFETY: notifies DRM userspace immediately before retiring or promoting.
                 unsafe { shim::appledrm_kms_hotplug_event(kms_handle) };
             }
 
-            // Promote the earliest waiting HPD port that can use a freed engine;
+            // Promote the earliest waiting HPD port that can route onto `old_route.engine`;
             // otherwise retire the newly idle engine to retained `Parked` sleep!
             let promoted = {
                 let mut st = f.state.lock();
@@ -447,9 +438,7 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_mode: u32) {
                 let mut idx = 0usize;
                 while idx < st.pending_hpd.len() {
                     let (wpid, wmode) = st.pending_hpd[idx];
-                    if (xbar.possible_engines_mask(wpid) & (1u32 << old_route.engine.0)) != 0
-                        || xbar.possible_engines_mask(wpid) != 0
-                    {
+                    if (xbar.possible_engines_mask(wpid) & (1u32 << old_route.engine.0)) != 0 {
                         found = Some((wpid, wmode));
                         let _ = st.pending_hpd.remove(idx);
                         break;
@@ -674,18 +663,13 @@ kernel::of_device_table!(
     [
         (of::DeviceId::new(c_str!("apple,display-port-hdmi")), (PortKind::FixedHdmi, false)),
         (of::DeviceId::new(c_str!("apple,display-port-typec")), (PortKind::TypecDp, false)),
-        (of::DeviceId::new(c_str!("apple,t8132-fixed-dp")), (PortKind::TypecDp, false)),
-        (of::DeviceId::new(c_str!("apple,t8142-fixed-dp")), (PortKind::TypecDp, false)),
-        (of::DeviceId::new(c_str!("apple,floating-dp")), (PortKind::TypecDp, false)),
         (of::DeviceId::new(c_str!("apple,display-port-edp")), (PortKind::EdpPanel, false)),
         (of::DeviceId::new(c_str!("apple,display-port-oled")), (PortKind::EdpPanel, true)),
     ]
 );
 
-/// Reads explicit DT engine targets `(engine_of_node, mux_index)` for a port:
-/// 1. Unified 3-layer `apple,display-routes = <&engine ufp_mux_id>, ...;`
-/// 2. Legacy fixed `apple,display-engine = <&engine>; mux-index = <M>;`
-/// 3. Legacy floating `apple,display-engines = <&dcpext0>, <&dcpext1>;`
+/// Reads explicit 3-layer DT engine targets `(engine_of_node, mux_index)`
+/// from `apple,display-routes = <&engine ufp_mux_id>, ...;`.
 fn parse_port_targets(dev_raw: *mut c_void) -> Result<KVec<(*const c_void, u32)>> {
     let mut targets = KVec::new();
 
@@ -700,64 +684,6 @@ fn parse_port_targets(dev_raw: *mut c_void) -> Result<KVec<(*const c_void, u32)>
             break;
         }
         targets.push((eng_np, mux_idx), GFP_KERNEL)?;
-    }
-    if !targets.is_empty() {
-        return Ok(targets);
-    }
-
-    // Fixed-route DT binding: `apple,display-engine = <&dcpextN>; mux-index = <M>;`
-    // SAFETY: `dev_raw` is a valid bound platform `struct device *`.
-    let single = unsafe {
-        shim::appledrm_subsys_of_parse_phandle(dev_raw, c"apple,display-engine".as_char_ptr(), 0)
-    };
-    if !single.is_null() {
-        let mut mux_idx = 0u32;
-        let _ = unsafe {
-            shim::appledrm_subsys_of_read_u32_index(
-                dev_raw,
-                c"mux-index".as_char_ptr(),
-                0,
-                &mut mux_idx,
-            )
-        };
-        targets.push((single, mux_idx), GFP_KERNEL)?;
-        return Ok(targets);
-    }
-
-    // Floating-pool DT binding: `apple,display-engines = <&dcpext0>, <&dcpext1>;`
-    // paired with `apple,display-engine-mux-indices` or `mux-index`.
-    for i in 0..8i32 {
-        // SAFETY: `dev_raw` is valid during probe.
-        let np = unsafe {
-            shim::appledrm_subsys_of_parse_phandle(
-                dev_raw,
-                c"apple,display-engines".as_char_ptr(),
-                i,
-            )
-        };
-        if np.is_null() {
-            break;
-        }
-        let mut mux_idx = i as u32;
-        let rc = unsafe {
-            shim::appledrm_subsys_of_read_u32_index(
-                dev_raw,
-                c"apple,display-engine-mux-indices".as_char_ptr(),
-                i as u32,
-                &mut mux_idx,
-            )
-        };
-        if rc != 0 {
-            let _ = unsafe {
-                shim::appledrm_subsys_of_read_u32_index(
-                    dev_raw,
-                    c"mux-index".as_char_ptr(),
-                    i as u32,
-                    &mut mux_idx,
-                )
-            };
-        }
-        targets.push((np, mux_idx), GFP_KERNEL)?;
     }
 
     Ok(targets)

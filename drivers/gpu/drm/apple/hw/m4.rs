@@ -13,79 +13,17 @@
 //! - `A414` (`prepare_wake`) / `A474` (`finish_wake`) / `A500` (`retained_dcp_power`)
 //! - DT-parameterized hardware topology (`t8132` DPTX on `0x2a` with engine
 //!   retirement vs `t6041-dcpext` DPTX on `0x2c`)
-//! - `AudioLinkModel::RetainedPreDma` on T8132 external audio
 
 #![allow(missing_docs)]
 
 use core::mem::{offset_of, size_of};
 
-use crate::common::av::{AudioCmdTable, AUDIO_CMDS_V13_5};
 use crate::common::modes::nits_to_binary64;
 use crate::common::parser::parse_refresh_intervals;
 use crate::hw::wire_common::*;
-use crate::iface::{AudioLinkModel, BacklightModel, PowerTransition, RefreshIntervals};
+use crate::iface::{PowerTransition, RefreshIntervals};
 use crate::iomfb_method;
-use crate::iomfb_rpc::RpcQuirks;
 use crate::wire::{Le32, Le64, WireWrite};
-
-/// Hardware topology differences within the M4 silicon family (`t8132` / `t6040` / `t6041`).
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct M4Topology {
-    /// RTKit endpoint carrying `dcpdptx-port-epic` (`0x2a` on `t8132`, `0x2c` on `t6041-dcpext`).
-    pub dptx_endpoint: u8,
-    /// Number of DPTX ports exposed by this engine (`0` for internal panel, `2` for external).
-    pub num_dptx_ports: u8,
-    /// T8132-specific HPD reply quirk (firmware always replies `1` for both HPD states).
-    pub hpd_reply_always_one: bool,
-    /// T8132 compact AFK TX ring drain between fragments.
-    pub drain_compact_fragments: bool,
-    /// Engine supports unused-engine retirement policy.
-    pub supports_retirement: bool,
-    /// ALSA link lifecycle model (`RetainedPreDma` on T8132).
-    pub audio_link_model: AudioLinkModel,
-}
-
-impl M4Topology {
-    /// M4 (`t8132`) primary / external display engine topology.
-    pub const T8132_EXT: Self = Self {
-        dptx_endpoint: 0x2a,
-        num_dptx_ports: 2,
-        hpd_reply_always_one: true,
-        drain_compact_fragments: true,
-        supports_retirement: true,
-        audio_link_model: AudioLinkModel::RetainedPreDma,
-    };
-
-    /// M4 (`t8132`) internal panel display engine topology.
-    pub const T8132_PANEL: Self = Self {
-        dptx_endpoint: 0x2a,
-        num_dptx_ports: 0,
-        hpd_reply_always_one: true,
-        drain_compact_fragments: true,
-        supports_retirement: true,
-        audio_link_model: AudioLinkModel::Stateless,
-    };
-
-    /// M4 Max (`t6041`) external display engine topology (`dcpdptx-port-epic` on `0x2c`).
-    pub const T6041_EXT: Self = Self {
-        dptx_endpoint: 0x2c,
-        num_dptx_ports: 2,
-        hpd_reply_always_one: false,
-        drain_compact_fragments: false,
-        supports_retirement: false,
-        audio_link_model: AudioLinkModel::Stateless,
-    };
-
-    /// M4 Max (`t6041`) internal panel topology.
-    pub const T6041_PANEL: Self = Self {
-        dptx_endpoint: 0x2a,
-        num_dptx_ports: 0,
-        hpd_reply_always_one: false,
-        drain_compact_fragments: false,
-        supports_retirement: false,
-        audio_link_model: AudioLinkModel::Stateless,
-    };
-}
 
 /// Private untrusted wire layouts for M4 26.6.2 firmware.
 pub mod wire {
@@ -278,8 +216,3 @@ pub fn parse_property_dict_refresh(req: &DictPassthroughReqV26) -> Option<Refres
     }
     parse_refresh_intervals(&req.value)
 }
-
-/// Static M4 chip policy metadata.
-pub const M4_RPC_QUIRKS: RpcQuirks = RpcQuirks::STANDARD;
-pub const M4_BACKLIGHT_MODEL: BacklightModel = BacklightModel::Binary64Nits;
-pub const M4_AUDIO_CMDS: AudioCmdTable = AUDIO_CMDS_V13_5;

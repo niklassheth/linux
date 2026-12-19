@@ -157,6 +157,7 @@ struct IomfbState {
     ever_powered_on: bool,
     has_last_surfaces: bool,
     last_surfaces: [Option<(SurfaceModern, u64, Rect, Rect)>; SWAP_SURFACES],
+    last_max_nits: u32,
     active_mode: Option<ModeSelection>,
 }
 
@@ -662,15 +663,22 @@ impl IomfbCore {
     /// -> FlushSupportsPower -> LateInitSignal -> SetDisplayRefreshProperties` on
     /// the RTKit thread before `StartSignal` returns!
     pub fn run_startup(&self) -> Result<()> {
-        match self.cfg.iomfb_abi {
-            IomfbAbi::V26_6M4 => {
+        match (self.cfg.iomfb_abi, self.cfg.first_client_before_start) {
+            (IomfbAbi::V26_6M4, false) => {
                 let _ = self.call::<m4::methods::StartSignal>(false, &())?;
                 let _ = self.call::<m4::methods::FirstClientOpen>(false, &())?;
             }
-            IomfbAbi::V27_3M5 => {
-                // M5 27.3.0 opens FirstClientOpen BEFORE StartSignal.
+            (IomfbAbi::V26_6M4, true) => {
+                let _ = self.call::<m4::methods::FirstClientOpen>(false, &())?;
+                let _ = self.call::<m4::methods::StartSignal>(false, &())?;
+            }
+            (IomfbAbi::V27_3M5, true) => {
                 let _ = self.call::<m5::methods::FirstClientOpen>(false, &())?;
                 let _ = self.call::<m5::methods::StartSignal>(false, &())?;
+            }
+            (IomfbAbi::V27_3M5, false) => {
+                let _ = self.call::<m5::methods::StartSignal>(false, &())?;
+                let _ = self.call::<m5::methods::FirstClientOpen>(false, &())?;
             }
         }
         pr_info!("IOMFB run_startup complete!\n");
@@ -698,6 +706,7 @@ impl IomfbCore {
             st.surfaces_cleared = false;
             st.has_last_surfaces = false;
             st.last_surfaces = [None; SWAP_SURFACES];
+            st.last_max_nits = 0;
         }
         Ok(())
     }
@@ -715,6 +724,7 @@ impl IomfbCore {
             st.surfaces_cleared = false;
             st.has_last_surfaces = false;
             st.last_surfaces = [None; SWAP_SURFACES];
+            st.last_max_nits = 0;
             (used, pwr)
         };
         if ever_used {
@@ -820,7 +830,7 @@ impl IomfbCore {
                 }
             }
         }
-        let (first_swap, prev_surface_mask, use_timestamps) = {
+        let (first_swap, prev_surface_mask, use_timestamps, limit_changed) = {
             let mut st = self.state.lock();
             let first = !st.surfaces_cleared;
             let prev = st.active_surface_mask;
@@ -833,8 +843,14 @@ impl IomfbCore {
                 st.has_last_surfaces = true;
                 st.last_surfaces = sub.surfaces;
             }
+            let lim_chg = sub.max_nits != 0
+                && st.last_max_nits != 0
+                && st.last_max_nits != sub.max_nits;
+            if sub.max_nits != 0 {
+                st.last_max_nits = sub.max_nits;
+            }
             let vrr = st.active_mode.map_or(false, |m| m.mode_vrr);
-            (first, prev, vrr)
+            (first, prev, vrr, lim_chg)
         };
         let disabled_mask = prev_surface_mask & !new_surface_mask;
         const IOMFB_SET_BACKGROUND: u32 = 1 << 31;
@@ -953,7 +969,8 @@ impl IomfbCore {
                 if let Some(nits) = sub.brightness_nits {
                     match self.cfg.backlight_model {
                         BacklightModel::LinearNitsWithPlanes | BacklightModel::OledPanel => {
-                            req.swap.set_brightness(nits, sub.max_nits);
+                            req.swap
+                                .set_brightness(nits, sub.max_nits, first_swap, limit_changed);
                         }
                         _ => {}
                     }
@@ -1356,26 +1373,12 @@ fn cb_map_reg(
         &raw_in[..core::mem::size_of::<MapRegReqModern>().min(raw_in.len())],
     )?;
     let resp = match host.st().mem.get_disp_reg(req.index.get()) {
-        Ok(range) => {
-            let dva = if host.cfg.map_reg_direct_pa {
-                range.start
-            } else {
-                let size = range.len() as usize;
-                let mapped = host.ops.dma_map_reg(range.start, size)?;
-                let _ = host.st().mem.insert(MemEntryKind::PhysReg {
-                    paddr: range.start,
-                    dva: mapped,
-                    size: range.len(),
-                });
-                mapped
-            };
-            MapRegRespModern {
-                dva: Le64::new(dva),
-                addr: Le64::new(range.start),
-                length: Le64::new(range.len()),
-                ret: Le32::new(0),
-            }
-        }
+        Ok(range) => MapRegRespModern {
+            dva: Le64::new(range.start),
+            addr: Le64::new(range.start),
+            length: Le64::new(range.len()),
+            ret: Le32::new(0),
+        },
         Err(_) => {
             pr_warn!("IOMFB D411 map_reg: invalid reg index {}\n", req.index.get());
             MapRegRespModern {
@@ -1685,12 +1688,13 @@ static CB_M5_V27_3: &[CallbackEntry<CbHost>] = &[
     const_cb_true(1, "IOMFB_AP::did_power_on_signal"),
     const_cb_nop(2, "IOMFB_AP::will_power_off_signal"),
     raw_cb(3, "IOMFB_AP::rt_bandwidth_m5", cb_rt_bandwidth_m5),
+    const_cb_nop(5, "IOMFB_AP::unk_005"),
     raw_cb(6, "IOMFB_AP::set_frame_sync_props", cb_set_frame_sync_v26),
     const_cb_true(100, "IOMFB_AP::match_pmu_service"),
     const_cb_zero(101, "IOMFB_AP::get_display_default_stride"),
     const_cb_nop(102, "IOMFB_AP::set_number_property"),
     const_cb_nop(104, "IOMFB_AP::set_boolean_property"),
-    const_cb_nop(106, "IOMFB_AP::remove_property"),
+    const_cb_nop(106, "IOMFB_AP::set_property"),
     const_cb_true(107, "IOMFB_AP::create_provider_service"),
     const_cb_true(108, "IOMFB_AP::create_product_service"),
     const_cb_false(109, "IOMFB_AP::unk_109"),

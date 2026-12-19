@@ -7,8 +7,6 @@
 //! display PMGR (`apple,display-shared-pmgr`) are driven purely by Device Tree
 //! presence without chip-identity conditionals.
 
-use crate::config::PowerModel;
-
 /// Clean lifecycle state of one Layer-1 `DcpEngine`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum EngineState {
@@ -26,16 +24,14 @@ pub enum EngineState {
 
 /// Deterministic lifecycle controller for one [`DcpEngine`].
 pub struct EngineLifecycle {
-    model: PowerModel,
     state: EngineState,
     iboot_active: bool,
 }
 
 impl EngineLifecycle {
     /// Creates a new lifecycle controller, probing whether iBoot left the engine lit.
-    pub fn new(model: PowerModel, iboot_active: bool) -> Self {
+    pub fn new(iboot_active: bool) -> Self {
         Self {
-            model,
             state: if iboot_active {
                 EngineState::Booting
             } else {
@@ -43,12 +39,6 @@ impl EngineLifecycle {
             },
             iboot_active,
         }
-    }
-
-    /// Returns configured power model.
-    #[inline]
-    pub fn model(&self) -> PowerModel {
-        self.model
     }
 
     /// Returns current lifecycle state.

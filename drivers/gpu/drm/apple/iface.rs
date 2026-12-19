@@ -3,8 +3,6 @@
 
 //! Shared semantic display types and subsystem traits for the Rust DCP driver.
 
-pub use crate::config::{AudioLinkModel, BacklightModel};
-
 /// Physical connector type exposed to DRM.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u32)]

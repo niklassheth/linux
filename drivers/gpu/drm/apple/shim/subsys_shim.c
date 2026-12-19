@@ -339,7 +339,6 @@ static int appledrm_parse_shared_pmgr(struct device *dev,
 {
 	struct of_phandle_args args = {};
 	struct regmap *map;
-	u32 bits[2];
 	int ret;
 
 	if (!dev || !dev->of_node)
@@ -358,24 +357,6 @@ static int appledrm_parse_shared_pmgr(struct device *dev,
 		out->shared_pmgr = map;
 		out->shared_mask_bit = args.args[0];
 		out->shared_pwr_bit = args.args[1];
-		out->has_shared_pmgr = true;
-		WRITE_ONCE(appledrm_debug_shared_pmgr, map);
-		return 0;
-	}
-
-	if (of_property_present(dev->of_node, "apple,retirement-shared-control")) {
-		ret = of_property_read_u32_array(dev->of_node,
-						 "apple,retirement-shared-bits",
-						 bits, 2);
-		if (ret || bits[0] > 2 || bits[1] > 31)
-			return -EINVAL;
-		map = syscon_regmap_lookup_by_phandle(dev->of_node,
-						      "apple,retirement-shared-control");
-		if (IS_ERR(map))
-			return PTR_ERR(map);
-		out->shared_pmgr = map;
-		out->shared_mask_bit = bits[0];
-		out->shared_pwr_bit = bits[1];
 		out->has_shared_pmgr = true;
 		WRITE_ONCE(appledrm_debug_shared_pmgr, map);
 	}
@@ -433,8 +414,6 @@ int appledrm_subsys_pm_attach(struct device *dev, struct device *piodma_dev,
 	}
 
 	pmp_np = of_parse_phandle(dev->of_node, "apple,pmp-report", 0);
-	if (!pmp_np)
-		pmp_np = of_parse_phandle(dev->of_node, "apple,retirement-report", 0);
 	if (pmp_np) {
 		struct device *pmp_dev = appledrm_attach_pmp_vote(dev, pmp_np);
 
@@ -498,10 +477,6 @@ int appledrm_subsys_pm_attach(struct device *dev, struct device *piodma_dev,
 	ret = devm_add_action_or_reset(dev, appledrm_engine_pm_release, cleanup);
 	if (ret)
 		return ret;
-
-	/* Ensure shared display PMGR reflects this engine's awake state. */
-	if (out->has_shared_pmgr)
-		appledrm_subsys_shared_pmgr_set(out, true);
 
 	return 0;
 
@@ -638,7 +613,6 @@ void *appledrm_subsys_ioremap_res0(struct device *dev)
 static const struct of_device_id appledrm_count_engines[] = {
 	{ .compatible = "apple,t8132-dcp" },
 	{ .compatible = "apple,t8132-dcpext" },
-	{ .compatible = "apple,t8132-dcp-panel" },
 	{ .compatible = "apple,t6040-dcp" },
 	{ .compatible = "apple,t6040-dcpext" },
 	{ .compatible = "apple,t6041-dcp" },
@@ -653,9 +627,6 @@ static const struct of_device_id appledrm_count_engines[] = {
 static const struct of_device_id appledrm_count_ports[] = {
 	{ .compatible = "apple,display-port-hdmi" },
 	{ .compatible = "apple,display-port-typec" },
-	{ .compatible = "apple,t8132-fixed-dp" },
-	{ .compatible = "apple,t8142-fixed-dp" },
-	{ .compatible = "apple,floating-dp" },
 	{ .compatible = "apple,display-port-edp" },
 	{ .compatible = "apple,display-port-oled" },
 	{}
@@ -1077,12 +1048,25 @@ static int appledrm_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_st
 	if (!tc || !tc->cb)
 		return 0;
 
-	if (state->alt && state->alt->svid == USB_TYPEC_DP_SID && dp &&
-	    (state->mode == TYPEC_DP_STATE_C || state->mode == TYPEC_DP_STATE_D ||
-	     state->mode == TYPEC_DP_STATE_E)) {
-		hpd = !!(dp->status & DP_STATUS_HPD_STATE);
-		irq = hpd && !!(dp->status & DP_STATUS_IRQ_HPD);
-		dp_max_lanes = (state->mode == TYPEC_DP_STATE_D) ? 2 : 4;
+	if (state->alt && state->alt->svid == USB_TYPEC_DP_SID && dp) {
+		switch (state->mode) {
+		case TYPEC_DP_STATE_A:
+		case TYPEC_DP_STATE_C:
+		case TYPEC_DP_STATE_E:
+			hpd = !!(dp->status & DP_STATUS_HPD_STATE);
+			irq = hpd && !!(dp->status & DP_STATUS_IRQ_HPD);
+			dp_max_lanes = 4;
+			break;
+		case TYPEC_DP_STATE_B:
+		case TYPEC_DP_STATE_D:
+		case TYPEC_DP_STATE_F:
+			hpd = !!(dp->status & DP_STATUS_HPD_STATE);
+			irq = hpd && !!(dp->status & DP_STATUS_IRQ_HPD);
+			dp_max_lanes = 2;
+			break;
+		default:
+			break;
+		}
 	}
 
 	spin_lock_irqsave(&tc->lock, flags);

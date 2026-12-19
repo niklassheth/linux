@@ -18,20 +18,6 @@ pub enum IomfbAbi {
     V27_3M5,
 }
 
-/// How the host controls coprocessor power during cold-boot and retirement.
-///
-/// Individual PMGR domains (`"fe"`, `"cpu"`), PMP votes (`apple,pmp-report`),
-/// and shared display PMGR (`apple,display-shared-pmgr`) are driven purely by
-/// Device Tree presence rather than chip-identity conditionals.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum PowerModel {
-    /// Standard EL1 host-managed coprocessor (`ASC_CPU_CONTROL` + DT-present
-    /// `"fe"`/`"cpu"` PMGR domains, PMP report, and shared display PMGR).
-    Standard,
-    /// Secondary protected-host mailbox (Endpoint `0x30`) mediates power & DFB (`T8142`/`T6050` internal).
-    ProtectedHostEp30,
-}
-
 /// Internal panel brightness and display-protection control model.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum BacklightModel {
@@ -41,20 +27,8 @@ pub enum BacklightModel {
     Binary64Nits,
     /// M5 linear nits + limit/scale/inverse-scale; swaps must include active planes.
     LinearNitsWithPlanes,
-    /// M5 Pro PROLED XDR OLED panel (`K114s`): linear nits + AOP `dcp-control`
-    /// telemetry / compensation bridge (BICS/LLC/APT).
+    /// M5 Pro PROLED XDR OLED panel (`K114s`): linear nits + initial `0x10001` limit handshake.
     OledPanel,
-}
-
-/// DisplayPort / HDMI audio ALSA link lifecycle policy.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum AudioLinkModel {
-    /// Audio not supported on this engine.
-    None,
-    /// Prepare before trigger, start at trigger, unprepare on `hw_free`.
-    Stateless,
-    /// Start SIO DMA before `prepare()` + `start_link()`, retain link across `hw_free`.
-    RetainedPreDma,
 }
 
 /// Hardware plane & scanout capabilities exposed by the display pipe.
@@ -104,30 +78,20 @@ impl PlaneCaps {
     };
 }
 
-/// Hardware color pipeline & HDR/EDR capabilities.
+/// Hardware color pipeline & HDR capabilities.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct HdrCaps {
     /// Supports 3x3 CTM (`set_matrix`).
     pub supports_ctm: bool,
     /// Supports PQ (ST 2084) / HDR10 signaling & transfer function.
     pub supports_hdr10: bool,
-    /// Supports EDR headroom scaling (internal XDR / OLED panels).
-    pub supports_edr: bool,
 }
 
 impl HdrCaps {
-    /// Standard external / SDR+HDR10 display pipe.
+    /// Standard SDR+HDR10 display pipe.
     pub const STANDARD: Self = Self {
         supports_ctm: true,
         supports_hdr10: true,
-        supports_edr: false,
-    };
-
-    /// Internal XDR / PROLED OLED panel pipe.
-    pub const XDR_PANEL: Self = Self {
-        supports_ctm: true,
-        supports_hdr10: true,
-        supports_edr: true,
     };
 }
 
@@ -138,8 +102,6 @@ pub struct ChipConfig {
     pub name: &'static str,
     /// IOMFB wire ABI generation.
     pub iomfb_abi: IomfbAbi,
-    /// Coprocessor power / cold-boot model.
-    pub power_model: PowerModel,
     /// RTKit application endpoint carrying `dcpdptx-port-epic` (`0x2a` or `0x2c`).
     pub dptx_endpoint: u8,
     /// Number of DPTX logical ports exposed by this engine (`0` for internal panel, `2` for external).
@@ -148,28 +110,18 @@ pub struct ChipConfig {
     pub hpd_reply_always_one: bool,
     /// Compact AFK TX ring must drain between multi-fragment packets.
     pub drain_compact_fragments: bool,
-    /// Engine supports unused-engine retirement (power-gating while idle).
-    pub supports_retirement: bool,
     /// IOMFB RPC framing quirks.
     pub rpc_quirks: RpcQuirks,
     /// Internal panel backlight / OLED control model.
     pub backlight_model: BacklightModel,
-    /// DisplayPort / HDMI audio link model.
-    pub audio_link_model: AudioLinkModel,
     /// AV audio command indices if supported.
     pub audio_cmds: Option<AudioCmdTable>,
     /// Plane & scanout capabilities.
     pub plane_caps: PlaneCaps,
     /// Color / HDR capabilities.
     pub hdr_caps: HdrCaps,
-    /// Engine coordinates with AOP `"dcp-control"` service (M5 Pro PROLED OLED).
-    pub has_aop_dcp_control: bool,
-    /// Engine uses secondary protected-host mailbox (EP `0x30`).
-    pub has_second_host: bool,
     /// Startup opens `FirstClientOpen` before `StartSignal` (M5 27.3.0).
     pub first_client_before_start: bool,
-    /// `D411` `map_reg` returns register-window physical addresses directly (DART-bypass stream).
-    pub map_reg_direct_pa: bool,
 }
 
 impl ChipConfig {
@@ -177,55 +129,32 @@ impl ChipConfig {
     pub const T8132_EXT: Self = Self {
         name: "t8132",
         iomfb_abi: IomfbAbi::V26_6M4,
-        power_model: PowerModel::Standard,
         dptx_endpoint: 0x2a,
         num_dptx_ports: 2,
         hpd_reply_always_one: true,
         drain_compact_fragments: true,
-        supports_retirement: true,
         rpc_quirks: RpcQuirks::STANDARD,
         backlight_model: BacklightModel::Binary64Nits,
-        audio_link_model: AudioLinkModel::RetainedPreDma,
         audio_cmds: Some(AUDIO_CMDS_V13_5),
         plane_caps: PlaneCaps::M4_FULL,
         hdr_caps: HdrCaps::STANDARD,
-        has_aop_dcp_control: false,
-        has_second_host: false,
         first_client_before_start: false,
-        map_reg_direct_pa: true,
-    };
-
-    /// M4 (`t8132`) dedicated internal-only panel engine compatible.
-    pub const T8132_PANEL: Self = Self {
-        name: "t8132-panel",
-        num_dptx_ports: 0,
-        backlight_model: BacklightModel::Binary64Nits,
-        audio_link_model: AudioLinkModel::None,
-        audio_cmds: None,
-        hdr_caps: HdrCaps::XDR_PANEL,
-        ..Self::T8132_EXT
     };
 
     /// M4 Pro (`t6040`) external display engine (`cpu` domain omitted in DT).
     pub const T6040_EXT: Self = Self {
         name: "t6040-ext",
         iomfb_abi: IomfbAbi::V26_6M4,
-        power_model: PowerModel::Standard,
         dptx_endpoint: 0x2a,
         num_dptx_ports: 2,
         hpd_reply_always_one: false,
         drain_compact_fragments: false,
-        supports_retirement: true,
         rpc_quirks: RpcQuirks::STANDARD,
         backlight_model: BacklightModel::Binary64Nits,
-        audio_link_model: AudioLinkModel::Stateless,
         audio_cmds: Some(AUDIO_CMDS_V13_5),
         plane_caps: PlaneCaps::M4_FULL,
         hdr_caps: HdrCaps::STANDARD,
-        has_aop_dcp_control: false,
-        has_second_host: false,
         first_client_before_start: false,
-        map_reg_direct_pa: true,
     };
 
     /// M4 Pro (`t6040`) internal panel display engine.
@@ -233,9 +162,7 @@ impl ChipConfig {
         name: "t6040-panel",
         num_dptx_ports: 0,
         backlight_model: BacklightModel::Binary64Nits,
-        audio_link_model: AudioLinkModel::None,
         audio_cmds: None,
-        hdr_caps: HdrCaps::XDR_PANEL,
         ..Self::T6040_EXT
     };
 
@@ -257,22 +184,16 @@ impl ChipConfig {
     pub const T8142_EXT: Self = Self {
         name: "t8142-ext",
         iomfb_abi: IomfbAbi::V27_3M5,
-        power_model: PowerModel::Standard,
         dptx_endpoint: 0x2a,
         num_dptx_ports: 2,
         hpd_reply_always_one: false,
         drain_compact_fragments: false,
-        supports_retirement: true,
         rpc_quirks: RpcQuirks::STANDARD,
         backlight_model: BacklightModel::LinearNitsWithPlanes,
-        audio_link_model: AudioLinkModel::Stateless,
         audio_cmds: Some(AUDIO_CMDS_V13_5),
         plane_caps: PlaneCaps::M5_FULL,
         hdr_caps: HdrCaps::STANDARD,
-        has_aop_dcp_control: false,
-        has_second_host: false,
         first_client_before_start: true,
-        map_reg_direct_pa: true,
     };
 
     /// M5 (`t8142`) internal LCD panel display engine.
@@ -280,9 +201,7 @@ impl ChipConfig {
         name: "t8142-panel",
         num_dptx_ports: 0,
         backlight_model: BacklightModel::LinearNitsWithPlanes,
-        audio_link_model: AudioLinkModel::None,
         audio_cmds: None,
-        hdr_caps: HdrCaps::XDR_PANEL,
         ..Self::T8142_EXT
     };
 
@@ -295,14 +214,9 @@ impl ChipConfig {
     /// M5 Pro (`t6050` / `K114s`) internal PROLED XDR OLED panel engine.
     pub const T6050_OLED: Self = Self {
         name: "t6050-oled",
-        power_model: PowerModel::ProtectedHostEp30,
         num_dptx_ports: 0,
         backlight_model: BacklightModel::OledPanel,
-        audio_link_model: AudioLinkModel::None,
         audio_cmds: None,
-        hdr_caps: HdrCaps::XDR_PANEL,
-        has_aop_dcp_control: true,
-        has_second_host: true,
         ..Self::T8142_EXT
     };
 }

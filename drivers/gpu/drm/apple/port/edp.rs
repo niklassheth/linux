@@ -294,18 +294,10 @@ impl PanelController for EdpPanelPort {
     }
 
     fn on_panel_prepare(&self) -> Result<()> {
-        if self.is_oled {
-            // Stage-4 hook: verify AOP `"dcp-control"` compensation telemetry is
-            // active before unblanking M5 Pro `K114s` PROLED XDR OLED panel.
-            pr_info!("appledrm: OLED panel prepare hook (AOP dcp-control check)\n");
-        }
         Ok(())
     }
 
     fn on_panel_unprepare(&self) -> Result<()> {
-        if self.is_oled {
-            pr_info!("appledrm: OLED panel unprepare hook (safe blank)\n");
-        }
         Ok(())
     }
 }

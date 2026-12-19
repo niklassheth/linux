@@ -6,7 +6,7 @@
 //! Each `DcpEngine` owns strictly its own coprocessor hardware:
 //! - `coproc` (ASC) MMIO + `disp-*` MMIO physical register allowlist
 //! - `dcp_dart` coherent DMA + optional `piodma` IOMMU device
-//! - `power-domains` (`fe`, and `cpu` ONLY when `PowerModel::DirectPmgrCpu`) + `apple,pmp-report`
+//! - DT-driven `power-domains` (`"fe"`, `"cpu"`), `apple,pmp-report`, and `apple,display-shared-pmgr`
 //! - `RtKit<DcpRtkitOps>` + `AfkEndpoint`s (`0x20..0x37`) + `IomfbCore`
 //!
 //! A `DcpEngine` has ZERO hardcoded ownership of HDMI, Type-C, or eDP physical
@@ -34,7 +34,7 @@ use kernel::{
 };
 
 use crate::common::mem::PhysRange;
-use crate::config::{ChipConfig, PowerModel};
+use crate::config::ChipConfig;
 use crate::coordinator;
 use crate::engine::iomfb::{IomfbCore, IomfbHostOps, SwapSubmission};
 use crate::engine::lifecycle::{EngineLifecycle, EngineState};
@@ -375,12 +375,6 @@ impl DcpEngine {
         unsafe { shim::appledrm_subsys_dev_of_node(self.dev_raw) }
     }
 
-    /// Returns whether this engine's DT node declares `apple,dp-altmode`.
-    pub fn is_dp_altmode(&self) -> bool {
-        // SAFETY: `self.dev_raw` is valid for the lifetime of `DcpEngine`.
-        unsafe { shim::appledrm_subsys_of_has_prop(self.dev_raw, c"apple,dp-altmode".as_char_ptr()) }
-    }
-
     /// Returns whether this engine was already lit by iBoot at kernel probe.
     pub fn was_iboot_active(&self) -> bool {
         self.lifecycle.lock().was_iboot_active()
@@ -443,6 +437,10 @@ impl DcpEngine {
     ///   before `SET_SHMEM`, and runs IOMFB startup.
     pub fn wake_and_boot_with_phy(&self, phy: Option<Arc<dyn DptxPhyOps>>) -> Result<()> {
         let _pwr_guard = self.power_lock.lock();
+        self.wake_and_boot_locked(phy)
+    }
+
+    fn wake_and_boot_locked(&self, phy: Option<Arc<dyn DptxPhyOps>>) -> Result<()> {
         let cur_state = self.lifecycle.lock().state();
 
         if cur_state == EngineState::Running {
@@ -463,10 +461,6 @@ impl DcpEngine {
             self.pmp_report(true)?;
             self.shared_pmgr(true)?;
             self.dart_retained_streams(true)?;
-
-            if self.cfg.power_model == PowerModel::ProtectedHostEp30 {
-                self.second_host_power(true)?;
-            }
 
             {
                 let mut rtk_guard = self.rtkit.lock();
@@ -508,12 +502,7 @@ impl DcpEngine {
         self.pmp_report(true)?;
         self.shared_pmgr(true)?;
         self.dart_retained_streams(true)?;
-
-        if self.cfg.power_model == PowerModel::ProtectedHostEp30 {
-            self.second_host_power(true)?;
-        } else {
-            self.set_asc_cpu_run(true)?;
-        }
+        self.set_asc_cpu_run(true)?;
 
         {
             let mut rtk_guard = self.rtkit.lock();
@@ -619,25 +608,22 @@ impl DcpEngine {
     ///   -> DART retained streams off -> PMP vote off -> `PMGR-DISP-SHARED`
     ///   clear -> `cpu` off -> `fe` off (`Parked`).
     pub fn retire(&self) -> Result<()> {
-        if !self.cfg.supports_retirement {
-            return Ok(());
-        }
+        let _pwr_guard = self.power_lock.lock();
 
         // If iBoot left this unused engine running before Linux started RTKit,
-        // adopt it cleanly first and let initial AFK service announcements drain
-        // so firmware parks into retained state safely.
+        // adopt it cleanly under `power_lock` and let initial AFK service
+        // announcements drain so firmware parks into retained state safely.
         if !self.started.load(Ordering::Acquire) && self.is_asc_running() {
             pr_info!(
                 "appledrm: engine {} ({}) adopting iBoot-active idle engine before retirement\n",
                 self.id.0,
                 self.cfg.name
             );
-            self.wake_and_boot()?;
+            self.wake_and_boot_locked(None)?;
             // SAFETY: brief 100 ms settle so async AFK service announcements drain.
             unsafe { shim::appledrm_subsys_msleep(100) };
         }
 
-        let _pwr_guard = self.power_lock.lock();
         let cur_state = self.lifecycle.lock().state();
         if cur_state == EngineState::Crashed {
             return Err(EIO);
@@ -653,7 +639,11 @@ impl DcpEngine {
             self.set_asc_cpu_run(false)?;
             self.dart_retained_streams(false)?;
             self.pmp_report(false)?;
-            self.shared_pmgr(false)?;
+            if self.pm.has_shared_pmgr {
+                // SAFETY: clears any boot-on shared display PMGR bits on cold-unused engine.
+                let _ = unsafe { shim::appledrm_subsys_shared_pmgr_set(&self.pm, false) };
+                self.shared_pmgr_held.store(false, Ordering::Release);
+            }
             self.power_cpu(false)?;
             self.dev_rpm_power(false)?;
             self.power_fe(false)?;
@@ -686,12 +676,7 @@ impl DcpEngine {
             }
         }
 
-        if self.cfg.power_model == PowerModel::ProtectedHostEp30 {
-            let _ = self.second_host_power(false);
-        } else {
-            self.set_asc_cpu_run(false)?;
-        }
-
+        self.set_asc_cpu_run(false)?;
         self.dart_retained_streams(false)?;
         self.pmp_report(false)?;
         self.shared_pmgr(false)?;
@@ -886,11 +871,6 @@ impl DcpEngine {
             (ptr::read_volatile(reg) & (1 << 4)) != 0
         }
     }
-
-    fn second_host_power(&self, _on: bool) -> Result<()> {
-        // Stage-4 hook: secondary protected-host EP 0x30 power transition (`K114s` OLED).
-        Ok(())
-    }
 }
 
 #[pinned_drop]
@@ -911,7 +891,6 @@ kernel::of_device_table!(
     [
         (of::DeviceId::new(c_str!("apple,t8132-dcp")), &ChipConfig::T8132_EXT),
         (of::DeviceId::new(c_str!("apple,t8132-dcpext")), &ChipConfig::T8132_EXT),
-        (of::DeviceId::new(c_str!("apple,t8132-dcp-panel")), &ChipConfig::T8132_PANEL),
         (of::DeviceId::new(c_str!("apple,t6040-dcp")), &ChipConfig::T6040_PANEL),
         (of::DeviceId::new(c_str!("apple,t6040-dcpext")), &ChipConfig::T6040_EXT),
         (of::DeviceId::new(c_str!("apple,t6041-dcp")), &ChipConfig::T6041_PANEL),
@@ -1163,7 +1142,13 @@ impl platform::Driver for DcpEngineDriver {
         let fe_held = !pm.fe_dev.is_null();
         let cpu_held = !pm.cpu_dev.is_null();
         let pmp_held = !pm.pmp_dev.is_null();
-        let shared_held = pm.has_shared_pmgr;
+        let shared_held = if iboot_active && pm.has_shared_pmgr {
+            // SAFETY: reflects active iBoot-lit engine in `PMGR-DISP-SHARED`; cold engines stay unvoted.
+            let _ = unsafe { shim::appledrm_subsys_shared_pmgr_set(&pm, true) };
+            true
+        } else {
+            false
+        };
         let bridge_for_rtk = bridge.clone();
         let engine = Arc::pin_init(
             try_pin_init!(DcpEngine {
@@ -1189,7 +1174,7 @@ impl platform::Driver for DcpEngineDriver {
                 afk_eps,
                 rtkit <- kernel::new_mutex!(None, "dcp_rtkit"),
                 lifecycle <- kernel::new_mutex!(
-                    EngineLifecycle::new(cfg.power_model, iboot_active),
+                    EngineLifecycle::new(iboot_active),
                     "dcp_lifecycle"
                 ),
                 started: AtomicBool::new(false),
@@ -1206,11 +1191,10 @@ impl platform::Driver for DcpEngineDriver {
         bridge_for_rtk.rtkit_ptr.store(rtk_raw, Ordering::Release);
 
         pr_info!(
-            "appledrm: probed Layer-1 engine {} ({}, abi={:?}, power={:?}, planes={}, iboot_active={})\n",
+            "appledrm: probed Layer-1 engine {} ({}, abi={:?}, planes={}, iboot_active={})\n",
             engine.id.0,
             cfg.name,
             cfg.iomfb_abi,
-            cfg.power_model,
             cfg.plane_caps.max_planes,
             iboot_active
         );

@@ -32,6 +32,7 @@ unsafe extern "C" fn hdmi_hpd_irq_callback(ctx: *mut c_void, connected: bool) {
 pub struct FixedHdmiPort {
     id: PortId,
     dptx_target: (u8, u8),
+    standalone_dptx_phy: bool,
     phy: *mut c_void,
     xbar_mux: *mut c_void,
     hpd_gpio: *mut c_void,
@@ -51,17 +52,23 @@ impl FixedHdmiPort {
         // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
         // Power DP2HDMI rails on during probe (`init_high = true`) because the
         // converter must be powered for HPD detection and link bring-up.
-        let (phy, xbar_mux, hpd_gpio, pwren_gpio, dp2hdmi_gpio) = unsafe {
-            let mut p = shim::appledrm_subsys_phy_get(dev_raw, c"dptx".as_char_ptr());
-            if p.is_null() {
-                p = shim::appledrm_subsys_phy_get(dev_raw, c"dp-phy".as_char_ptr());
-            }
+        let (phy, standalone_dptx_phy, xbar_mux, hpd_gpio, pwren_gpio, dp2hdmi_gpio) = unsafe {
+            let dptx_phy = shim::appledrm_subsys_phy_get(dev_raw, c"dptx".as_char_ptr());
+            let (p, standalone) = if !dptx_phy.is_null() {
+                (dptx_phy, true)
+            } else {
+                (
+                    shim::appledrm_subsys_phy_get(dev_raw, c"dp-phy".as_char_ptr()),
+                    false,
+                )
+            };
             let mut m = shim::appledrm_subsys_mux_get(dev_raw, c"dp-xbar".as_char_ptr());
             if m.is_null() {
                 m = shim::appledrm_subsys_mux_get(dev_raw, c"dpxbar".as_char_ptr());
             }
             (
                 p,
+                standalone,
                 m,
                 shim::appledrm_subsys_gpio_get(dev_raw, c"hpd".as_char_ptr(), false, false),
                 shim::appledrm_subsys_gpio_get(dev_raw, c"pwren".as_char_ptr(), true, true),
@@ -129,6 +136,7 @@ impl FixedHdmiPort {
             Self {
                 id,
                 dptx_target,
+                standalone_dptx_phy,
                 phy,
                 xbar_mux,
                 hpd_gpio,
@@ -154,8 +162,8 @@ impl DptxPhyOps for FixedHdmiPort {
         if self.phy.is_null() {
             return Ok(());
         }
-        // Standalone `dptxphy` (`atc > 3`) uses `submode = engine_idx` to select DCP input.
-        let submode = if self.dptx_target.1 > 3 {
+        // Standalone `dptxphy` uses `submode = engine_idx` to select DCP input.
+        let submode = if self.standalone_dptx_phy {
             engine_idx as c_int
         } else {
             0
@@ -204,11 +212,7 @@ impl DptxPhyOps for FixedHdmiPort {
     }
 
     fn set_active_lane_count(&self, lanes: u32) -> Result<()> {
-        if self.phy.is_null() {
-            return Ok(());
-        }
-        // Only standalone `dptx-phy`/`lpdptx-phy` (`atc > 3`) accepts lane configuration.
-        if self.dptx_target.1 <= 3 {
+        if self.phy.is_null() || !self.standalone_dptx_phy {
             return Ok(());
         }
         // SAFETY: valid devm-managed `struct phy *`.

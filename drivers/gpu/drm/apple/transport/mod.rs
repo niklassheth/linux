@@ -3,9 +3,8 @@
 
 //! Rust RTKit application-endpoint transports for Apple DCP.
 //!
-//! All firmware IPC (AFK/EPIC rings, DPTX, AV/EDID, System/iBoot, and
-//! protected-host Endpoint 0x30) lives cleanly in Rust on top of
-//! `kernel::soc::apple::{rtkit, afk, second_host}`.
+//! All firmware IPC (AFK/EPIC rings, DPTX, AV/EDID, and System/iBoot) lives
+//! cleanly in Rust on top of `kernel::soc::apple::rtkit`.
 
 pub mod afk;
 pub mod av;

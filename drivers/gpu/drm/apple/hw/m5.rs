@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) The Gravity Linux Contributors
 
-//! Apple M5 (`t8142`) DCP backend — pinned to macOS 27.3.0 firmware ABI.
+//! Apple M5 / M5 Pro (`t8142`, `t6050`) DCP backend — pinned to macOS 27.3.0 firmware ABI.
 //!
 //! Key M5 27.3 protocol differences from M4 26.6.2:
-//! - Extended `SwapRecord` (`0x6e0` bytes: +8B prefix before `presents_surface`,
-//!   +0x192B middle before `has_completion` at `0x6c1`)
-//! - `SwapSubmitReq` (`0x1d30` bytes; `surf` @ `0x6e0`, `surf_iova` @ `0xf90`)
+//! - Extended `SwapRecord` (`0x830` bytes; `presents_surface` at `0x58e`,
+//!   `has_completion` at `0x811`)
+//! - `SwapSubmitReq` (`0x1e80` bytes; `surf` @ `0x830`, `surf_iova` @ `0x10e0`)
 //! - Compact 20-byte `AllocateBufferResp` (omits legacy `paddr` word)
 //! - Compact 20-byte `D003` `rt_bandwidth` returning scratch address only (no doorbell)
-//! - Zero-padded `BoolArg` / `SetPowerStateReq` / `SwapStartReq` (no `0xaa` fill)
 //! - Startup opens client (`A451`) BEFORE `start_signal` (`A400`), with deferred
 //!   open reply until `D120` and nested boot/property callbacks complete
-//! - Renumbered methods (`A027`, `A400`, `A451`, `A456`, `A457`, `A464`, `A534`, `A535`)
+//! - Renumbered methods (`A027`, `A400`, `A451`, `A456`, `A457`, `A464`, `A535`, `A536`)
 
 #![allow(missing_docs)]
 
@@ -20,15 +19,14 @@ use core::mem::{offset_of, size_of};
 
 use crate::common::modes::{nits_to_binary64, BINARY64_ONE};
 use crate::hw::wire_common::*;
-use crate::iface::{AudioLinkModel, BacklightModel, PowerTransition};
+use crate::iface::PowerTransition;
 use crate::iomfb_method;
-use crate::iomfb_rpc::RpcQuirks;
 use crate::wire::{Le32, Le64, WireRead, WireWrite};
 
-/// Required firmware version string for M5 (`t8142`) DCP.
+/// Required firmware version string for M5 (`t8142` / `t6050`) DCP.
 pub const M5_REQUIRED_FW_VERSION: &[u8] = b"27.3.0";
 
-/// Private untrusted wire layouts for M5 (`t8142`) 27.3.0 firmware.
+/// Private untrusted wire layouts for M5 (`t8142` / `t6050`) 27.3.0 firmware.
 pub(crate) mod wire {
     use super::*;
 
@@ -45,7 +43,7 @@ pub(crate) mod wire {
     const _: () = assert!(offset_of!(AllocateBufferResp, mem_desc_id) == 16);
     unsafe impl WireWrite for AllocateBufferResp {}
 
-    /// M5 `dcp_swap` record (`0x6e0` bytes).
+    /// M5 `dcp_swap` record (`0x830` bytes).
     #[derive(Copy, Clone)]
     #[repr(C)]
     pub(crate) struct SwapRecord {
@@ -78,7 +76,8 @@ pub(crate) mod wire {
         pub(crate) bl_update: Le32,
         pub(crate) bl_flags: [u8; 6],
         pub(crate) bl_nits: Le64,
-        pub(crate) unk_366: [u8; 0x10],
+        pub(crate) _pad_3c6: [u8; 8],
+        pub(crate) bl_limit_nits_alt: Le64,
         pub(crate) bl_limit_nits: Le64,
         pub(crate) bl_scale: Le64,
         pub(crate) unk_386: [u8; 0xb],
@@ -102,13 +101,14 @@ pub(crate) mod wire {
     const _: () = assert!(offset_of!(SwapRecord, dst_rect) == 0x14c);
     const _: () = assert!(offset_of!(SwapRecord, bl_update) == 0x3b4);
     const _: () = assert!(offset_of!(SwapRecord, bl_nits) == 0x3be);
+    const _: () = assert!(offset_of!(SwapRecord, bl_limit_nits_alt) == 0x3ce);
     const _: () = assert!(offset_of!(SwapRecord, bl_limit_nits) == 0x3d6);
     const _: () = assert!(offset_of!(SwapRecord, bl_scale) == 0x3de);
     const _: () = assert!(offset_of!(SwapRecord, bl_scale_inverse) == 0x446);
     const _: () = assert!(offset_of!(SwapRecord, presents_surface) == 0x58e);
     const _: () = assert!(offset_of!(SwapRecord, has_completion) == 0x811);
 
-    /// M5 `dcp_swap_submit_req` (`0x1d30` bytes).
+    /// M5 `dcp_swap_submit_req` (`0x1e80` bytes).
     #[derive(Copy, Clone)]
     #[repr(C)]
     pub(crate) struct SwapSubmitReq {
@@ -138,18 +138,38 @@ pub(crate) mod wire {
     unsafe impl WireWrite for SwapSubmitReq {}
 
     impl SwapRecord {
-        /// Encodes M5 full linear-nits brightness configuration.
-        pub(crate) fn set_brightness(&mut self, nits: u32, maximum: u32) {
-            self.bl_update = Le32::new(1);
-            self.bl_flags[1] = 1;
-            if maximum != 0 {
-                self.bl_flags[2] = 1;
-                self.bl_flags[4] = 1;
-                self.bl_limit_nits = Le64::new(nits_to_binary64(maximum));
+        /// Encodes M5 / M5 Pro (`K114s`) A457 linear-nits brightness configuration:
+        /// - First swap after power-on: `bl_update = 0x10001`, `bl_flags = [0, 1, 1, 1, 1, 0]`,
+        ///   `bl_limit_nits = maximum`, `bl_scale = bl_scale_inverse = 1.0`.
+        /// - Limit change: `bl_update = 1`, `bl_flags = [1, 1, 0, 0, 0, 0]`, limit written
+        ///   to both `bl_limit_nits_alt` (`0x3ce`) and `bl_limit_nits` (`0x3d6`).
+        /// - Plain nits update: `bl_update = 1`, `bl_flags = [0; 6]`, `bl_nits` only.
+        pub(crate) fn set_brightness(
+            &mut self,
+            nits: u32,
+            maximum: u32,
+            first_swap: bool,
+            limit_changed: bool,
+        ) {
+            self.bl_nits = Le64::new(nits_to_binary64(nits));
+            if first_swap {
+                self.bl_update = Le32::new(0x0001_0001);
+                self.bl_flags = [0, 1, 1, 1, 1, 0];
+                if maximum != 0 {
+                    self.bl_limit_nits = Le64::new(nits_to_binary64(maximum));
+                }
                 self.bl_scale = Le64::new(BINARY64_ONE);
                 self.bl_scale_inverse = Le64::new(BINARY64_ONE);
+            } else if limit_changed && maximum != 0 {
+                let lim = Le64::new(nits_to_binary64(maximum));
+                self.bl_update = Le32::new(1);
+                self.bl_flags = [1, 1, 0, 0, 0, 0];
+                self.bl_limit_nits_alt = lim;
+                self.bl_limit_nits = lim;
+            } else {
+                self.bl_update = Le32::new(1);
+                self.bl_flags = [0; 6];
             }
-            self.bl_nits = Le64::new(nits_to_binary64(nits));
         }
     }
 
@@ -228,9 +248,3 @@ pub fn build_power_state_req(state: u64, transition: PowerTransition) -> SetPowe
     }
     req
 }
-
-/// Static M5 (`t8142`) 27.3 chip policy metadata.
-pub const M5_RPC_QUIRKS: RpcQuirks = RpcQuirks::STANDARD;
-pub const M5_BACKLIGHT_MODEL: BacklightModel = BacklightModel::LinearNitsWithPlanes;
-pub const M5_AUDIO_LINK_MODEL: AudioLinkModel = AudioLinkModel::Stateless;
-pub const M5_FIRST_CLIENT_BEFORE_START: bool = true;

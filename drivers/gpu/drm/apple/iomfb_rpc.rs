@@ -212,16 +212,10 @@ pub struct RpcQuirks {
 }
 
 impl RpcQuirks {
-    /// Standard M1/M2/M4 IOMFB transport behavior.
+    /// Standard IOMFB transport behavior.
     pub const STANDARD: Self = Self {
         ack_uses_saved_output_ptr: false,
         preserve_out_tags: &[],
-    };
-
-    /// T8140 (A18 Pro / MacBook Neo) 26.6 IOMFB transport quirks.
-    pub const T8140: Self = Self {
-        ack_uses_saved_output_ptr: true,
-        preserve_out_tags: &[575],
     };
 
     /// Returns `true` if `tag` must keep its incoming output bytes untouched.

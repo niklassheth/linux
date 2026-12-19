@@ -18,14 +18,16 @@ pub enum IomfbAbi {
     V27_3M5,
 }
 
-/// How the host controls coprocessor CPU power during cold-boot and retirement.
+/// How the host controls coprocessor power during cold-boot and retirement.
+///
+/// Individual PMGR domains (`"fe"`, `"cpu"`), PMP votes (`apple,pmp-report`),
+/// and shared display PMGR (`apple,display-shared-pmgr`) are driven purely by
+/// Device Tree presence rather than chip-identity conditionals.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum PowerModel {
-    /// Host may toggle both `fe` and `cpu` PMGR domains directly from EL1 (`T8132`).
-    DirectPmgrCpu,
-    /// `ps_dispext*_cpu` is EL1-write-protected; only `fe` + PMP report + ASC CPU_CONTROL
-    /// may be touched from EL1 (`T6040`, `T6041`, `T6050`).
-    PmpReportOnly,
+    /// Standard EL1 host-managed coprocessor (`ASC_CPU_CONTROL` + DT-present
+    /// `"fe"`/`"cpu"` PMGR domains, PMP report, and shared display PMGR).
+    Standard,
     /// Secondary protected-host mailbox (Endpoint `0x30`) mediates power & DFB (`T8142`/`T6050` internal).
     ProtectedHostEp30,
 }
@@ -171,18 +173,18 @@ pub struct ChipConfig {
 }
 
 impl ChipConfig {
-    /// M4 (`t8132`) external / HDMI display engine (`dcp` on Mini, `dcpext0..1`).
+    /// M4 (`t8132`) display engine (`dcp`, `dcpext0..1`).
     pub const T8132_EXT: Self = Self {
-        name: "t8132-ext",
+        name: "t8132",
         iomfb_abi: IomfbAbi::V26_6M4,
-        power_model: PowerModel::DirectPmgrCpu,
+        power_model: PowerModel::Standard,
         dptx_endpoint: 0x2a,
         num_dptx_ports: 2,
         hpd_reply_always_one: true,
         drain_compact_fragments: true,
         supports_retirement: true,
         rpc_quirks: RpcQuirks::STANDARD,
-        backlight_model: BacklightModel::None,
+        backlight_model: BacklightModel::Binary64Nits,
         audio_link_model: AudioLinkModel::RetainedPreDma,
         audio_cmds: Some(AUDIO_CMDS_V13_5),
         plane_caps: PlaneCaps::M4_FULL,
@@ -193,7 +195,7 @@ impl ChipConfig {
         map_reg_direct_pa: true,
     };
 
-    /// M4 (`t8132`) internal eDP panel display engine (MacBook Air `J713`/`J715`, iMac `J623`).
+    /// M4 (`t8132`) dedicated internal-only panel engine compatible.
     pub const T8132_PANEL: Self = Self {
         name: "t8132-panel",
         num_dptx_ports: 0,
@@ -204,18 +206,18 @@ impl ChipConfig {
         ..Self::T8132_EXT
     };
 
-    /// M4 Pro (`t6040`) external display engine (EL1-locked `ps_dispext*_cpu`).
+    /// M4 Pro (`t6040`) external display engine (`cpu` domain omitted in DT).
     pub const T6040_EXT: Self = Self {
         name: "t6040-ext",
         iomfb_abi: IomfbAbi::V26_6M4,
-        power_model: PowerModel::PmpReportOnly,
+        power_model: PowerModel::Standard,
         dptx_endpoint: 0x2a,
         num_dptx_ports: 2,
         hpd_reply_always_one: false,
         drain_compact_fragments: false,
         supports_retirement: true,
         rpc_quirks: RpcQuirks::STANDARD,
-        backlight_model: BacklightModel::None,
+        backlight_model: BacklightModel::Binary64Nits,
         audio_link_model: AudioLinkModel::Stateless,
         audio_cmds: Some(AUDIO_CMDS_V13_5),
         plane_caps: PlaneCaps::M4_FULL,
@@ -255,14 +257,14 @@ impl ChipConfig {
     pub const T8142_EXT: Self = Self {
         name: "t8142-ext",
         iomfb_abi: IomfbAbi::V27_3M5,
-        power_model: PowerModel::PmpReportOnly,
+        power_model: PowerModel::Standard,
         dptx_endpoint: 0x2a,
         num_dptx_ports: 2,
         hpd_reply_always_one: false,
         drain_compact_fragments: false,
         supports_retirement: true,
         rpc_quirks: RpcQuirks::STANDARD,
-        backlight_model: BacklightModel::None,
+        backlight_model: BacklightModel::LinearNitsWithPlanes,
         audio_link_model: AudioLinkModel::Stateless,
         audio_cmds: Some(AUDIO_CMDS_V13_5),
         plane_caps: PlaneCaps::M5_FULL,

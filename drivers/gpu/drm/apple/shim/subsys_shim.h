@@ -13,10 +13,16 @@ struct gpio_desc;
 struct typec_mux_dev;
 struct backlight_device;
 
+struct regmap;
+
 struct appledrm_pm_handles {
 	struct device *fe_dev;
 	struct device *cpu_dev;
 	struct device *pmp_dev;
+	struct regmap *shared_pmgr;
+	u32 shared_mask_bit;
+	u32 shared_pwr_bit;
+	bool has_shared_pmgr;
 };
 
 /* DMA & PIODMA helpers */
@@ -31,17 +37,26 @@ int appledrm_subsys_piodma_map(struct device *piodma_dev, struct device *dcp_dev
 void appledrm_subsys_piodma_unmap(struct device *piodma_dev, u64 iova, size_t size);
 struct device *appledrm_subsys_get_piodma_dev(struct device *dev);
 
-/* Power domains & PMP report helpers */
-int appledrm_subsys_pm_attach(struct device *dev, bool allow_cpu_domain,
+/* Power domains, PMP report, shared display PMGR & DART retention helpers */
+int appledrm_subsys_mapping_context_init(struct device *dev);
+int appledrm_subsys_pm_attach(struct device *dev, struct device *piodma_dev,
 			      struct appledrm_pm_handles *out);
 int appledrm_subsys_pm_power(struct device *pd_dev, bool on);
 int appledrm_subsys_pmp_set(struct device *pmp_dev, bool active);
+int appledrm_subsys_shared_pmgr_set(const struct appledrm_pm_handles *pm, bool active);
+int appledrm_subsys_dart_retained_streams(struct device *dcp_dev, struct device *piodma_dev,
+					  bool enable);
+int appledrm_subsys_dev_rpm_power(struct device *dev, bool on);
 
 /* Device Tree & Clock helpers */
 void *appledrm_subsys_ioremap_res0(struct device *dev);
 void appledrm_subsys_expected_counts(u32 *nr_engines_out, u32 *nr_ports_out);
 const void *appledrm_subsys_dev_of_node(struct device *dev);
 const void *appledrm_subsys_of_parse_phandle(struct device *dev, const char *prop, int index);
+int appledrm_subsys_of_parse_route(struct device *dev, int index,
+				   const void **engine_np_out, u32 *mux_out);
+int appledrm_subsys_of_node_read_u32(const void *np_raw, const char *prop, u32 *out);
+int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *out);
 bool appledrm_subsys_of_has_prop(struct device *dev, const char *prop);
 int appledrm_subsys_of_read_u32_index(struct device *dev, const char *prop, u32 index, u32 *out);
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
@@ -86,12 +101,19 @@ void appledrm_subsys_typec_mux_unregister(struct typec_mux_dev *mux);
 /* Non-blocking backlight device wrapper (never sleeps in update_status) */
 typedef int (*appledrm_bl_set_cb_t)(void *ctx, u32 nits);
 typedef u32 (*appledrm_bl_get_cb_t)(void *ctx);
+typedef void (*appledrm_bl_flush_cb_t)(void *ctx);
 struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 							    const char *name,
 							    u32 max_nits,
 							    appledrm_bl_set_cb_t set_cb,
 							    appledrm_bl_get_cb_t get_cb,
+							    appledrm_bl_flush_cb_t flush_cb,
 							    void *ctx);
 void appledrm_subsys_backlight_unregister(struct backlight_device *bd);
+
+/* Diagnostic debugfs (`/sys/kernel/debug/appledrm/{status,port_hpd}`) & boot retire work */
+void *appledrm_subsys_debugfs_init(void);
+void appledrm_subsys_debugfs_fini(void *dir);
+void appledrm_subsys_schedule_boot_retire(void);
 
 #endif /* _APPLEDRM_SUBSYS_SHIM_H_ */

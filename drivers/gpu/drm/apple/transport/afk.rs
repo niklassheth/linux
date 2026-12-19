@@ -213,6 +213,7 @@ struct AfkRingState {
     frag_state: CompactFragmentState,
     frag_buf: Option<KVec<u8>>,
     pending_reply: Option<PendingReply>,
+    control_reply: Option<u32>,
 }
 
 /// One RTKit AFK/EPIC application endpoint (e.g. `0x20`, `0x24`, `0x29`, `0x2a`).
@@ -262,6 +263,7 @@ impl AfkEndpoint {
             frag_state: CompactFragmentState::new(),
             frag_buf: None,
             pending_reply: None,
+            control_reply: None,
         };
         Arc::pin_init(
             try_pin_init!(Self {
@@ -304,10 +306,110 @@ impl AfkEndpoint {
         self.send_compact(channel as u16, 0x12, 0, &[])
     }
 
-    /// Requests graceful RBEP shutdown (`RBEP_SHUTDOWN`) prior to engine retirement.
+    /// Requests graceful RBEP shutdown (`RBEP_SHUTDOWN`) prior to full teardown.
     pub fn shutdown(&self) -> Result<()> {
         self.ready.store(false, Ordering::Release);
         self.tx.send(self.ep, RbepOpcode::Shutdown.encode(0))
+    }
+
+    /// Waits up to `timeout_ms` for `StartAck` after `start()` was sent.
+    pub fn wait_ready(&self, timeout_ms: u32) -> Result<()> {
+        if self.is_ready() {
+            return Ok(());
+        }
+        let mut st = self.state.lock();
+        let mut rem = msecs_to_jiffies(timeout_ms);
+        while !self.is_ready() {
+            match self.waitq.wait_interruptible_timeout(&mut st, rem) {
+                CondVarTimeoutResult::Woken { jiffies } => rem = jiffies,
+                CondVarTimeoutResult::Timeout => {
+                    if self.is_ready() {
+                        return Ok(());
+                    }
+                    return Err(ETIMEDOUT);
+                }
+                CondVarTimeoutResult::Signal { .. } => return Err(ERESTARTSYS),
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes a 4-byte compact interface-0 transport control handshake
+    /// (`2 -> 3` for retained idle, `4 -> 5` for retained resume).
+    fn retained_control(&self, request: u32, expect_low_byte: u8) -> Result<()> {
+        {
+            let mut st = self.state.lock();
+            if !st.started && !self.is_ready() {
+                return Ok(());
+            }
+            st.control_reply = None;
+        }
+
+        self.wait_ready(1000)?;
+
+        {
+            let _tx_guard = self.tx_lock.lock();
+            let req_bytes = request.to_le_bytes();
+            let mut attempts = 0u32;
+            loop {
+                match self.send_compact_fragment(0, &req_bytes, 4) {
+                    Ok(()) => break,
+                    Err(e) if e == EAGAIN && attempts < 200 => {
+                        attempts += 1;
+                        // SAFETY: brief sleep while DCP drains TX ring.
+                        unsafe { shim::appledrm_subsys_msleep(2) };
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        let reply = {
+            let mut st = self.state.lock();
+            let mut rem = msecs_to_jiffies(1000);
+            loop {
+                if let Some(val) = st.control_reply.take() {
+                    break val;
+                }
+                match self.waitq.wait_interruptible_timeout(&mut st, rem) {
+                    CondVarTimeoutResult::Woken { jiffies } => rem = jiffies,
+                    CondVarTimeoutResult::Timeout => {
+                        if let Some(val) = st.control_reply.take() {
+                            break val;
+                        }
+                        pr_warn!(
+                            "appledrm: AFK[ep:{:#04x}] retained control {} timed out\n",
+                            self.ep,
+                            request
+                        );
+                        return Err(ETIMEDOUT);
+                    }
+                    CondVarTimeoutResult::Signal { .. } => return Err(ERESTARTSYS),
+                }
+            }
+        };
+
+        if (reply & 0xff) as u8 != expect_low_byte {
+            pr_warn!(
+                "appledrm: AFK[ep:{:#04x}] retained control {} unexpected reply {:#x}\n",
+                self.ep,
+                request,
+                reply
+            );
+            return Err(EPROTO);
+        }
+        Ok(())
+    }
+
+    /// Quiesces this compact AFK ring for retained engine sleep (`control 2 -> 3`)
+    /// without destroying ring allocations or announced service channels.
+    pub fn retained_idle(&self) -> Result<()> {
+        self.retained_control(2, 3)
+    }
+
+    /// Reconnects this compact AFK ring after retained engine wake (`control 4 -> 5`).
+    pub fn retained_resume(&self) -> Result<()> {
+        self.retained_control(4, 5)
     }
 
     /// Dispatches one 64-bit RTKit message received on `self.ep`.
@@ -497,9 +599,20 @@ impl AfkEndpoint {
 
         // 4-byte / 8-byte transport control packets on interface 0 (idle/resume ACK).
         {
-            let st = self.state.lock();
+            let mut st = self.state.lock();
             if st.frag_state.received() == 0 && intf_id == 0 && (total == 4 || total == 8) {
                 if frag_payload.len() == total as usize {
+                    st.compact = true;
+                    if total == 4 {
+                        st.control_reply = Some(u32::from_le_bytes([
+                            frag_payload[0],
+                            frag_payload[1],
+                            frag_payload[2],
+                            frag_payload[3],
+                        ]));
+                    }
+                    drop(st);
+                    self.waitq.notify_all();
                     return Ok(true);
                 }
             }

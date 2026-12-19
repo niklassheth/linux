@@ -154,6 +154,9 @@ struct IomfbState {
     connected: bool,
     backlight_enabled: bool,
     power_state: u64,
+    ever_powered_on: bool,
+    has_last_surfaces: bool,
+    last_surfaces: [Option<(SurfaceModern, u64, Rect, Rect)>; SWAP_SURFACES],
     active_mode: Option<ModeSelection>,
 }
 
@@ -178,6 +181,7 @@ impl IomfbState {
             core::ptr::addr_of_mut!((*ptr).mem).write(MemTable::new());
             core::ptr::addr_of_mut!((*ptr).boot_step).write(BootStep::Idle);
             core::ptr::addr_of_mut!((*ptr).boot_cb_ctx).write(None);
+            core::ptr::addr_of_mut!((*ptr).last_surfaces).write([None; SWAP_SURFACES]);
             let mut boxed = uninit.assume_init();
             for (idx, slot) in disp_regs.iter().enumerate() {
                 if let Some(r) = *slot {
@@ -315,6 +319,9 @@ impl IomfbCore {
         st.connected = false;
         st.active_mode = None;
         st.active_surface_mask = 0;
+        st.surfaces_cleared = false;
+        st.has_last_surfaces = false;
+        st.last_surfaces = [None; SWAP_SURFACES];
         st.timing_modes.clear();
         st.color_modes.clear();
     }
@@ -683,7 +690,65 @@ impl IomfbCore {
                 let _ = self.call::<m5::methods::SetPowerState>(false, &req)?;
             }
         }
-        self.state.lock().power_state = state_val;
+        let mut st = self.state.lock();
+        st.power_state = state_val;
+        if power_on {
+            st.ever_powered_on = true;
+        } else {
+            st.surfaces_cleared = false;
+            st.has_last_surfaces = false;
+            st.last_surfaces = [None; SWAP_SURFACES];
+        }
+        Ok(())
+    }
+
+    /// Quiesces IOMFB prior to retained engine retirement (`A500` on M4 26.6).
+    pub fn prepare_retained_sleep(&self) -> Result<()> {
+        if self.cfg.iomfb_abi != IomfbAbi::V26_6M4 {
+            return Ok(());
+        }
+        let (ever_used, was_powered) = {
+            let mut st = self.state.lock();
+            let used = st.ever_powered_on;
+            let pwr = st.power_state != 0;
+            st.ever_powered_on = false;
+            st.surfaces_cleared = false;
+            st.has_last_surfaces = false;
+            st.last_surfaces = [None; SWAP_SURFACES];
+            (used, pwr)
+        };
+        if ever_used {
+            let _ = self.call::<m4::methods::SetDisplayDevice>(false, &Le32::new(1));
+            if was_powered {
+                let _ = self.set_power_state(false, PowerTransition::DisplayOff);
+            }
+            // SAFETY: brief settle between display-off and `A500` retained sleep.
+            unsafe { crate::shim::appledrm_subsys_msleep(50) };
+        }
+        let req = [0u8, 0, 0xaa, 0xaa];
+        self.call::<m4::methods::RetainedDcpPower>(false, &req)
+    }
+
+    /// Re-submits the cached active surfaces with an updated panel brightness
+    /// when the desktop is static (`bl_update_status` async workqueue flush).
+    pub fn flush_brightness(&self, nits: u32, max_nits: u32) -> Result<()> {
+        let (powered, surfaces) = {
+            let st = self.state.lock();
+            if st.power_state == 0 {
+                return Ok(());
+            }
+            (st.power_state != 0, st.last_surfaces)
+        };
+        if !powered {
+            return Ok(());
+        }
+        let sub = SwapSubmission {
+            surfaces,
+            brightness_nits: Some(nits),
+            max_nits,
+            clear: false,
+        };
+        let _ = self.submit_swap(&sub)?;
         Ok(())
     }
 
@@ -761,6 +826,13 @@ impl IomfbCore {
             let prev = st.active_surface_mask;
             st.surfaces_cleared = true;
             st.active_surface_mask = new_surface_mask;
+            if sub.clear {
+                st.has_last_surfaces = false;
+                st.last_surfaces = [None; SWAP_SURFACES];
+            } else if new_surface_mask != 0 {
+                st.has_last_surfaces = true;
+                st.last_surfaces = sub.surfaces;
+            }
             let vrr = st.active_mode.map_or(false, |m| m.mode_vrr);
             (first, prev, vrr)
         };

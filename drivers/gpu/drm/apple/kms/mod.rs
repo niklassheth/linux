@@ -105,6 +105,9 @@ pub unsafe extern "C" fn appledrm_rs_connector_get_modes(
     let Some(eng) = coordinator::engine_for_port(PortId(port_id)) else {
         return 0;
     };
+    let notch = coordinator::get_port(PortId(port_id))
+        .map(|p| p.panel_notch_height())
+        .unwrap_or(0);
     let Ok(modes) = eng.iomfb.timing_modes() else {
         return 0;
     };
@@ -114,17 +117,25 @@ pub unsafe extern "C" fn appledrm_rs_connector_get_modes(
     let out_slice = unsafe { core::slice::from_raw_parts_mut(out_modes, limit) };
     for i in 0..limit {
         let m = &modes[i];
+        let eff_notch = if notch > 0 && m.v.active > notch {
+            notch
+        } else {
+            0
+        };
+        let v_active = m.v.active.saturating_sub(eff_notch);
         let hsync_start = m.h.active.saturating_add(m.h.front_porch);
         let hsync_end = hsync_start.saturating_add(m.h.sync_width);
-        let vsync_start = m.v.active.saturating_add(m.v.front_porch);
-        let vsync_end = vsync_start.saturating_add(m.v.sync_width);
+        let vsync_start = v_active.saturating_add(m.v.front_porch);
+        let vsync_end = vsync_start
+            .saturating_add(m.v.sync_width)
+            .saturating_add(eff_notch);
         out_slice[i] = KmsModeDesc {
             clock_khz: m.clock_khz(),
             hdisplay: m.h.active as u16,
             hsync_start: hsync_start as u16,
             hsync_end: hsync_end as u16,
             htotal: m.h.total.max(hsync_end) as u16,
-            vdisplay: m.v.active as u16,
+            vdisplay: v_active as u16,
             vsync_start: vsync_start as u16,
             vsync_end: vsync_end as u16,
             vtotal: m.v.total.max(vsync_end) as u16,
@@ -138,17 +149,25 @@ pub unsafe extern "C" fn appledrm_rs_connector_get_modes(
     limit as c_int
 }
 
-/// CRTC `atomic_check` hook validating all active planes against `ChipConfig::plane_caps`.
+/// CRTC `atomic_check` hook validating connector->engine routing and all active
+/// planes against `ChipConfig::plane_caps`.
 #[no_mangle]
 pub unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
     crtc_idx: u32,
-    _port_id: u32,
+    port_id: u32,
     planes: *const KmsPlaneDesc,
     nr_planes: u32,
 ) -> c_int {
-    let Some(eng) = coordinator::get_engine(EngineId(crtc_idx)) else {
+    let target_eid = EngineId(crtc_idx);
+    let Some(eng) = coordinator::get_engine(target_eid) else {
         return -19; // -ENODEV
     };
+    if port_id != u32::MAX {
+        match coordinator::engine_for_port(PortId(port_id)) {
+            Some(routed) if routed.id == target_eid => {}
+            _ => return -22, // -EINVAL: port is not currently routed to this CRTC
+        }
+    }
     if nr_planes == 0 || planes.is_null() {
         return 0;
     }
@@ -187,7 +206,7 @@ pub unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
 #[no_mangle]
 pub extern "C" fn appledrm_rs_crtc_enable(
     crtc_idx: u32,
-    _port_id: u32,
+    port_id: u32,
     hdisplay: u32,
     vdisplay: u32,
     vrefresh_hz: u32,
@@ -197,14 +216,26 @@ pub extern "C" fn appledrm_rs_crtc_enable(
     let Some(eng) = coordinator::get_engine(EngineId(crtc_idx)) else {
         return;
     };
+    let notch = coordinator::get_port(PortId(port_id))
+        .map(|p| p.panel_notch_height())
+        .unwrap_or(0);
+    let hw_vdisplay = vdisplay.saturating_add(notch);
 
     let Ok(modes) = eng.iomfb.timing_modes() else {
         return;
     };
     let chosen = modes
         .iter()
-        .find(|m| m.h.active == hdisplay && m.v.active == vdisplay && m.vrefresh_hz() == vrefresh_hz)
-        .or_else(|| modes.iter().find(|m| m.h.active == hdisplay && m.v.active == vdisplay))
+        .find(|m| {
+            m.h.active == hdisplay
+                && (m.v.active == hw_vdisplay || m.v.active == vdisplay)
+                && m.vrefresh_hz() == vrefresh_hz
+        })
+        .or_else(|| {
+            modes.iter().find(|m| {
+                m.h.active == hdisplay && (m.v.active == hw_vdisplay || m.v.active == vdisplay)
+            })
+        })
         .or_else(|| modes.first());
 
     let Some(tm) = chosen else {
@@ -290,9 +321,11 @@ pub unsafe extern "C" fn appledrm_rs_crtc_flush(
     }
 
     let mut sub = SwapSubmission::default();
+    let mut notch = 0u32;
     if let Some(port) = coordinator::get_port(PortId(port_id)) {
         sub.brightness_nits = port.take_pending_nits();
         sub.max_nits = port.panel_max_nits();
+        notch = port.panel_notch_height();
     }
 
     if !planes.is_null() && nr_planes > 0 {
@@ -300,7 +333,10 @@ pub unsafe extern "C" fn appledrm_rs_crtc_flush(
         // SAFETY: caller guarantees `planes` has `nr_planes` valid descriptors.
         let raw_slice = unsafe { core::slice::from_raw_parts(planes, count) };
         for i in 0..count {
-            let desc = convert_plane_desc(&raw_slice[i]);
+            let mut desc = convert_plane_desc(&raw_slice[i]);
+            if notch > 0 {
+                desc.dst.y = desc.dst.y.saturating_add(notch);
+            }
             if let Ok((surf, iova)) =
                 build_surface(&eng.cfg.plane_caps, &desc, (i as u32) + 1)
             {

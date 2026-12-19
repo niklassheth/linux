@@ -9,7 +9,9 @@
  */
 
 #include <linux/backlight.h>
+#include <linux/bitops.h>
 #include <linux/clk.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -18,6 +20,8 @@
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/ktime.h>
+#include <linux/mfd/syscon.h>
+#include <linux/mutex.h>
 #include <linux/mux/consumer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -28,10 +32,14 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/scatterlist.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/pmp-report.h>
+#include <linux/uaccess.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/workqueue.h>
@@ -196,36 +204,231 @@ void appledrm_subsys_piodma_unmap(struct device *piodma_dev, u64 iova, size_t si
 		iommu_unmap(pio_dom, iova, size);
 }
 
-int appledrm_subsys_pm_attach(struct device *dev, bool allow_cpu_domain,
+static DEFINE_MUTEX(appledrm_shared_pmgr_lock);
+static struct regmap *appledrm_debug_shared_pmgr;
+
+int appledrm_subsys_mapping_context_init(struct device *dev)
+{
+	int ret;
+
+	if (!dev || pm_runtime_enabled(dev))
+		return 0;
+
+	/*
+	 * Enable runtime PM in the suspended state before driver bind finishes
+	 * so apple-dart's BUS_NOTIFY_BOUND_DRIVER notifier does not pin every
+	 * display-subsystem DART (including retired external engines) active.
+	 */
+	ret = pm_runtime_set_suspended(dev);
+	if (ret)
+		return ret;
+	return devm_pm_runtime_enable(dev);
+}
+
+struct appledrm_pmp_vote {
+	struct platform_device *pdev;
+};
+
+static void appledrm_pmp_vote_release(void *data)
+{
+	struct appledrm_pmp_vote *v = data;
+
+	pm_runtime_disable(&v->pdev->dev);
+	pm_genpd_remove_device(&v->pdev->dev);
+	platform_device_unregister(v->pdev);
+}
+
+static struct device *appledrm_attach_pmp_vote(struct device *dev,
+					       struct device_node *pmp_np)
+{
+	struct platform_device *provider;
+	struct of_phandle_args pd_args = {};
+	struct appledrm_pmp_vote *v;
+	int ret;
+
+	if (!pmp_np || !of_device_is_available(pmp_np))
+		return NULL;
+	if (pmp_np->parent && !of_device_is_available(pmp_np->parent))
+		return NULL;
+
+	if (of_property_read_bool(pmp_np, "apple,always-on")) {
+#if IS_REACHABLE(CONFIG_APPLE_PMP_REPORT)
+		return devm_apple_pmp_report_idle_owner(dev, pmp_np);
+#else
+		return NULL;
+#endif
+	}
+
+	provider = of_find_device_by_node(pmp_np);
+	if (!provider)
+		return ERR_PTR(-EPROBE_DEFER);
+	if (!platform_get_drvdata(provider)) {
+		put_device(&provider->dev);
+		return ERR_PTR(-EPROBE_DEFER);
+	}
+
+	v = devm_kzalloc(dev, sizeof(*v), GFP_KERNEL);
+	if (!v) {
+		put_device(&provider->dev);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	v->pdev = platform_device_alloc("appledrm-pmp-vote", PLATFORM_DEVID_AUTO);
+	if (!v->pdev) {
+		put_device(&provider->dev);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	v->pdev->dev.parent = &provider->dev;
+	put_device(&provider->dev);
+	ret = platform_device_add(v->pdev);
+	if (ret) {
+		platform_device_put(v->pdev);
+		return ERR_PTR(ret);
+	}
+
+	pd_args.np = pmp_np;
+	pd_args.args_count = 0;
+	ret = of_genpd_add_device(&pd_args, &v->pdev->dev);
+	if (ret) {
+		if (ret == -ENOENT)
+			ret = -EPROBE_DEFER;
+		platform_device_unregister(v->pdev);
+		return ERR_PTR(ret);
+	}
+
+	pm_runtime_enable(&v->pdev->dev);
+	ret = pm_runtime_resume_and_get(&v->pdev->dev);
+	if (ret < 0) {
+		pm_runtime_disable(&v->pdev->dev);
+		pm_genpd_remove_device(&v->pdev->dev);
+		platform_device_unregister(v->pdev);
+		return ERR_PTR(ret);
+	}
+
+	ret = devm_add_action_or_reset(dev, appledrm_pmp_vote_release, v);
+	if (ret)
+		return ERR_PTR(ret);
+
+	return &v->pdev->dev;
+}
+
+struct appledrm_engine_pm_cleanup {
+	struct device *dev;
+	struct device *piodma_dev;
+	struct device *fe_dev;
+	struct device *cpu_dev;
+};
+
+static void appledrm_engine_pm_release(void *data)
+{
+	struct appledrm_engine_pm_cleanup *c = data;
+
+	if (c->piodma_dev && pm_runtime_enabled(c->piodma_dev))
+		pm_runtime_disable(c->piodma_dev);
+	if (c->dev && pm_runtime_enabled(c->dev))
+		pm_runtime_disable(c->dev);
+	if (c->cpu_dev)
+		dev_pm_domain_detach(c->cpu_dev, false);
+	if (c->fe_dev)
+		dev_pm_domain_detach(c->fe_dev, false);
+}
+
+static int appledrm_parse_shared_pmgr(struct device *dev,
+				      struct appledrm_pm_handles *out)
+{
+	struct of_phandle_args args = {};
+	struct regmap *map;
+	u32 bits[2];
+	int ret;
+
+	if (!dev || !dev->of_node)
+		return 0;
+
+	ret = of_parse_phandle_with_fixed_args(dev->of_node,
+					       "apple,display-shared-pmgr",
+					       2, 0, &args);
+	if (!ret) {
+		map = syscon_node_to_regmap(args.np);
+		of_node_put(args.np);
+		if (IS_ERR(map))
+			return PTR_ERR(map);
+		if (args.args[0] > 2 || args.args[1] > 31)
+			return -EINVAL;
+		out->shared_pmgr = map;
+		out->shared_mask_bit = args.args[0];
+		out->shared_pwr_bit = args.args[1];
+		out->has_shared_pmgr = true;
+		WRITE_ONCE(appledrm_debug_shared_pmgr, map);
+		return 0;
+	}
+
+	if (of_property_present(dev->of_node, "apple,retirement-shared-control")) {
+		ret = of_property_read_u32_array(dev->of_node,
+						 "apple,retirement-shared-bits",
+						 bits, 2);
+		if (ret || bits[0] > 2 || bits[1] > 31)
+			return -EINVAL;
+		map = syscon_regmap_lookup_by_phandle(dev->of_node,
+						      "apple,retirement-shared-control");
+		if (IS_ERR(map))
+			return PTR_ERR(map);
+		out->shared_pmgr = map;
+		out->shared_mask_bit = bits[0];
+		out->shared_pwr_bit = bits[1];
+		out->has_shared_pmgr = true;
+		WRITE_ONCE(appledrm_debug_shared_pmgr, map);
+	}
+
+	return 0;
+}
+
+int appledrm_subsys_pm_attach(struct device *dev, struct device *piodma_dev,
 			      struct appledrm_pm_handles *out)
 {
-	struct device *pd;
+	struct appledrm_engine_pm_cleanup *cleanup;
 	struct device_node *pmp_np;
+	struct device *pd;
+	int ret;
 
 	if (!dev || !out)
 		return -EINVAL;
 
 	memset(out, 0, sizeof(*out));
 
-	pd = dev_pm_domain_attach_by_name(dev, "fe");
-	if (!IS_ERR_OR_NULL(pd)) {
-		if (pm_runtime_resume_and_get(pd) < 0) {
-			dev_pm_domain_detach(pd, false);
-		} else {
-			device_link_add(dev, pd, DL_FLAG_STATELESS);
+	ret = appledrm_parse_shared_pmgr(dev, out);
+	if (ret)
+		return ret;
+
+	if (dev->of_node &&
+	    of_property_match_string(dev->of_node, "power-domain-names", "fe") >= 0) {
+		pd = dev_pm_domain_attach_by_name(dev, "fe");
+		if (IS_ERR(pd))
+			return PTR_ERR(pd);
+		if (pd) {
+			ret = pm_runtime_resume_and_get(pd);
+			if (ret < 0) {
+				dev_pm_domain_detach(pd, false);
+				return ret;
+			}
 			out->fe_dev = pd;
 		}
 	}
 
-	if (allow_cpu_domain) {
+	if (dev->of_node &&
+	    of_property_match_string(dev->of_node, "power-domain-names", "cpu") >= 0) {
 		pd = dev_pm_domain_attach_by_name(dev, "cpu");
-		if (!IS_ERR_OR_NULL(pd)) {
-			if (pm_runtime_resume_and_get(pd) < 0) {
+		if (IS_ERR(pd)) {
+			ret = PTR_ERR(pd);
+			goto err_fe;
+		}
+		if (pd) {
+			ret = pm_runtime_resume_and_get(pd);
+			if (ret < 0) {
 				dev_pm_domain_detach(pd, false);
-			} else {
-				device_link_add(dev, pd, DL_FLAG_STATELESS);
-				out->cpu_dev = pd;
+				goto err_fe;
 			}
+			out->cpu_dev = pd;
 		}
 	}
 
@@ -233,14 +436,95 @@ int appledrm_subsys_pm_attach(struct device *dev, bool allow_cpu_domain,
 	if (!pmp_np)
 		pmp_np = of_parse_phandle(dev->of_node, "apple,retirement-report", 0);
 	if (pmp_np) {
-		struct device *pmp_dev = devm_apple_pmp_report_idle_owner(dev, pmp_np);
+		struct device *pmp_dev = appledrm_attach_pmp_vote(dev, pmp_np);
 
 		of_node_put(pmp_np);
-		if (!IS_ERR_OR_NULL(pmp_dev))
-			out->pmp_dev = pmp_dev;
+		if (IS_ERR(pmp_dev)) {
+			ret = PTR_ERR(pmp_dev);
+			goto err_cpu;
+		}
+		out->pmp_dev = pmp_dev;
 	}
 
+	/*
+	 * Enable runtime PM on both the engine device and its PIODMA child so
+	 * apple-dart uses balanced RPM device links rather than permanently
+	 * pinning dcp_dart / disp_dart active across engine retirement.
+	 */
+	if (!pm_runtime_enabled(dev)) {
+		pm_runtime_get_noresume(dev);
+		ret = pm_runtime_set_active(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			goto err_cpu;
+		}
+		pm_runtime_enable(dev);
+	} else {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret < 0)
+			goto err_cpu;
+	}
+
+	if (piodma_dev) {
+		if (!pm_runtime_enabled(piodma_dev)) {
+			pm_runtime_get_noresume(piodma_dev);
+			ret = pm_runtime_set_active(piodma_dev);
+			if (ret < 0) {
+				pm_runtime_put_noidle(piodma_dev);
+				pm_runtime_put_sync(dev);
+				pm_runtime_disable(dev);
+				goto err_cpu;
+			}
+			pm_runtime_enable(piodma_dev);
+		} else {
+			ret = pm_runtime_resume_and_get(piodma_dev);
+			if (ret < 0) {
+				pm_runtime_put_sync(dev);
+				pm_runtime_disable(dev);
+				goto err_cpu;
+			}
+		}
+	}
+
+	cleanup = devm_kzalloc(dev, sizeof(*cleanup), GFP_KERNEL);
+	if (!cleanup) {
+		ret = -ENOMEM;
+		goto err_rpm;
+	}
+	cleanup->dev = dev;
+	cleanup->piodma_dev = piodma_dev;
+	cleanup->fe_dev = out->fe_dev;
+	cleanup->cpu_dev = out->cpu_dev;
+	ret = devm_add_action_or_reset(dev, appledrm_engine_pm_release, cleanup);
+	if (ret)
+		return ret;
+
+	/* Ensure shared display PMGR reflects this engine's awake state. */
+	if (out->has_shared_pmgr)
+		appledrm_subsys_shared_pmgr_set(out, true);
+
 	return 0;
+
+err_rpm:
+	if (piodma_dev) {
+		pm_runtime_put_sync(piodma_dev);
+		pm_runtime_disable(piodma_dev);
+	}
+	pm_runtime_put_sync(dev);
+	pm_runtime_disable(dev);
+err_cpu:
+	if (out->cpu_dev) {
+		pm_runtime_put_sync(out->cpu_dev);
+		dev_pm_domain_detach(out->cpu_dev, false);
+		out->cpu_dev = NULL;
+	}
+err_fe:
+	if (out->fe_dev) {
+		pm_runtime_put_sync(out->fe_dev);
+		dev_pm_domain_detach(out->fe_dev, false);
+		out->fe_dev = NULL;
+	}
+	return ret;
 }
 
 int appledrm_subsys_pm_power(struct device *pd_dev, bool on)
@@ -249,7 +533,7 @@ int appledrm_subsys_pm_power(struct device *pd_dev, bool on)
 		return 0;
 	if (on)
 		return pm_runtime_resume_and_get(pd_dev);
-	return pm_runtime_put_sync(pd_dev);
+	return pm_runtime_put_sync_suspend(pd_dev);
 }
 
 int appledrm_subsys_pmp_set(struct device *pmp_dev, bool active)
@@ -258,7 +542,84 @@ int appledrm_subsys_pmp_set(struct device *pmp_dev, bool active)
 		return 0;
 	if (active)
 		return pm_runtime_resume_and_get(pmp_dev);
-	return pm_runtime_put_sync(pmp_dev);
+	return pm_runtime_put_sync_suspend(pmp_dev);
+}
+
+int appledrm_subsys_dev_rpm_power(struct device *dev, bool on)
+{
+	if (!dev || !pm_runtime_enabled(dev))
+		return 0;
+	if (on)
+		return pm_runtime_resume_and_get(dev);
+	return pm_runtime_put_sync_suspend(dev);
+}
+
+/*
+ * Serialized shared display PMGR (`0x3828a0000`) update matching native macOS
+ * HV ground truth:
+ *   1. `0xc028` = `0x8 | active_engine_mask`
+ *   2. `0x4000` = `active_engine_mask`
+ *   3. `0x9c14` = `popcount(active_engine_mask)`
+ *   4. `0xc020` = `active_pwr_mask`
+ * NEVER writes `0xc024` (owned by DCP/PMP firmware).
+ */
+int appledrm_subsys_shared_pmgr_set(const struct appledrm_pm_handles *pm, bool active)
+{
+	unsigned int enable = 0, req = 0, pwr = 0;
+	unsigned int val_c028, val_4000, val_9c14, val_c020;
+	int ret;
+
+	if (!pm || !pm->has_shared_pmgr || !pm->shared_pmgr)
+		return 0;
+
+	guard(mutex)(&appledrm_shared_pmgr_lock);
+
+	ret = regmap_read(pm->shared_pmgr, 0xc028, &enable);
+	if (!ret)
+		ret = regmap_read(pm->shared_pmgr, 0x4000, &req);
+	if (!ret)
+		ret = regmap_read(pm->shared_pmgr, 0xc020, &pwr);
+	if (ret)
+		return ret;
+
+	if (active) {
+		val_c028 = (enable | BIT(pm->shared_mask_bit)) | 0x8;
+		val_4000 = req | BIT(pm->shared_mask_bit);
+		val_c020 = pwr | BIT(pm->shared_pwr_bit);
+	} else {
+		val_c028 = (enable & ~BIT(pm->shared_mask_bit)) | 0x8;
+		val_4000 = req & ~BIT(pm->shared_mask_bit);
+		val_c020 = pwr & ~BIT(pm->shared_pwr_bit);
+	}
+	val_9c14 = hweight32(val_4000 & 0x7);
+
+	ret = regmap_write(pm->shared_pmgr, 0xc028, val_c028);
+	if (!ret)
+		ret = regmap_write(pm->shared_pmgr, 0x4000, val_4000);
+	if (!ret)
+		ret = regmap_write(pm->shared_pmgr, 0x9c14, val_9c14);
+	if (!ret)
+		ret = regmap_write(pm->shared_pmgr, 0xc020, val_c020);
+	return ret;
+}
+
+int appledrm_subsys_dart_retained_streams(struct device *dcp_dev,
+					  struct device *piodma_dev,
+					  bool enable)
+{
+	int ret;
+
+	if (dcp_dev) {
+		ret = apple_dart_retained_streams(dcp_dev, enable);
+		if (ret && ret != -ENODEV && ret != -EOPNOTSUPP)
+			return ret;
+	}
+	if (piodma_dev) {
+		ret = apple_dart_retained_streams(piodma_dev, enable);
+		if (ret && ret != -ENODEV && ret != -EOPNOTSUPP)
+			return ret;
+	}
+	return 0;
 }
 
 void *appledrm_subsys_ioremap_res0(struct device *dev)
@@ -337,6 +698,52 @@ const void *appledrm_subsys_of_parse_phandle(struct device *dev, const char *pro
 	/* Static DT node pointer used strictly as an opaque identity key. */
 	of_node_put(np);
 	return np;
+}
+
+int appledrm_subsys_of_parse_route(struct device *dev, int index,
+				   const void **engine_np_out, u32 *mux_out)
+{
+	struct of_phandle_args args = {};
+	int ret;
+
+	if (!dev || !dev->of_node || !engine_np_out || !mux_out)
+		return -EINVAL;
+
+	ret = of_parse_phandle_with_fixed_args(dev->of_node,
+					       "apple,display-routes",
+					       1, index, &args);
+	if (ret)
+		return ret;
+
+	*engine_np_out = args.np;
+	*mux_out = args.args[0];
+	of_node_put(args.np);
+	return 0;
+}
+
+int appledrm_subsys_of_node_read_u32(const void *np_raw, const char *prop, u32 *out)
+{
+	const struct device_node *np = np_raw;
+
+	if (!np || !prop || !out)
+		return -EINVAL;
+	return of_property_read_u32(np, prop, out);
+}
+
+int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *out)
+{
+	struct device_node *np;
+	int ret;
+
+	if (!alias || !prop || !out)
+		return -EINVAL;
+
+	np = of_find_node_by_path(alias);
+	if (!np)
+		return -ENOENT;
+	ret = of_property_read_u32(np, prop, out);
+	of_node_put(np);
+	return ret;
 }
 
 bool appledrm_subsys_of_has_prop(struct device *dev, const char *prop)
@@ -731,18 +1138,33 @@ void appledrm_subsys_typec_mux_unregister(struct typec_mux_dev *mux)
 struct appledrm_bl_ctx {
 	appledrm_bl_set_cb_t set_cb;
 	appledrm_bl_get_cb_t get_cb;
+	appledrm_bl_flush_cb_t flush_cb;
 	void *ctx;
+	struct work_struct flush_work;
 };
+
+static void appledrm_bl_flush_work_fn(struct work_struct *work)
+{
+	struct appledrm_bl_ctx *bl =
+		container_of(work, struct appledrm_bl_ctx, flush_work);
+
+	if (bl->flush_cb)
+		bl->flush_cb(bl->ctx);
+}
 
 static int appledrm_bl_update_status(struct backlight_device *bd)
 {
 	struct appledrm_bl_ctx *bl = bl_get_data(bd);
 	u32 target = backlight_is_blank(bd) ? 0 : bd->props.brightness;
+	int ret;
 
 	if (!bl || !bl->set_cb)
 		return 0;
-	/* Strictly non-blocking: stages target nits for smooth async ramp. */
-	return bl->set_cb(bl->ctx, target);
+	/* Strictly non-blocking: stages target nits and queues async flush. */
+	ret = bl->set_cb(bl->ctx, target);
+	if (!ret && bl->flush_cb)
+		schedule_work(&bl->flush_work);
+	return ret;
 }
 
 static int appledrm_bl_get_brightness(struct backlight_device *bd)
@@ -764,6 +1186,7 @@ struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 							    u32 max_nits,
 							    appledrm_bl_set_cb_t set_cb,
 							    appledrm_bl_get_cb_t get_cb,
+							    appledrm_bl_flush_cb_t flush_cb,
 							    void *ctx)
 {
 	struct backlight_properties props = {};
@@ -778,7 +1201,9 @@ struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 		return NULL;
 	bl->set_cb = set_cb;
 	bl->get_cb = get_cb;
+	bl->flush_cb = flush_cb;
 	bl->ctx = ctx;
+	INIT_WORK(&bl->flush_work, appledrm_bl_flush_work_fn);
 
 	props.type = BACKLIGHT_RAW;
 	props.max_brightness = max_nits;
@@ -790,6 +1215,100 @@ struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 
 void appledrm_subsys_backlight_unregister(struct backlight_device *bd)
 {
-	if (bd)
-		backlight_device_unregister(bd);
+	struct appledrm_bl_ctx *bl;
+
+	if (!bd)
+		return;
+	bl = bl_get_data(bd);
+	backlight_device_unregister(bd);
+	if (bl)
+		cancel_work_sync(&bl->flush_work);
+}
+
+/* Rust diagnostic & lifecycle callbacks exported by `coordinator/mod.rs` */
+extern size_t appledrm_rs_debug_status(char *buf, size_t max_len);
+extern int appledrm_rs_debug_port_hpd(u32 port_id, bool hpd);
+extern void appledrm_rs_retire_idle_engines(void);
+
+static void appledrm_boot_retire_work_fn(struct work_struct *work)
+{
+	appledrm_rs_retire_idle_engines();
+}
+
+static DECLARE_DELAYED_WORK(appledrm_boot_retire_dwork, appledrm_boot_retire_work_fn);
+
+void appledrm_subsys_schedule_boot_retire(void)
+{
+	mod_delayed_work(system_unbound_wq, &appledrm_boot_retire_dwork,
+			 msecs_to_jiffies(1500));
+}
+
+static int appledrm_dbg_status_show(struct seq_file *m, void *unused)
+{
+	struct regmap *shared_map;
+	char *buf;
+	size_t n;
+
+	buf = kzalloc(4096, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	n = appledrm_rs_debug_status(buf, 4095);
+	seq_write(m, buf, min_t(size_t, n, 4095));
+	kfree(buf);
+
+	shared_map = READ_ONCE(appledrm_debug_shared_pmgr);
+	if (shared_map) {
+		unsigned int c028 = 0, r4000 = 0, r9c14 = 0, c020 = 0;
+
+		regmap_read(shared_map, 0xc028, &c028);
+		regmap_read(shared_map, 0x4000, &r4000);
+		regmap_read(shared_map, 0x9c14, &r9c14);
+		regmap_read(shared_map, 0xc020, &c020);
+		seq_printf(m, "pmgr_disp_shared: c028=%#x 4000=%#x 9c14=%#x c020=%#x\n",
+			   c028, r4000, r9c14, c020);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(appledrm_dbg_status);
+
+static ssize_t appledrm_dbg_port_hpd_write(struct file *file,
+					   const char __user *ubuf,
+					   size_t count, loff_t *ppos)
+{
+	char kbuf[32];
+	unsigned int port_id = 0, hpd_val = 0;
+	size_t n = min_t(size_t, count, sizeof(kbuf) - 1);
+	int ret;
+
+	if (copy_from_user(kbuf, ubuf, n))
+		return -EFAULT;
+	kbuf[n] = '\0';
+	if (sscanf(kbuf, "%u %u", &port_id, &hpd_val) != 2)
+		return -EINVAL;
+	ret = appledrm_rs_debug_port_hpd(port_id, hpd_val != 0);
+	return ret < 0 ? ret : (ssize_t)count;
+}
+
+static const struct file_operations appledrm_dbg_port_hpd_fops = {
+	.owner = THIS_MODULE,
+	.write = appledrm_dbg_port_hpd_write,
+	.llseek = noop_llseek,
+};
+
+void *appledrm_subsys_debugfs_init(void)
+{
+	struct dentry *dir = debugfs_create_dir("appledrm", NULL);
+
+	if (IS_ERR_OR_NULL(dir))
+		return NULL;
+	debugfs_create_file("status", 0444, dir, NULL, &appledrm_dbg_status_fops);
+	debugfs_create_file("port_hpd", 0200, dir, NULL, &appledrm_dbg_port_hpd_fops);
+	return dir;
+}
+
+void appledrm_subsys_debugfs_fini(void *dir)
+{
+	cancel_delayed_work_sync(&appledrm_boot_retire_dwork);
+	if (dir)
+		debugfs_remove_recursive(dir);
 }

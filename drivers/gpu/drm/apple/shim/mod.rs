@@ -13,6 +13,10 @@ pub struct PmHandles {
     pub fe_dev: *mut c_void,
     pub cpu_dev: *mut c_void,
     pub pmp_dev: *mut c_void,
+    pub shared_pmgr: *mut c_void,
+    pub shared_mask_bit: u32,
+    pub shared_pwr_bit: u32,
+    pub has_shared_pmgr: bool,
 }
 
 impl Default for PmHandles {
@@ -21,6 +25,10 @@ impl Default for PmHandles {
             fe_dev: core::ptr::null_mut(),
             cpu_dev: core::ptr::null_mut(),
             pmp_dev: core::ptr::null_mut(),
+            shared_pmgr: core::ptr::null_mut(),
+            shared_mask_bit: 0,
+            shared_pwr_bit: 0,
+            has_shared_pmgr: false,
         }
     }
 }
@@ -107,6 +115,7 @@ pub type TypecCallback = unsafe extern "C" fn(ctx: *mut c_void, hpd: bool, irq: 
 pub type HpdCallback = unsafe extern "C" fn(ctx: *mut c_void, connected: bool);
 pub type BlSetCallback = unsafe extern "C" fn(ctx: *mut c_void, nits: u32) -> c_int;
 pub type BlGetCallback = unsafe extern "C" fn(ctx: *mut c_void) -> u32;
+pub type BlFlushCallback = unsafe extern "C" fn(ctx: *mut c_void);
 
 extern "C" {
     pub fn appledrm_subsys_dma_alloc(dev: *mut c_void, size: usize, dva_out: *mut u64) -> *mut u8;
@@ -131,13 +140,21 @@ extern "C" {
     ) -> c_int;
     pub fn appledrm_subsys_piodma_unmap(piodma_dev: *mut c_void, iova: u64, size: usize);
 
+    pub fn appledrm_subsys_mapping_context_init(dev: *mut c_void) -> c_int;
     pub fn appledrm_subsys_pm_attach(
         dev: *mut c_void,
-        allow_cpu_domain: bool,
+        piodma_dev: *mut c_void,
         out: *mut PmHandles,
     ) -> c_int;
     pub fn appledrm_subsys_pm_power(pd_dev: *mut c_void, on: bool) -> c_int;
     pub fn appledrm_subsys_pmp_set(pmp_dev: *mut c_void, active: bool) -> c_int;
+    pub fn appledrm_subsys_shared_pmgr_set(pm: *const PmHandles, active: bool) -> c_int;
+    pub fn appledrm_subsys_dart_retained_streams(
+        dcp_dev: *mut c_void,
+        piodma_dev: *mut c_void,
+        enable: bool,
+    ) -> c_int;
+    pub fn appledrm_subsys_dev_rpm_power(dev: *mut c_void, on: bool) -> c_int;
 
     pub fn appledrm_subsys_ioremap_res0(dev: *mut c_void) -> *mut c_void;
     pub fn appledrm_subsys_expected_counts(nr_engines_out: *mut u32, nr_ports_out: *mut u32);
@@ -147,6 +164,22 @@ extern "C" {
         prop: *const c_char,
         index: c_int,
     ) -> *const c_void;
+    pub fn appledrm_subsys_of_parse_route(
+        dev: *mut c_void,
+        index: c_int,
+        engine_np_out: *mut *const c_void,
+        mux_out: *mut u32,
+    ) -> c_int;
+    pub fn appledrm_subsys_of_node_read_u32(
+        np_raw: *const c_void,
+        prop: *const c_char,
+        out: *mut u32,
+    ) -> c_int;
+    pub fn appledrm_subsys_of_alias_read_u32(
+        alias: *const c_char,
+        prop: *const c_char,
+        out: *mut u32,
+    ) -> c_int;
     pub fn appledrm_subsys_of_has_prop(dev: *mut c_void, prop: *const c_char) -> bool;
     pub fn appledrm_subsys_of_read_u32_index(
         dev: *mut c_void,
@@ -230,9 +263,13 @@ extern "C" {
         max_nits: u32,
         set_cb: BlSetCallback,
         get_cb: BlGetCallback,
+        flush_cb: BlFlushCallback,
         ctx: *mut c_void,
     ) -> *mut c_void;
     pub fn appledrm_subsys_backlight_unregister(bd: *mut c_void);
+    pub fn appledrm_subsys_debugfs_init() -> *mut c_void;
+    pub fn appledrm_subsys_debugfs_fini(dir: *mut c_void);
+    pub fn appledrm_subsys_schedule_boot_retire();
 
     pub fn appledrm_kms_register(
         parent: *mut c_void,

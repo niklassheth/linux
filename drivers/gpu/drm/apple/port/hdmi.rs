@@ -52,9 +52,17 @@ impl FixedHdmiPort {
         // Power DP2HDMI rails on during probe (`init_high = true`) because the
         // converter must be powered for HPD detection and link bring-up.
         let (phy, xbar_mux, hpd_gpio, pwren_gpio, dp2hdmi_gpio) = unsafe {
+            let mut p = shim::appledrm_subsys_phy_get(dev_raw, c"dptx".as_char_ptr());
+            if p.is_null() {
+                p = shim::appledrm_subsys_phy_get(dev_raw, c"dp-phy".as_char_ptr());
+            }
+            let mut m = shim::appledrm_subsys_mux_get(dev_raw, c"dp-xbar".as_char_ptr());
+            if m.is_null() {
+                m = shim::appledrm_subsys_mux_get(dev_raw, c"dpxbar".as_char_ptr());
+            }
             (
-                shim::appledrm_subsys_phy_get(dev_raw, c"dptx".as_char_ptr()),
-                shim::appledrm_subsys_mux_get(dev_raw, c"dpxbar".as_char_ptr()),
+                p,
+                m,
                 shim::appledrm_subsys_gpio_get(dev_raw, c"hpd".as_char_ptr(), false, false),
                 shim::appledrm_subsys_gpio_get(dev_raw, c"pwren".as_char_ptr(), true, true),
                 shim::appledrm_subsys_gpio_get(

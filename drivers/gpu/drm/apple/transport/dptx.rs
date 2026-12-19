@@ -253,11 +253,13 @@ impl DptxService {
 
         let target = Self::encode_target(core, atc, die);
 
+        let mut vcmd = [0u8; 8];
+        vcmd[0..4].copy_from_slice(&0x100u32.to_le_bytes());
+        vcmd[4..8].copy_from_slice(&target.to_le_bytes());
         if managed {
-            let mut vcmd = [0u8; 8];
-            vcmd[0..4].copy_from_slice(&0x100u32.to_le_bytes());
-            vcmd[4..8].copy_from_slice(&target.to_le_bytes());
             ep.send_service_call_padded(ch, 0, cmd::VALIDATE_CONNECTION, &vcmd, 40, 8, 40)?;
+        } else {
+            let _ = ep.send_service_call_padded(ch, 0, cmd::VALIDATE_CONNECTION, &vcmd, 40, 8, 40);
         }
 
         let mut ccmd = [0u8; 8];

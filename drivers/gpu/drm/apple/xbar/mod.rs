@@ -41,6 +41,8 @@ pub struct ActiveRoute {
 struct XbarInner {
     edges: KVec<XbarEdge>,
     active: KVec<ActiveRoute>,
+    affinity: KVec<(PortId, EngineId)>,
+    max_active_displays: u32,
 }
 
 /// Thread-safe display crossbar routing table.
@@ -56,6 +58,8 @@ impl DisplayXbar {
         let inner = XbarInner {
             edges: KVec::new(),
             active: KVec::new(),
+            affinity: KVec::new(),
+            max_active_displays: 0,
         };
         Arc::pin_init(
             try_pin_init!(Self {
@@ -65,11 +69,20 @@ impl DisplayXbar {
         )
     }
 
+    /// Sets an optional global cap on simultaneously active display routes (`0` = unlimited).
+    pub fn set_max_active_displays(&self, max_displays: u32) {
+        self.inner.lock().max_active_displays = max_displays;
+    }
+
     /// Registers a hardware-reachable `(engine, port, ufp_index)` crossbar edge.
     pub fn add_edge(&self, edge: XbarEdge) -> Result<()> {
         let mut inner = self.inner.lock();
         if !inner.edges.iter().any(|e| *e == edge) {
             inner.edges.push(edge, GFP_KERNEL)?;
+            inner
+                .edges
+                .as_mut_slice()
+                .sort_unstable_by_key(|e| (e.port.0, e.engine.0));
         }
         Ok(())
     }
@@ -86,8 +99,10 @@ impl DisplayXbar {
         mask
     }
 
-    /// Claims an idle reachable engine for `port` (preferring `preferred` if free
-    /// and reachable, e.g. the iBoot-lit engine for flicker-free handoff).
+    /// Claims an idle reachable engine for `port`, preferring:
+    /// 1. `preferred` if free and reachable (e.g. iBoot-lit engine for handoff),
+    /// 2. the last engine used by `port` (affinity),
+    /// 3. the lowest-ID idle reachable engine.
     pub fn claim_route(&self, port: PortId, preferred: Option<EngineId>) -> Result<ActiveRoute> {
         let mut inner = self.inner.lock();
 
@@ -95,33 +110,43 @@ impl DisplayXbar {
             return Ok(*existing);
         }
 
-        // First try the preferred engine (e.g. iBoot active engine).
-        if let Some(pref) = preferred {
+        if inner.max_active_displays > 0
+            && (inner.active.len() as u32) >= inner.max_active_displays
+        {
+            return Err(EBUSY);
+        }
+
+        let affinity_eng = inner
+            .affinity
+            .iter()
+            .find(|(p, _)| *p == port)
+            .map(|(_, e)| *e);
+
+        let mut chosen_edge: Option<XbarEdge> = None;
+
+        for candidate in [preferred, affinity_eng].into_iter().flatten() {
             if let Some(edge) = inner
                 .edges
                 .iter()
-                .find(|e| e.port == port && e.engine == pref)
+                .find(|e| e.port == port && e.engine == candidate)
                 .copied()
             {
                 if !inner.active.iter().any(|r| r.engine == edge.engine) {
-                    let route = ActiveRoute {
-                        engine: edge.engine,
-                        port,
-                        ufp_index: edge.ufp_index,
-                    };
-                    inner.active.push(route, GFP_KERNEL)?;
-                    return Ok(route);
+                    chosen_edge = Some(edge);
+                    break;
                 }
             }
         }
 
-        // Otherwise pick the first idle reachable engine.
-        let chosen = inner
-            .edges
-            .iter()
-            .find(|e| e.port == port && !inner.active.iter().any(|r| r.engine == e.engine))
-            .copied()
-            .ok_or(EBUSY)?;
+        let chosen = match chosen_edge {
+            Some(e) => e,
+            None => inner
+                .edges
+                .iter()
+                .find(|e| e.port == port && !inner.active.iter().any(|r| r.engine == e.engine))
+                .copied()
+                .ok_or(EBUSY)?,
+        };
 
         let route = ActiveRoute {
             engine: chosen.engine,
@@ -129,6 +154,11 @@ impl DisplayXbar {
             ufp_index: chosen.ufp_index,
         };
         inner.active.push(route, GFP_KERNEL)?;
+        if let Some(entry) = inner.affinity.iter_mut().find(|(p, _)| *p == port) {
+            entry.1 = chosen.engine;
+        } else {
+            let _ = inner.affinity.push((port, chosen.engine), GFP_KERNEL);
+        }
         Ok(route)
     }
 

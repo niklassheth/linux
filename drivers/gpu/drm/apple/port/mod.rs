@@ -108,6 +108,10 @@ pub trait OutputPort: Send + Sync {
     fn panel_size_mm(&self) -> Option<(u32, u32)> {
         None
     }
+    /// Built-in panel camera notch height in pixels (`0` for non-notched displays).
+    fn panel_notch_height(&self) -> u32 {
+        0
+    }
     /// Returns DPTX PHY callbacks if this port uses `dcpdptx-port-epic`.
     fn dptx_phy(&self) -> Option<Arc<dyn DptxPhyOps>> {
         None

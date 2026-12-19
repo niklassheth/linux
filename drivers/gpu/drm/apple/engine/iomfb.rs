@@ -118,6 +118,7 @@ enum BootStep {
     AfterFlushSupportsPower,
     AfterLateInitSignal,
     AfterSetDisplayRefreshProps,
+    AfterUpdateNotifyClients,
 }
 
 /// Mutable IOMFB RPC & property state heap-allocated inside [`IomfbCore::state`]
@@ -483,6 +484,28 @@ impl IomfbCore {
                 IomfbRtkitMsg::encode_msg(c, len, off)
             }
             BootStep::AfterSetDisplayRefreshProps => {
+                st.boot_step = BootStep::AfterUpdateNotifyClients;
+                let mut notifs = [0u8; 108];
+                for idx in [6usize, 7, 8, 10, 11, 12, 25, 26] {
+                    notifs[idx * 4] = 1;
+                }
+                let (c, off, len, _) = match abi {
+                    IomfbAbi::V26_6M4 => prepare_tx_packet::<m4::methods::UpdateNotifyClients>(
+                        shmem,
+                        &mut st.channels,
+                        false,
+                        &notifs,
+                    )?,
+                    IomfbAbi::V27_3M5 => prepare_tx_packet::<m5::methods::UpdateNotifyClients>(
+                        shmem,
+                        &mut st.channels,
+                        false,
+                        &notifs,
+                    )?,
+                };
+                IomfbRtkitMsg::encode_msg(c, len, off)
+            }
+            BootStep::AfterUpdateNotifyClients => {
                 st.boot_step = BootStep::Idle;
                 let cb_ctx = st.boot_cb_ctx.take().unwrap_or(ContextId::Cb);
                 // Pop the deferred `D121`/`D120` callback frame and write `1` to its output.
@@ -1477,18 +1500,19 @@ fn cb_swap_complete(
     raw_in: &[u8],
     _raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
-    // `SwapCompleteV26`: swap_id @ 0x0, timestamps[0] @ 0x27 (avoid copying 0x730B onto stack).
-    if raw_in.len() >= 0x2f {
+    // `SwapCompleteV26`: swap_id @ 0x0, timestamps[0..5] @ 0x27; hardware
+    // 24 MHz presentation timestamp is `timestamps[2]` @ 0x37.
+    if raw_in.len() >= 0x3f {
         let swap_id = u32::from_le_bytes([raw_in[0], raw_in[1], raw_in[2], raw_in[3]]);
         let hw_ts = u64::from_le_bytes([
-            raw_in[0x27],
-            raw_in[0x28],
-            raw_in[0x29],
-            raw_in[0x2a],
-            raw_in[0x2b],
-            raw_in[0x2c],
-            raw_in[0x2d],
-            raw_in[0x2e],
+            raw_in[0x37],
+            raw_in[0x38],
+            raw_in[0x39],
+            raw_in[0x3a],
+            raw_in[0x3b],
+            raw_in[0x3c],
+            raw_in[0x3d],
+            raw_in[0x3e],
         ]);
         host.st().swaps.record_complete(swap_id, Some(hw_ts));
         host.deferred_swap = Some((swap_id, hw_ts));

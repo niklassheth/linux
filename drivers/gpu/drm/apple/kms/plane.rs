@@ -260,11 +260,7 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
                 return Err(EINVAL);
             }
             Ok(FormatInfo {
-                dcp_format: if drm_format == drm_fmt::ARGB2101010 {
-                    dcp_fmt::L10R
-                } else {
-                    dcp_fmt::W30R
-                },
+                dcp_format: dcp_fmt::L10R,
                 pix_size: 4,
                 pel_w: 1,
                 pel_h: 1,

@@ -37,19 +37,17 @@ pub fn cntvct_to_ktime_ns(hw_ts_ticks: u64) -> u64 {
             shim::appledrm_subsys_ktime_get_ns(),
         )
     };
-    if hw_ts_ticks == 0 {
+    if hw_ts_ticks == 0 || hw_ts_ticks > now_ticks {
         return now_ns;
     }
-    if now_ticks >= hw_ts_ticks {
-        let delta_ticks = now_ticks - hw_ts_ticks;
-        // Convert ticks to ns: delta_ticks * 1000 / 24 (exact for 24 MHz).
-        let delta_ns = delta_ticks.saturating_mul(1_000_000_000) / APPLE_CNTVCT_HZ;
-        now_ns.saturating_sub(delta_ns)
-    } else {
-        let delta_ticks = hw_ts_ticks - now_ticks;
-        let delta_ns = delta_ticks.saturating_mul(1_000_000_000) / APPLE_CNTVCT_HZ;
-        now_ns.saturating_add(delta_ns)
+    let delta_ticks = now_ticks - hw_ts_ticks;
+    // Reject bogus/stale timestamps (> 1 s old) and fall back cleanly to AP arrival time.
+    if delta_ticks >= APPLE_CNTVCT_HZ {
+        return now_ns;
     }
+    // Convert ticks to ns using u128 so intermediate multiply never overflows.
+    let delta_ns = ((delta_ticks as u128) * 1_000_000_000u128 / (APPLE_CNTVCT_HZ as u128)) as u64;
+    now_ns.saturating_sub(delta_ns)
 }
 
 fn convert_plane_desc(raw: &KmsPlaneDesc) -> PlaneFrameDesc {

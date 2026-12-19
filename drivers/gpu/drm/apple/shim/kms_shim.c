@@ -78,6 +78,8 @@ struct appledrm_crtc {
 	struct hrtimer idle_timer;
 	ktime_t period_ns;
 	ktime_t last_hw_vblank_ts;
+	ktime_t last_reported_vblank_ts;
+	bool hw_ts_fresh;
 	bool vblank_enabled;
 	bool swap_in_flight;
 };
@@ -199,18 +201,26 @@ static enum hrtimer_restart appledrm_idle_vblank_fn(struct hrtimer *timer)
 	struct appledrm_crtc *ac = container_of(timer, struct appledrm_crtc, idle_timer);
 	unsigned long flags;
 	bool keep_running = false;
+	bool fire_vblank = false;
 
 	spin_lock_irqsave(&ac->event_lock, flags);
 	if (ac->vblank_enabled) {
 		keep_running = true;
 		if (!ac->swap_in_flight) {
-			spin_unlock_irqrestore(&ac->event_lock, flags);
-			drm_crtc_handle_vblank(&ac->base);
-			hrtimer_forward_now(timer, ac->period_ns);
-			return HRTIMER_RESTART;
+			ktime_t now = ktime_get();
+			ktime_t min_gap = ktime_set(0, ktime_to_ns(ac->period_ns) / 2);
+
+			if (!ac->last_reported_vblank_ts ||
+			    ktime_after(now, ktime_add(ac->last_reported_vblank_ts, min_gap))) {
+				ac->hw_ts_fresh = false;
+				fire_vblank = true;
+			}
 		}
 	}
 	spin_unlock_irqrestore(&ac->event_lock, flags);
+
+	if (fire_vblank)
+		drm_crtc_handle_vblank(&ac->base);
 
 	if (keep_running) {
 		hrtimer_forward_now(timer, ac->period_ns);
@@ -272,10 +282,17 @@ static void appledrm_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic
 	const struct drm_display_mode *m = &cstate->adjusted_mode;
 	u32 port_id = find_port_for_crtc_state(state, crtc);
 	u32 vrefresh = drm_mode_vrefresh(m) ? drm_mode_vrefresh(m) : 60;
+	unsigned long flags;
 
 	if (port_id != U32_MAX)
 		ac->active_port_id = port_id;
+
+	spin_lock_irqsave(&ac->event_lock, flags);
 	ac->period_ns = ns_to_ktime(NSEC_PER_SEC / vrefresh);
+	ac->hw_ts_fresh = false;
+	ac->last_hw_vblank_ts = 0;
+	ac->last_reported_vblank_ts = 0;
+	spin_unlock_irqrestore(&ac->event_lock, flags);
 
 	appledrm_rs_crtc_enable(ac->idx, ac->active_port_id, m->hdisplay, m->vdisplay, vrefresh,
 				cstate->vrr_enabled, false);
@@ -285,7 +302,21 @@ static void appledrm_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic
 static void appledrm_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct appledrm_crtc *ac = to_apple_crtc(crtc);
+	struct drm_pending_vblank_event *ev;
 	unsigned long flags;
+
+	spin_lock_irqsave(&ac->event_lock, flags);
+	ev = ac->pending_event;
+	ac->pending_event = NULL;
+	ac->swap_in_flight = false;
+	ac->hw_ts_fresh = false;
+	spin_unlock_irqrestore(&ac->event_lock, flags);
+
+	if (ev) {
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		drm_crtc_send_vblank_event(crtc, ev);
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	}
 
 	drm_crtc_vblank_off(crtc);
 	appledrm_rs_crtc_disable(ac->idx, ac->active_port_id);
@@ -336,19 +367,25 @@ static bool appledrm_get_vblank_timestamp(struct drm_crtc *crtc, int *max_error,
 {
 	struct appledrm_crtc *ac = to_apple_crtc(crtc);
 	unsigned long flags;
-	ktime_t hw_ts;
+	ktime_t ts;
+	bool used_hw = false;
 
 	spin_lock_irqsave(&ac->event_lock, flags);
-	hw_ts = ac->last_hw_vblank_ts;
+	if (in_vblank_irq && ac->hw_ts_fresh && ac->last_hw_vblank_ts > 0) {
+		ts = ac->last_hw_vblank_ts;
+		ac->hw_ts_fresh = false;
+		used_hw = true;
+	} else {
+		ts = ktime_get();
+	}
+	if (ac->last_reported_vblank_ts > 0 && ktime_before(ts, ac->last_reported_vblank_ts))
+		ts = ac->last_reported_vblank_ts;
+	ac->last_reported_vblank_ts = ts;
 	spin_unlock_irqrestore(&ac->event_lock, flags);
 
-	if (in_vblank_irq && hw_ts > 0) {
-		*vblank_time = hw_ts;
-		if (max_error)
-			*max_error = 1000; /* 1 us precision from 24 MHz CNTVCT */
-		return true;
-	}
-	*vblank_time = ktime_get();
+	*vblank_time = ts;
+	if (used_hw && max_error)
+		*max_error = 1000; /* 1 us precision from 24 MHz CNTVCT */
 	return true;
 }
 
@@ -372,10 +409,15 @@ static const struct drm_crtc_helper_funcs appledrm_crtc_helper_funcs = {
 
 /* ---- Plane helpers ---- */
 
+#define APPLEDRM_FRAC_16_16(mult, div) (((mult) << 16) / (div))
+
 static int appledrm_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
 	struct drm_plane_state *new_pstate = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *new_cstate;
+	struct drm_framebuffer *fb;
+	unsigned int i;
+	int ret;
 
 	if (!new_pstate->crtc)
 		return 0;
@@ -384,8 +426,44 @@ static int appledrm_plane_atomic_check(struct drm_plane *plane, struct drm_atomi
 	if (WARN_ON(!new_cstate))
 		return -EINVAL;
 
-	return drm_atomic_helper_check_plane_state(new_pstate, new_cstate,
-						   0, INT_MAX, true, true);
+	/* DCP hardware supports 0.5x downscale to 4x upscale. */
+	ret = drm_atomic_helper_check_plane_state(new_pstate, new_cstate,
+						  APPLEDRM_FRAC_16_16(1, 2),
+						  APPLEDRM_FRAC_16_16(4, 1),
+						  true, true);
+	if (ret < 0)
+		return ret;
+
+	if (!new_pstate->visible)
+		return 0;
+
+	/* DCP crashes if any visible blended surface is smaller than 32x32. */
+	if (drm_rect_width(&new_pstate->dst) < 32 || drm_rect_height(&new_pstate->dst) < 32)
+		return -EINVAL;
+
+	fb = new_pstate->fb;
+	if (!fb)
+		return -EINVAL;
+
+	/* Multi-planar YUV surfaces currently require a single backing BO. */
+	if (fb->format->num_planes > 1) {
+		const struct drm_gem_object *first = fb->obj[0];
+
+		for (i = 1; i < fb->format->num_planes; i++) {
+			if (fb->obj[i] && fb->obj[i] != first)
+				return -EINVAL;
+		}
+	}
+
+	/* Linear surfaces require 64-byte pitch alignment. */
+	if (fb->modifier == DRM_FORMAT_MOD_LINEAR || fb->modifier == DRM_FORMAT_MOD_INVALID) {
+		for (i = 0; i < fb->format->num_planes; i++) {
+			if (fb->pitches[i] & 63)
+				return -EINVAL;
+		}
+	}
+
+	return 0;
 }
 
 static void appledrm_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
@@ -619,12 +697,22 @@ static const struct drm_driver appledrm_driver = {
 };
 
 /* Optional simplefb aperture handoff — succeeds cleanly even when /vram is absent (Goal #4). */
-static void appledrm_remove_optional_boot_fb(void)
+static void appledrm_remove_optional_boot_fb(struct device *parent)
 {
-	struct device_node *fb_np;
+	struct device_node *fb_np = NULL;
 	struct resource res;
+	int idx;
 
-	fb_np = of_find_node_by_path("/reserved-memory/framebuffer");
+	if (parent && parent->of_node) {
+		idx = of_property_match_string(parent->of_node, "memory-region-names",
+					       "framebuffer");
+		if (idx >= 0)
+			fb_np = of_parse_phandle(parent->of_node, "memory-region", idx);
+	}
+	if (!fb_np)
+		fb_np = of_find_node_by_path("/reserved-memory/framebuffer");
+	if (!fb_np)
+		fb_np = of_find_compatible_node(NULL, NULL, "simple-framebuffer");
 	if (!fb_np)
 		return;
 	if (of_address_to_resource(fb_np, 0, &res) == 0)
@@ -644,7 +732,7 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 	    topo->nr_ports > APPLEDRM_MAX_PORTS)
 		return ERR_PTR(-EINVAL);
 
-	appledrm_remove_optional_boot_fb();
+	appledrm_remove_optional_boot_fb(parent);
 
 	ret = dma_set_mask_and_coherent(parent, DMA_BIT_MASK(42));
 	if (ret)
@@ -788,6 +876,7 @@ void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, 
 	ac = &kms->crtcs[crtc_idx];
 	spin_lock_irqsave(&ac->event_lock, flags);
 	ac->last_hw_vblank_ts = ns_to_ktime(hw_ktime_ns);
+	ac->hw_ts_fresh = true;
 	spin_unlock_irqrestore(&ac->event_lock, flags);
 
 	drm_crtc_handle_vblank(&ac->base);
@@ -796,6 +885,8 @@ void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, 
 	ev = ac->pending_event;
 	ac->pending_event = NULL;
 	ac->swap_in_flight = false;
+	if (ac->vblank_enabled && ac->period_ns > 0)
+		hrtimer_start(&ac->idle_timer, ac->period_ns, HRTIMER_MODE_REL);
 	spin_unlock_irqrestore(&ac->event_lock, flags);
 
 	if (ev) {

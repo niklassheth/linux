@@ -738,9 +738,39 @@ static void dchid_close(struct hid_device *hdev)
 	iface->open = false;
 }
 
+/*
+ * Some multi-touch firmware (seen on the T6050 MacBook Pro trackpad) reports a
+ * 49-byte descriptor whose single vendor input field declares a 4-byte Report
+ * Size of 0x80000 bits, more than the HID core's 16384-bit field limit, so
+ * every parse fails with -EINVAL. Only report 0x75 is used, and magicmouse
+ * registers that itself, so clamp the size to the core limit. Doing it here
+ * rather than in a driver's report_fixup also covers the core's early scan.
+ */
+#define DCHID_MT_OVERSIZE_DESC_LEN	49
+#define DCHID_MT_OVERSIZE_OFFSET	24
+
+static void dchid_fixup_descriptor(struct dchid_iface *iface)
+{
+	static const u8 oversize[] = { 0x77, 0x00, 0x00, 0x08, 0x00 };
+	static const u8 clamped[] = { 0x77, 0x00, 0x40, 0x00, 0x00 };
+	u8 *item = (u8 *)iface->hid_desc + DCHID_MT_OVERSIZE_OFFSET;
+
+	if (iface->hid_desc_len != DCHID_MT_OVERSIZE_DESC_LEN ||
+	    strcmp(iface->name, "multi-touch") ||
+	    memcmp(item, oversize, sizeof(oversize)))
+		return;
+
+	dev_info(iface->dchid->dev,
+		 "iface %s: clamping oversized report size to 16384 bits\n",
+		 iface->name);
+	memcpy(item, clamped, sizeof(clamped));
+}
+
 static int dchid_parse(struct hid_device *hdev)
 {
 	struct dchid_iface *iface = hdev->driver_data;
+
+	dchid_fixup_descriptor(iface);
 
 	return hid_parse_report(hdev, iface->hid_desc, iface->hid_desc_len);
 }

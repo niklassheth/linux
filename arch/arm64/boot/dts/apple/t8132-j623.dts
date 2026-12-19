@@ -18,10 +18,6 @@
 	model = "Apple iMac (24-inch, 2x USB-C, M4, 2024)";
 };
 
-&panel {
-	compatible = "apple,panel-j623", "apple,panel";
-};
-
 /* ADT /arm-io/wlan module-instance is "paradise". */
 &wifi0 {
 	brcm,board-type = "apple,paradise";

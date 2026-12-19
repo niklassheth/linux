@@ -57,19 +57,14 @@
 	};
 };
 
-&dcp {
-	panel: panel {
-		compatible = "apple,panel-j713", "apple,panel";
-		/*
-		 * Unverified on J713: dimensions and brightness are taken from
-		 * the M2 MacBook Air 13" (J413), which uses a 13.6" panel of the
-		 * same size.
-		 */
-		width-mm = <290>;
-		height-mm = <189>;
-		adj-height-mm = <181>;
-		apple,max-brightness = <525>;
-	};
+&panel {
+	/*
+	 * 13.6" panel physical geometry and maximum brightness (nits).
+	 */
+	width-mm = <290>;
+	height-mm = <189>;
+	adj-height-mm = <181>;
+	apple,max-brightness = <525>;
 };
 
 /*
@@ -184,19 +179,4 @@
 		label = "Chassis Estimate TVS1";
 		apple,key-id = "TVS1";
 	};
-};
-
-/* Experimental explicit ownership for primary-engine screen-off cycling. */
-&dcp {
-	power-domains = <&ps_disp_fe>, <&ps_disp_cpu>;
-	power-domain-names = "fe", "cpu";
-};
-&ps_disp_cpu {
-	status = "okay";
-};
-&ps_disp_fe {
-	/delete-property/ apple,always-on;
-};
-&ps_disp_sys {
-	/delete-property/ apple,always-on;
 };

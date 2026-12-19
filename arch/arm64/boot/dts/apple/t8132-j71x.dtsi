@@ -113,19 +113,6 @@
 	status = "disabled";
 };
 
-/* Keep external DCPs off until their complete display path is supported. */
-/ {
-	aliases {
-		/*
-		 * No external display support yet. m1n1 enables every DCP behind a
-		 * dcpextN alias that the ADT lists, but not its DARTs or mailbox;
-		 * appledrm then never finishes init and boot blocks before userspace.
-		 */
-		/delete-property/ dcpext0;
-		/delete-property/ dcpext1;
-	};
-};
-
 &dcp_dart {
 	status = "okay";
 };
@@ -138,7 +125,10 @@
 	status = "okay";
 };
 
-/* T8132 DISP_CPU is firmware-owned; use managed FE + DPTX_PHY as J713. */
+&dpaudio0 {
+	status = "okay";
+};
+
 &framebuffer0 {
 	power-domains = <&ps_disp_fe>, <&ps_dptx_phy>;
 	panel = <&panel>;
@@ -146,26 +136,25 @@
 };
 
 /*
- * The internal eDP panel is driven through the DPTX PHY. DCP needs it
- * powered: without it the panel stays dark (backlight only), DPTX reports
- * FIFO errors, and DCP crashes on power-off touching the PHY registers.
+ * The internal eDP panel is driven through the DPTX PHY (port 4). Keep the
+ * Layer-2 port labeled `panel` so `&framebuffer0` fw_devlink handoff works.
  */
 &dptxphy {
 	status = "okay";
 };
 
 &dcp {
-	phys = <&dptxphy>;
-	phy-names = "dp-phy";
-	apple,dptx-phy = <4>;
+	status = "okay";
 };
 
-/*
- * DCP/disp0 reg, interrupts and power-gates match in both ADTs.
- * DPTX port 4 and PHY routing follow the working J713 (J715 inference).
- */
-&dcp {
-	status = "okay";
+/ {
+	panel: display-port-edp {
+		compatible = "apple,display-port-edp";
+		phys = <&dptxphy>;
+		phy-names = "dptx";
+		apple,dptx-phy = <4>;
+		apple,display-routes = <&dcp 0>;
+	};
 };
 
 &fpwm1 {
@@ -246,17 +235,10 @@
 /*
  * ADT /arm-io/pmp reg/interrupts/power-gates and /arm-io/pmgr devices
  * id1 report numbers agree for the active domains on J713/J715.
- * Steady-vote policy is inherited from J713, not specified by the ADT;
- * its behavior on J715 remains unverified. The GPU vote follows its genpd.
+ * Display engine votes (pmp_report_boot_f, pmp_report_boot_10,
+ * pmp_report_dispext1) are dynamically owned by appledrm; the GPU vote
+ * follows its genpd.
  */
-&pmp_report_boot_f {
-	apple,always-on;
-};
-
-&pmp_report_boot_10 {
-	apple,always-on;
-};
-
 &pmp_report_atc0_common {
 	apple,always-on;
 };
@@ -396,6 +378,7 @@
  * the working J713 USB4 configuration (J715 inference).
  */
 #include "t8132-usb4.dtsi"
+#include "t8132-air-dp-altmode.dtsi"
 
 #include "t8132-isp.dtsi"
 #include "isp-common.dtsi"

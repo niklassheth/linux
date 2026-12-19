@@ -4,8 +4,6 @@
 
 / {
 	aliases {
-		dcpext0 = &dcpext0;
-		dcpext1 = &dcpext1;
 		sio = &sio;
 	};
 };

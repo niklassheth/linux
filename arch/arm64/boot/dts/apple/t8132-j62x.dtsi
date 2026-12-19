@@ -84,32 +84,21 @@
 };
 
 &dcp {
-	phys = <&dptxphy>;
-	phy-names = "dp-phy";
-	apple,dptx-phy = <4>;
-	power-domains = <&ps_disp_fe>, <&ps_disp_cpu>;
-	power-domain-names = "fe", "cpu";
 	status = "okay";
+};
 
-	panel: panel {
-		compatible = "apple,panel";
+/ {
+	panel: display-port-edp {
+		compatible = "apple,display-port-edp";
+		phys = <&dptxphy>;
+		phy-names = "dptx";
+		apple,dptx-phy = <4>;
+		apple,display-routes = <&dcp 0>;
 		/* 23.5" 16:9 (4480x2520); ADT /backlight LmaxProduct = 34406400 (16.16 nits). */
 		width-mm = <522>;
 		height-mm = <293>;
 		apple,max-brightness = <525>;
 	};
-};
-
-&ps_disp_cpu {
-	status = "okay";
-};
-
-&ps_disp_fe {
-	/delete-property/ apple,always-on;
-};
-
-&ps_disp_sys {
-	/delete-property/ apple,always-on;
 };
 
 /* Optional/built-in Gigabit Ethernet in the power brick on PCIe port 2. */
@@ -134,16 +123,8 @@
 
 /*
  * T8132 PMP steady-state votes (matching J713/J715/J604/J773g).
- * GPU vote follows its genpd.
+ * Display engine votes and GPU vote follow dynamic ownership.
  */
-&pmp_report_boot_f {
-	apple,always-on;
-};
-
-&pmp_report_boot_10 {
-	apple,always-on;
-};
-
 &pmp_report_atc0_common {
 	apple,always-on;
 };

@@ -137,32 +137,21 @@
 
 &dcp {
 	status = "okay";
-	phys = <&dptxphy>;
-	phy-names = "dp-phy";
-	apple,dptx-phy = <4>;
-	power-domains = <&ps_disp_fe>, <&ps_disp_cpu>;
-	power-domain-names = "fe", "cpu";
+};
 
-	panel: panel {
-		compatible = "apple,panel-mini-led", "apple,panel";
+/ {
+	panel: display-port-edp {
+		compatible = "apple,display-port-edp";
+		phys = <&dptxphy>;
+		phy-names = "dptx";
+		apple,dptx-phy = <4>;
+		apple,display-routes = <&dcp 0>;
 		/* 3024 x 1964 at 254 ppi: 302.4 x 196.4 mm, 74-px notch. */
 		width-mm = <302>;
 		height-mm = <196>;
 		adj-height-mm = <189>;
 		apple,max-brightness = <500>;
 	};
-};
-
-&ps_disp_cpu {
-	status = "okay";
-};
-
-&ps_disp_fe {
-	/delete-property/ apple,always-on;
-};
-
-&ps_disp_sys {
-	/delete-property/ apple,always-on;
 };
 
 /*
@@ -212,48 +201,31 @@
 
 &atcphy2 {
 	apple,fixed-dp;
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@2 {
-			reg = <2>;
-			atcphy2_dp: endpoint {
-				remote-endpoint = <&dcpext0_dp>;
-			};
-		};
-	};
 };
 
 &dcpext0 {
-	apple,connector-type = "HDMI-A";
-	apple,dptx-phy = <2>;
-	phys = <&atcphy2 PHY_TYPE_DP>;
-	phy-names = "dp-phy";
-	mux-controls = <&atcphy2_dpxbar 0>;
-	mux-control-names = "dp-xbar";
-	/* dispext0 stream0 is UFP endpoint 1 on T8132 crossbar. */
-	mux-index = <2>;
-	hdmi-hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
-	hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
-	dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
 	/* m1n1 enables dcpext0 after reserving firmware. */
 	status = "disabled";
+};
 
-	ports {
-		port@1 {
-			reg = <1>;
-			dcpext0_dp: endpoint {
-				remote-endpoint = <&atcphy2_dp>;
-			};
-		};
+/ {
+	hdmi_port: display-port-hdmi {
+		compatible = "apple,display-port-hdmi";
+		phys = <&atcphy2 PHY_TYPE_DP>;
+		phy-names = "dp-phy";
+		apple,dptx-phy = <2>;
+		mux-controls = <&atcphy2_dpxbar 0>;
+		mux-control-names = "dp-xbar";
+		hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
+		pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+		dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+		apple,display-routes = <&dcpext0 2>;
 	};
 };
 
 /*
  * External USB-C DP alt-mode: dcpext1 (UFP endpoint 2, stream 0 -> mux-index 4)
- * routed to ATC0 (USB-C Left-front / typec0) via fixed-dp crossbar binding.
+ * routed to ATC0 (USB-C Left-front / typec0).
  */
 &dispext1_dart {
 	status = "okay";
@@ -272,8 +244,6 @@
 };
 
 &dcpext1 {
-	apple,connector-type = "DP";
-	apple,dp-altmode;
 	status = "okay";
 };
 
@@ -286,16 +256,14 @@
 	};
 
 	dp_altmode0: display-port-0 {
-		compatible = "apple,t8132-fixed-dp";
+		compatible = "apple,display-port-typec";
 		apple,atc-index = <0>;
 		mode-switch;
 		phys = <&atcphy0 PHY_TYPE_DP>;
 		phy-names = "dp-phy";
 		mux-controls = <&atcphy0_dpxbar 0>;
 		mux-control-names = "dp-xbar";
-		apple,display-engine = <&dcpext1>;
-		/* ADT UFP endpoint 2, stream 0. */
-		mux-index = <4>;
+		apple,display-routes = <&dcpext1 4>;
 
 		port {
 			dp_altmode0_hpd: endpoint {
@@ -586,15 +554,7 @@
 	};
 };
 
-/* PMP steady votes (matching J713/J773g T8132 bring-up). */
-&pmp_report_boot_f {
-	apple,always-on;
-};
-
-&pmp_report_boot_10 {
-	apple,always-on;
-};
-
+/* PMP steady votes (display engine and GPU votes follow dynamic ownership). */
 &pmp_report_atc0_common {
 	apple,always-on;
 };

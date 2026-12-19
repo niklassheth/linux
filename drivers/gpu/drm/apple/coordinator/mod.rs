@@ -295,15 +295,22 @@ pub fn register_port(
 /// before the port goes away.
 pub fn unregister_port(id: PortId) {
     if let Some(f) = fabric() {
-        let _route = f.route_lock.lock();
-        port_event_locked(&f, id, false, false, 0);
-        let mut st = f.state.lock();
-        if let Some(pos) = st.pending_hpd.iter().position(|(pid, _)| *pid == id) {
-            let _ = st.pending_hpd.remove(pos);
-        }
-        if let Some(idx) = st.ports.iter().position(|p| p.port.id() == id) {
-            let _ = st.ports.remove(idx);
-        }
+        let removed = {
+            let _route = f.route_lock.lock();
+            port_event_locked(&f, id, false, false, 0);
+            let mut st = f.state.lock();
+            if let Some(pos) = st.pending_hpd.iter().position(|(pid, _)| *pid == id) {
+                let _ = st.pending_hpd.remove(pos);
+            }
+            st.ports
+                .iter()
+                .position(|p| p.port.id() == id)
+                .and_then(|idx| st.ports.remove(idx).ok())
+        };
+        // Destroying the port waits for its workers (backlight, mux), which
+        // take the fabric locks themselves: let it go only after both are
+        // released.
+        drop(removed);
     }
 }
 

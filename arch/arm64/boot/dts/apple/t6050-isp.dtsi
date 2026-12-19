@@ -10,6 +10,11 @@
  * the power-up order below were observed in an m1n1 hypervisor trace of
  * macOS bringing up the ISP on K114s.
  *
+ * The last register window is the ISP watchdog (/arm-io/eic mmio-wd-isp,
+ * listed in /defaults exclave-io-ranges), at the same offset from the ISP
+ * as on T8140. The driver refreshes it from the mailbox interrupt; without
+ * that the firmware masks every sensor frame and the camera streams black.
+ *
  * Only boards with a camera include this file; isp-common.dtsi enables the
  * ISP and its DARTs.
  *
@@ -158,8 +163,10 @@
 		      <0x5 0x82924000 0x0 0x100>,
 		      <0x5 0x829241d0 0x0 0x100>,
 		      <0x5 0x82924458 0x0 0x100>,
-		      <0x5 0x828a4000 0x0 0x1000>;
-		reg-names = "coproc", "mbox", "gpio", "mbox2", "boot-control";
+		      <0x5 0x828a4000 0x0 0x1000>,
+		      <0x5 0xc3b50000 0x0 0x10>;
+		reg-names = "coproc", "mbox", "gpio", "mbox2", "boot-control",
+			    "watchdog";
 		interrupt-parent = <&aic>;
 		/* First of the ADT's five ISP interrupts (513-516, 526). */
 		interrupts = <AIC_IRQ 513 IRQ_TYPE_LEVEL_HIGH>;

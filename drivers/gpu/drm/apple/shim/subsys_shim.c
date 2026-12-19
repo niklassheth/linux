@@ -10,9 +10,11 @@
 
 #include <linux/backlight.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/ktime.h>
@@ -180,13 +182,17 @@ int appledrm_subsys_pm_attach(struct device *dev, bool allow_cpu_domain,
 	memset(out, 0, sizeof(*out));
 
 	pd = dev_pm_domain_attach_by_name(dev, "fe");
-	if (!IS_ERR_OR_NULL(pd))
+	if (!IS_ERR_OR_NULL(pd)) {
+		pm_runtime_enable(pd);
 		out->fe_dev = pd;
+	}
 
 	if (allow_cpu_domain) {
 		pd = dev_pm_domain_attach_by_name(dev, "cpu");
-		if (!IS_ERR_OR_NULL(pd))
+		if (!IS_ERR_OR_NULL(pd)) {
+			pm_runtime_enable(pd);
 			out->cpu_dev = pd;
+		}
 	}
 
 	pmp_np = of_parse_phandle(dev->of_node, "apple,pmp-report", 0);
@@ -361,6 +367,11 @@ u64 appledrm_subsys_ktime_get_ns(void)
 	return ktime_get_ns();
 }
 
+void appledrm_subsys_msleep(u32 msecs)
+{
+	msleep(msecs);
+}
+
 struct phy *appledrm_subsys_phy_get(struct device *dev, const char *name)
 {
 	struct phy *phy = devm_phy_optional_get(dev, name);
@@ -384,6 +395,13 @@ int appledrm_subsys_phy_power(struct phy *phy, bool on)
 	return 0;
 }
 
+int appledrm_subsys_phy_set_mode(struct phy *phy, bool dp_mode, int submode)
+{
+	if (!phy)
+		return 0;
+	return phy_set_mode_ext(phy, dp_mode ? PHY_MODE_DP : PHY_MODE_INVALID, submode);
+}
+
 int appledrm_subsys_phy_dp_configure(struct phy *phy, u32 link_rate_mbps, u32 lanes,
 				     bool set_rate, bool set_lanes)
 {
@@ -401,11 +419,22 @@ int appledrm_subsys_phy_dp_configure(struct phy *phy, u32 link_rate_mbps, u32 la
 
 int appledrm_subsys_phy_dp_caps(struct phy *phy, u32 *max_rate_mbps, u32 *max_lanes)
 {
+	union phy_configure_opts opts = {};
+	int ret;
+
 	if (!phy || !max_rate_mbps || !max_lanes)
 		return -EINVAL;
 
-	*max_rate_mbps = 8100; /* HBR3 default; PHY validates during configure */
-	*max_lanes = 4;
+	opts.dp.link_rate = 8100;
+	opts.dp.set_rate = 1;
+	ret = phy_validate(phy, PHY_MODE_DP, 0, &opts);
+	if (ret < 0) {
+		*max_rate_mbps = 8100;
+		*max_lanes = 4;
+		return 0;
+	}
+	*max_rate_mbps = opts.dp.link_rate ? opts.dp.link_rate : 8100;
+	*max_lanes = opts.dp.lanes >= 2 ? opts.dp.lanes : 4;
 	return 0;
 }
 
@@ -449,6 +478,55 @@ void appledrm_subsys_gpio_set_val(struct gpio_desc *desc, bool high)
 {
 	if (desc)
 		gpiod_set_value_cansleep(desc, high ? 1 : 0);
+}
+
+struct appledrm_hpd_irq_ctx {
+	struct gpio_desc *desc;
+	appledrm_hpd_cb_t cb;
+	void *ctx;
+};
+
+static irqreturn_t appledrm_hpd_irq_thread(int irq, void *data)
+{
+	struct appledrm_hpd_irq_ctx *h = data;
+	bool connected;
+
+	if (!h || !h->desc || !h->cb)
+		return IRQ_HANDLED;
+
+	connected = gpiod_get_value_cansleep(h->desc) > 0;
+	if (connected) {
+		msleep(500);
+		connected = gpiod_get_value_cansleep(h->desc) > 0;
+	}
+	h->cb(h->ctx, connected);
+	return IRQ_HANDLED;
+}
+
+int appledrm_subsys_gpio_request_irq(struct device *dev, struct gpio_desc *desc,
+				     appledrm_hpd_cb_t cb, void *ctx)
+{
+	struct appledrm_hpd_irq_ctx *h;
+	int irq;
+
+	if (!dev || !desc || !cb)
+		return -EINVAL;
+
+	irq = gpiod_to_irq(desc);
+	if (irq < 0)
+		return irq;
+
+	h = devm_kzalloc(dev, sizeof(*h), GFP_KERNEL);
+	if (!h)
+		return -ENOMEM;
+	h->desc = desc;
+	h->cb = cb;
+	h->ctx = ctx;
+
+	return devm_request_threaded_irq(dev, irq, NULL, appledrm_hpd_irq_thread,
+					 IRQF_ONESHOT | IRQF_TRIGGER_RISING |
+					 IRQF_TRIGGER_FALLING,
+					 "appledrm-hpd", h);
 }
 
 struct appledrm_typec_ctx {

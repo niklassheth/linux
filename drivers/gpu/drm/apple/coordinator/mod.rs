@@ -256,9 +256,12 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, _dp_mode: u32) {
             let _ = port.select_xbar_mux(route.ufp_index);
             let _ = port.wake_phy();
             if let Some(eng) = get_engine(route.engine) {
-                let _ = eng.wake_and_boot();
-                if let Some(p) = phy {
-                    let _ = eng.attach_dptx_phy(p);
+                if let Err(e) = eng.wake_and_boot_with_phy(phy) {
+                    pr_err!(
+                        "appledrm: engine {} wake_and_boot_with_phy failed: {:?}\n",
+                        route.engine.0,
+                        e
+                    );
                 }
                 if irq {
                     if let (Some(dptx), Some(ep)) = (
@@ -285,7 +288,12 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, _dp_mode: u32) {
 }
 
 /// Handles a firmware-side hotplug notification (`D575`) from a [`DcpEngine`].
-pub fn notify_engine_hotplug(_engine_id: EngineId, _connected: bool) {
+pub fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
+    pr_info!(
+        "appledrm: engine {} IOMFB hotplug connected={}\n",
+        engine_id.0,
+        connected
+    );
     let Some(f) = fabric() else {
         return;
     };

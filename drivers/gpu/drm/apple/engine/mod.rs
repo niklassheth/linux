@@ -47,8 +47,8 @@ use crate::transport::{
     endpoints::{
         AV as AV_ENDPOINT, DCP_EXPERT as EXPERT_ENDPOINT, DISP0 as DISP0_ENDPOINT,
         DPAVCTRL as DPAVCTRL_ENDPOINT, DPAVSERV as DPAVSERV_ENDPOINT, DPDEV as DPDEV_ENDPOINT,
-        DPSAC as DPSAC_ENDPOINT, EPIC25 as EPIC25_ENDPOINT, IOMFB as IOMFB_ENDPOINT,
-        REMOTE_ALLOC as REMOTEALLOC_ENDPOINT, SYSTEM as SYSTEM_ENDPOINT,
+        DPSAC as DPSAC_ENDPOINT, EPIC25 as EPIC25_ENDPOINT, EPIC2C as EPIC2C_ENDPOINT,
+        IOMFB as IOMFB_ENDPOINT, REMOTE_ALLOC as REMOTEALLOC_ENDPOINT, SYSTEM as SYSTEM_ENDPOINT,
     },
     system::{AuxEndpointHandler, IbootEndpointHandler, SystemEndpointHandler},
 };
@@ -392,19 +392,26 @@ impl DcpEngine {
         }
     }
 
-    /// Wakes the engine from `ColdOff` / `Parked`, starts RTKit endpoints, and
-    /// runs IOMFB startup if not already running.
-    pub fn wake_and_boot(&self) -> Result<()> {
+    /// Wakes the engine from `ColdOff` / `Parked`, starts RTKit + AFK endpoints,
+    /// optionally attaches & connects `phy` BEFORE IOMFB binds shared memory
+    /// (required by 26.6 / 27.3 firmware so display PMGR stays powered during
+    /// DPTX link training), and runs IOMFB startup.
+    pub fn wake_and_boot_with_phy(&self, phy: Option<Arc<dyn DptxPhyOps>>) -> Result<()> {
         {
             let mut lc = self.lifecycle.lock();
             if lc.state() == EngineState::Running {
+                drop(lc);
+                if let Some(p) = phy {
+                    self.attach_dptx_phy(p)?;
+                }
                 return Ok(());
             }
             lc.wake(self)?;
         }
 
-        // 26.6 / 27.3 starts IOMFB transport BEFORE constructing the AFK/HDMI
-        // endpoint graph, and binds shared memory (`SET_SHMEM`) once endpoints are up.
+        // 26.6 / 27.3 starts the IOMFB RTKit endpoint transport BEFORE AFK
+        // endpoints, connects DPTX while display PMGR is still active, and ONLY
+        // THEN binds IOMFB shared memory (`SET_SHMEM`) and runs IOMFB startup.
         {
             let mut rtk_guard = self.rtkit.lock();
             if let Some(rtk) = (*rtk_guard).as_mut() {
@@ -422,6 +429,17 @@ impl DcpEngine {
         for (_, afk) in self.afk_eps.iter() {
             let _ = afk.start();
         }
+
+        if let Some(p) = phy {
+            if let Err(e) = self.attach_dptx_phy(p) {
+                pr_warn!(
+                    "appledrm: engine {} initial attach_dptx_phy err: {:?}\n",
+                    self.id.0,
+                    e
+                );
+            }
+        }
+
         self.iomfb.start_shmem()?;
 
         if !self.started.swap(true, Ordering::AcqRel) {
@@ -432,18 +450,23 @@ impl DcpEngine {
         Ok(())
     }
 
-    /// Attaches a physical output port's DPTX PHY and sends `connect_port` on
-    /// `dcpdptx-port-epic`.
+    /// Wakes the engine from `ColdOff` / `Parked` without attaching a new PHY.
+    pub fn wake_and_boot(&self) -> Result<()> {
+        self.wake_and_boot_with_phy(None)
+    }
+
+    /// Attaches a physical output port's DPTX PHY, waits for `dcpdptx-port-epic`
+    /// announcement (starting deferred compact port 0), and connects the port.
     pub fn attach_dptx_phy(&self, phy: Arc<dyn DptxPhyOps>) -> Result<()> {
         let Some(dptx) = self.dptx.as_ref() else {
             return Ok(());
         };
         let (core, atc) = phy.dptx_target();
+        let managed = phy.is_typec_managed();
         dptx.attach_phy(phy);
         if let Some(ep) = self.afk_endpoint(self.cfg.dptx_endpoint) {
-            if dptx.is_announced() {
-                let _ = dptx.connect_port(ep, core, atc, 0);
-            }
+            dptx.wait_and_start_port0(ep, self.cfg.num_dptx_ports, 2000)?;
+            dptx.connect_port(ep, core, atc, 0, managed)?;
         }
         Ok(())
     }
@@ -725,7 +748,7 @@ impl platform::Driver for DcpEngineDriver {
         let iboot_ep = Arc::new(IbootEndpointHandler::new(), GFP_KERNEL)?;
         let dpavserv = Arc::new(DpavServHandler::new(), GFP_KERNEL)?;
         let dptx = if cfg.num_dptx_ports > 0 {
-            Some(DptxService::new(cfg.hpd_reply_always_one)?)
+            Some(DptxService::new(engine_id.0, cfg.hpd_reply_always_one)?)
         } else {
             None
         };
@@ -805,6 +828,7 @@ impl platform::Driver for DcpEngineDriver {
             EPIC25_ENDPOINT,
             DPAVCTRL_ENDPOINT,
             DPSAC_ENDPOINT,
+            EPIC2C_ENDPOINT,
             REMOTEALLOC_ENDPOINT,
             EXPERT_ENDPOINT,
         ] {

@@ -89,8 +89,10 @@ impl AfkEndpointHandler for IbootEndpointHandler {
 pub struct AuxEndpointHandler;
 
 impl AfkEndpointHandler for AuxEndpointHandler {
-    fn on_announce(&self, _svc: &AnnouncedService) -> bool {
-        true
+    fn on_announce(&self, svc: &AnnouncedService) -> bool {
+        // Defer late DPAV controller (`(channel & 7) == 7`, e.g. intf 15 on 0x24)
+        // matching `dcp_dpavctrl_service_init`.
+        !(svc.compact && svc.name_str() == "dcpdp-controller-epic" && (svc.channel & 7) == 7)
     }
 
     fn on_call(&self, _msg: &IncomingEpic<'_>, _reply_out: &mut [u8]) -> Result<usize> {

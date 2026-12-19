@@ -104,6 +104,7 @@ pub struct KmsTopology {
 }
 
 pub type TypecCallback = unsafe extern "C" fn(ctx: *mut c_void, hpd: bool, irq: bool, dp_mode: u32);
+pub type HpdCallback = unsafe extern "C" fn(ctx: *mut c_void, connected: bool);
 pub type BlSetCallback = unsafe extern "C" fn(ctx: *mut c_void, nits: u32) -> c_int;
 pub type BlGetCallback = unsafe extern "C" fn(ctx: *mut c_void) -> u32;
 
@@ -155,9 +156,11 @@ extern "C" {
     pub fn appledrm_subsys_clk_get_rate(dev: *mut c_void) -> u64;
     pub fn appledrm_subsys_cntvct() -> u64;
     pub fn appledrm_subsys_ktime_get_ns() -> u64;
+    pub fn appledrm_subsys_msleep(msecs: u32);
 
     pub fn appledrm_subsys_phy_get(dev: *mut c_void, name: *const c_char) -> *mut c_void;
     pub fn appledrm_subsys_phy_power(phy: *mut c_void, on: bool) -> c_int;
+    pub fn appledrm_subsys_phy_set_mode(phy: *mut c_void, dp_mode: bool, submode: c_int) -> c_int;
     pub fn appledrm_subsys_phy_dp_configure(
         phy: *mut c_void,
         link_rate_mbps: u32,
@@ -183,6 +186,12 @@ extern "C" {
     ) -> *mut c_void;
     pub fn appledrm_subsys_gpio_get_val(desc: *mut c_void) -> c_int;
     pub fn appledrm_subsys_gpio_set_val(desc: *mut c_void, high: bool);
+    pub fn appledrm_subsys_gpio_request_irq(
+        dev: *mut c_void,
+        desc: *mut c_void,
+        cb: HpdCallback,
+        ctx: *mut c_void,
+    ) -> c_int;
 
     pub fn appledrm_subsys_typec_mux_register(
         dev: *mut c_void,

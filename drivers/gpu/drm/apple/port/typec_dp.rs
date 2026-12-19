@@ -100,6 +100,10 @@ impl DptxPhyOps for TypecDpPort {
         self.dptx_target
     }
 
+    fn is_typec_managed(&self) -> bool {
+        true
+    }
+
     fn max_link_rate(&self) -> Result<LinkRate> {
         Ok(LinkRate::Hbr3)
     }

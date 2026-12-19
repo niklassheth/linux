@@ -105,7 +105,12 @@ impl EngineLifecycle {
             EngineState::Running => return Ok(()),
             EngineState::Booting => {
                 // Already powered (e.g. iBoot-active engine being adopted):
-                // ensure ASC CPU_RUN is asserted, PMP reported, and RTKit woken.
+                // acquire Linux PM domain refcounts so genpd keeps them active,
+                // then ensure ASC CPU_RUN is asserted, PMP reported, and RTKit woken.
+                ops.power_fe(true)?;
+                if self.model == PowerModel::DirectPmgrCpu {
+                    ops.power_cpu(true)?;
+                }
                 ops.pmp_report(true)?;
                 ops.set_asc_cpu_run(true)?;
                 ops.rtkit_wake(false)?;

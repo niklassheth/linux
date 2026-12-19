@@ -47,10 +47,12 @@ int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *res_start_out, u6
 u64 appledrm_subsys_clk_get_rate(struct device *dev);
 u64 appledrm_subsys_cntvct(void);
 u64 appledrm_subsys_ktime_get_ns(void);
+void appledrm_subsys_msleep(u32 msecs);
 
 /* PHY / Mux / GPIO helpers (Layer-2 physical output ports) */
 struct phy *appledrm_subsys_phy_get(struct device *dev, const char *name);
 int appledrm_subsys_phy_power(struct phy *phy, bool on);
+int appledrm_subsys_phy_set_mode(struct phy *phy, bool dp_mode, int submode);
 int appledrm_subsys_phy_dp_configure(struct phy *phy, u32 link_rate_mbps, u32 lanes,
 				     bool set_rate, bool set_lanes);
 int appledrm_subsys_phy_dp_caps(struct phy *phy, u32 *max_rate_mbps, u32 *max_lanes);
@@ -59,10 +61,13 @@ struct mux_control *appledrm_subsys_mux_get(struct device *dev, const char *name
 int appledrm_subsys_mux_select(struct mux_control *mux, u32 state);
 void appledrm_subsys_mux_deselect(struct mux_control *mux);
 
+typedef void (*appledrm_hpd_cb_t)(void *ctx, bool connected);
 struct gpio_desc *appledrm_subsys_gpio_get(struct device *dev, const char *con_id, bool output,
 					   bool init_high);
 int appledrm_subsys_gpio_get_val(struct gpio_desc *desc);
 void appledrm_subsys_gpio_set_val(struct gpio_desc *desc, bool high);
+int appledrm_subsys_gpio_request_irq(struct device *dev, struct gpio_desc *desc,
+				     appledrm_hpd_cb_t cb, void *ctx);
 
 /* Type-C DP Alt-Mode mux consumer callback */
 typedef void (*appledrm_typec_cb_t)(void *ctx, bool hpd, bool irq, u32 dp_mode);

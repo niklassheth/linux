@@ -19,6 +19,9 @@ properties:
     oneOf:
       - const: apple,t8142-spmi
       - items:
+          - const: apple,t6050-spmi
+          - const: apple,t8142-spmi
+      - items:
           - enum:
               - apple,t6020-spmi
               - apple,t8012-spmi

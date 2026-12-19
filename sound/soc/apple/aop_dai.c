@@ -1694,6 +1694,8 @@ static int aop_raw_mic_register(struct aop_dai_priv *d, struct device_node *np)
 	struct aop_raw_mic *m;
 	struct snd_card *card;
 	struct snd_pcm *pcm;
+	const char *chassis = NULL, *kind = NULL;
+	char id[sizeof(card->id)] = "AppleAOPMic";
 	int rx_idx, proxy_idx, irq, err;
 
 	if (of_property_present(np, "apple,no-mic"))
@@ -1704,7 +1706,14 @@ static int aop_raw_mic_register(struct aop_dai_priv *d, struct device_node *np)
 	if (rx_idx < 0 || proxy_idx < 0)
 		return 0;
 
-	err = snd_devm_card_new(d->dev, -1, "AppleAOPMic", THIS_MODULE,
+	/* With a chassis, use the HPAI card naming so userspace can match it. */
+	if (of_property_read_string(np, "apple,chassis-name", &chassis) ||
+	    of_property_read_string(np, "apple,machine-kind", &kind))
+		chassis = kind = NULL;
+	if (chassis)
+		snprintf(id, sizeof(id), "Apple%sHPAI", chassis);
+
+	err = snd_devm_card_new(d->dev, -1, id, THIS_MODULE,
 				sizeof(*m), &card);
 	if (err)
 		return err;
@@ -1753,8 +1762,16 @@ static int aop_raw_mic_register(struct aop_dai_priv *d, struct device_node *np)
 		return err;
 
 	strscpy(card->driver, "aop_audio", sizeof(card->driver));
-	strscpy(card->shortname, "Apple AOP Microphone", sizeof(card->shortname));
-	strscpy(card->longname, "Apple AOP LEAP RX0 Microphone", sizeof(card->longname));
+	if (chassis) {
+		snprintf(card->shortname, sizeof(card->shortname), "%s %s HPAI",
+			 kind, chassis);
+		snprintf(card->longname, sizeof(card->longname),
+			 "%s %s High-Power Audio Interface", kind, chassis);
+	} else {
+		strscpy(card->shortname, "Apple AOP Microphone", sizeof(card->shortname));
+		strscpy(card->longname, "Apple AOP LEAP RX0 Microphone",
+			sizeof(card->longname));
+	}
 	d->raw_mic = m;
 	return snd_card_register(card);
 }

@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple T6050 "M5 Pro" ISP.
+ *
+ * Addresses, interrupts and DART properties come from the K114s ADT
+ * (/arm-io/isp0, /arm-io/dart-isp0). The ISP block uses the H16 register
+ * layout of T6041/T8132 (mailbox at +0x2924000, GPIO scratch at
+ * +0x29241d0, doorbell mailbox at +0x2924458); the DARTs sit at the same
+ * offsets as on T8142. The register windows, the boot-control write and
+ * the power-up order below were observed in an m1n1 hypervisor trace of
+ * macOS bringing up the ISP on K114s.
+ *
+ * Only boards with a camera include this file; isp-common.dtsi enables the
+ * ISP and its DARTs.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+&pmp_report {
+	/* PMP soc-device "ISP" has ID 0x12; report indices are ID - 1. */
+	pmp_report_isp: report@11 {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <0x11>;
+		label = "pmp-isp";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_isp_sys>;
+	};
+};
+
+&pmgr1 {
+	ps_ispsens0: power-controller@100 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x100 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ispsens0";
+	};
+
+	ps_isp_sys: power-controller@3a0 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3a0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_sys";
+		power-domains = <&ps_fab9_soc>;
+	};
+
+	/*
+	 * The ISP block's own power states. They are not in the ADT PMGR
+	 * device table; dart-isp0's DAPF grants the firmware 0x3b0..0x3f3, and
+	 * the slots in that window not owned by ANE are these six. macOS
+	 * powers them on in this order after ISP_SYS (with ISPSENS0 between
+	 * the second and third) and off in reverse. Their individual roles
+	 * are not known, so they are named by position.
+	 */
+	ps_isp_blk0: power-controller@3b0 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3b0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_blk0";
+		power-domains = <&ps_isp_sys>;
+	};
+
+	ps_isp_blk1: power-controller@3b8 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3b8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_blk1";
+		power-domains = <&ps_isp_blk0>;
+	};
+
+	ps_isp_blk2: power-controller@3d8 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3d8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_blk2";
+		power-domains = <&ps_isp_blk1>;
+	};
+
+	ps_isp_blk3: power-controller@3e0 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3e0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_blk3";
+		power-domains = <&ps_isp_blk2>;
+	};
+
+	ps_isp_blk4: power-controller@3e8 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3e8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_blk4";
+		power-domains = <&ps_isp_blk3>;
+	};
+
+	ps_isp_blk5: power-controller@3f0 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3f0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_blk5";
+		power-domains = <&ps_isp_blk4>;
+	};
+};
+
+&soc {
+	isp_dart0: iommu@5828c0000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x5 0x828c0000 0x0 0xc000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 531 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&pmp_report_isp>;
+		/*
+		 * ADT vm-base 0x100_0000_0000, remap list and bypass-15. The driver
+		 * hands out IOVAs up to heap top + apple,dart-vm-size.
+		 */
+		apple,dma-range = <0x100 0x0 0x1 0x0>;
+		apple,sid-remap = <1 0>, <6 0>, <7 0>, <10 0>, <11 0>;
+		apple,bypass-sids = <15>;
+		status = "disabled";
+	};
+
+	isp_dart1: iommu@5828e0000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x5 0x828e0000 0x0 0xc000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 531 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&pmp_report_isp>;
+		apple,dma-range = <0x100 0x0 0x1 0x0>;
+		apple,sid-remap = <1 0>, <6 0>, <7 0>, <10 0>, <11 0>;
+		apple,bypass-sids = <15>;
+		status = "disabled";
+	};
+
+	isp_dart2: iommu@582900000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x5 0x82900000 0x0 0xc000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 531 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&pmp_report_isp>;
+		apple,dma-range = <0x100 0x0 0x1 0x0>;
+		apple,sid-remap = <1 0>, <6 0>, <7 0>, <10 0>, <11 0>;
+		apple,bypass-sids = <15>;
+		status = "disabled";
+	};
+
+	isp: isp@580000000 {
+		compatible = "apple,t6050-isp";
+		reg = <0x5 0x80000000 0x0 0x2000000>,
+		      <0x5 0x82924000 0x0 0x100>,
+		      <0x5 0x829241d0 0x0 0x100>,
+		      <0x5 0x82924458 0x0 0x100>,
+		      <0x5 0x828a4000 0x0 0x1000>;
+		reg-names = "coproc", "mbox", "gpio", "mbox2", "boot-control";
+		interrupt-parent = <&aic>;
+		/* First of the ADT's five ISP interrupts (513-516, 526). */
+		interrupts = <AIC_IRQ 513 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&isp_dart0 0>, <&isp_dart1 0>, <&isp_dart2 0>;
+		power-domains = <&pmp_report_isp>, <&ps_isp_blk0>,
+				<&ps_isp_blk1>, <&ps_ispsens0>,
+				<&ps_isp_blk2>, <&ps_isp_blk3>,
+				<&ps_isp_blk4>, <&ps_isp_blk5>;
+		apple,pmp-report = <&pmp_report>;
+		apple,dart-vm-size = <0x0 0xe0000000>;
+		apple,temporal-filter = <0>;
+		status = "disabled";
+	};
+};
+
+#include "isp-common.dtsi"

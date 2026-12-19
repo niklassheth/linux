@@ -18,6 +18,7 @@
 #include "t6050-ane.dtsi"
 #include "t6050-avd.dtsi"
 #include "t6050-ave.dtsi"
+#include "t6050-isp.dtsi"
 #include <dt-bindings/leds/common.h>
 
 / {
@@ -493,5 +494,23 @@
 		apple,fan-target = "F1Tg";
 		apple,fan-mode = "F1md";
 		label = "Fan 2";
+	};
+};
+
+/* ADT /arm-io/isp0 sensor-type 186; macOS passes it as the ISP boot args platform ID. */
+&isp {
+	apple,platform-id = <186>;
+
+	sensor-presets {
+		/*
+		 * 12MP Center Stage camera: config 0 reads 3072 x 3024, as on the
+		 * M4 MacBook Pro. A centred 16:9 crop gives a basic 1280x720 mode.
+		 */
+		preset0 {
+			apple,config-index = <0>;
+			apple,input-size = <3072 3024>;
+			apple,output-size = <1280 720>;
+			apple,crop = <0 648 3072 1728>;
+		};
 	};
 };

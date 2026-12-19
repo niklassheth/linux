@@ -114,10 +114,6 @@
 
 &dcp {
 	status = "okay";
-	/* Expose the primary and overlay surfaces. */
-	apple,iomfb-surfaces = <1 1 0 0>;
-	apple,iomfb-surface-order = <0 1>;
-	apple,iomfb-primary-surface = <0>;
 };
 
 &dcpext0 {

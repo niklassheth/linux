@@ -181,6 +181,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "disp_sys";
+		apple,no-auto-enable;
 	};
 
 	ps_disp_fe: power-controller@248 {
@@ -190,6 +191,7 @@
 		#reset-cells = <0>;
 		label = "disp_fe";
 		power-domains = <&ps_disp_sys>;
+		apple,no-auto-enable;
 	};
 
 	ps_gfx: power-controller@250 {

@@ -354,14 +354,15 @@ release:
 }
 
 /*
- * The preparation has only been established with the 26.6.2 firmware; other
- * versions get the setfile as it is.
+ * Established with the 26.6.2 firmware and needed on later ones: 27.3 asserts
+ * on the setfile's unprepared lens-shading bases. Older versions get the
+ * setfile as it is.
  */
 static bool isp_setfile_needs_factory_lsc(struct apple_isp *isp,
 					  const struct isp_setfile *setfile)
 {
 	return setfile->factory_lsc && isp->hw->setfile_factory_lsc &&
-	       isp->fw_compat == ISP_FIRMWARE_V_26_6_2;
+	       isp->fw_compat >= ISP_FIRMWARE_V_26_6_2;
 }
 
 static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)

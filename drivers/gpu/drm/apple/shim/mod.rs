@@ -141,6 +141,19 @@ extern "C" {
 
     pub fn appledrm_subsys_ioremap_res0(dev: *mut c_void) -> *mut c_void;
     pub fn appledrm_subsys_expected_counts(nr_engines_out: *mut u32, nr_ports_out: *mut u32);
+    pub fn appledrm_subsys_dev_of_node(dev: *mut c_void) -> *const c_void;
+    pub fn appledrm_subsys_of_parse_phandle(
+        dev: *mut c_void,
+        prop: *const c_char,
+        index: c_int,
+    ) -> *const c_void;
+    pub fn appledrm_subsys_of_has_prop(dev: *mut c_void, prop: *const c_char) -> bool;
+    pub fn appledrm_subsys_of_read_u32_index(
+        dev: *mut c_void,
+        prop: *const c_char,
+        index: u32,
+        out: *mut u32,
+    ) -> c_int;
     pub fn appledrm_subsys_of_read_prop(
         dev: *mut c_void,
         name: *const c_char,
@@ -160,6 +173,11 @@ extern "C" {
     pub fn appledrm_subsys_msleep(msecs: u32);
 
     pub fn appledrm_subsys_phy_get(dev: *mut c_void, name: *const c_char) -> *mut c_void;
+    pub fn appledrm_subsys_phy_get_required(
+        dev: *mut c_void,
+        name: *const c_char,
+        out: *mut *mut c_void,
+    ) -> c_int;
     pub fn appledrm_subsys_phy_power(phy: *mut c_void, on: bool) -> c_int;
     pub fn appledrm_subsys_phy_set_mode(phy: *mut c_void, dp_mode: bool, submode: c_int) -> c_int;
     pub fn appledrm_subsys_phy_dp_configure(
@@ -176,6 +194,11 @@ extern "C" {
     ) -> c_int;
 
     pub fn appledrm_subsys_mux_get(dev: *mut c_void, name: *const c_char) -> *mut c_void;
+    pub fn appledrm_subsys_mux_get_required(
+        dev: *mut c_void,
+        name: *const c_char,
+        out: *mut *mut c_void,
+    ) -> c_int;
     pub fn appledrm_subsys_mux_select(mux: *mut c_void, state: u32) -> c_int;
     pub fn appledrm_subsys_mux_deselect(mux: *mut c_void);
 

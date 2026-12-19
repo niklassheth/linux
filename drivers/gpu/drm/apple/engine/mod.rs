@@ -358,6 +358,18 @@ unsafe impl Send for DcpEngine {}
 unsafe impl Sync for DcpEngine {}
 
 impl DcpEngine {
+    /// Returns the opaque DT `struct device_node *` identity for this engine.
+    pub fn of_node(&self) -> *const c_void {
+        // SAFETY: `self.dev_raw` is valid for the lifetime of `DcpEngine`.
+        unsafe { shim::appledrm_subsys_dev_of_node(self.dev_raw) }
+    }
+
+    /// Returns whether this engine's DT node declares `apple,dp-altmode`.
+    pub fn is_dp_altmode(&self) -> bool {
+        // SAFETY: `self.dev_raw` is valid for the lifetime of `DcpEngine`.
+        unsafe { shim::appledrm_subsys_of_has_prop(self.dev_raw, c"apple,dp-altmode".as_char_ptr()) }
+    }
+
     /// Returns whether this engine was already lit by iBoot at kernel probe.
     pub fn was_iboot_active(&self) -> bool {
         self.lifecycle.lock().was_iboot_active()

@@ -40,6 +40,10 @@ int appledrm_subsys_pmp_set(struct device *pmp_dev, bool active);
 /* Device Tree & Clock helpers */
 void *appledrm_subsys_ioremap_res0(struct device *dev);
 void appledrm_subsys_expected_counts(u32 *nr_engines_out, u32 *nr_ports_out);
+const void *appledrm_subsys_dev_of_node(struct device *dev);
+const void *appledrm_subsys_of_parse_phandle(struct device *dev, const char *prop, int index);
+bool appledrm_subsys_of_has_prop(struct device *dev, const char *prop);
+int appledrm_subsys_of_read_u32_index(struct device *dev, const char *prop, u32 index, u32 *out);
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
 				 u8 *out_buf, size_t max_len);
 int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *res_start_out, u64 *res_size_out,
@@ -51,6 +55,7 @@ void appledrm_subsys_msleep(u32 msecs);
 
 /* PHY / Mux / GPIO helpers (Layer-2 physical output ports) */
 struct phy *appledrm_subsys_phy_get(struct device *dev, const char *name);
+int appledrm_subsys_phy_get_required(struct device *dev, const char *name, struct phy **out);
 int appledrm_subsys_phy_power(struct phy *phy, bool on);
 int appledrm_subsys_phy_set_mode(struct phy *phy, bool dp_mode, int submode);
 int appledrm_subsys_phy_dp_configure(struct phy *phy, u32 link_rate_mbps, u32 lanes,
@@ -58,6 +63,8 @@ int appledrm_subsys_phy_dp_configure(struct phy *phy, u32 link_rate_mbps, u32 la
 int appledrm_subsys_phy_dp_caps(struct phy *phy, u32 *max_rate_mbps, u32 *max_lanes);
 
 struct mux_control *appledrm_subsys_mux_get(struct device *dev, const char *name);
+int appledrm_subsys_mux_get_required(struct device *dev, const char *name,
+				     struct mux_control **out);
 int appledrm_subsys_mux_select(struct mux_control *mux, u32 state);
 void appledrm_subsys_mux_deselect(struct mux_control *mux);
 

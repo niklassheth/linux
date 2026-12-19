@@ -30,9 +30,11 @@
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
+#include <linux/workqueue.h>
 #include <asm/arch_timer.h>
 
 #include "subsys_shim.h"
@@ -220,6 +222,8 @@ int appledrm_subsys_pm_attach(struct device *dev, bool allow_cpu_domain,
 	}
 
 	pmp_np = of_parse_phandle(dev->of_node, "apple,pmp-report", 0);
+	if (!pmp_np)
+		pmp_np = of_parse_phandle(dev->of_node, "apple,retirement-report", 0);
 	if (pmp_np) {
 		struct device *pmp_dev = devm_apple_pmp_report_idle_owner(dev, pmp_np);
 
@@ -244,13 +248,8 @@ int appledrm_subsys_pmp_set(struct device *pmp_dev, bool active)
 {
 	if (!pmp_dev)
 		return 0;
-	if (active) {
-		int ret = pm_runtime_resume_and_get(pmp_dev);
-
-		if (ret < 0)
-			return ret;
-		return apple_pmp_report_wait_ready(pmp_dev, 100000);
-	}
+	if (active)
+		return pm_runtime_resume_and_get(pmp_dev);
 	return pm_runtime_put_sync(pmp_dev);
 }
 
@@ -285,6 +284,9 @@ static const struct of_device_id appledrm_count_engines[] = {
 static const struct of_device_id appledrm_count_ports[] = {
 	{ .compatible = "apple,display-port-hdmi" },
 	{ .compatible = "apple,display-port-typec" },
+	{ .compatible = "apple,t8132-fixed-dp" },
+	{ .compatible = "apple,t8142-fixed-dp" },
+	{ .compatible = "apple,floating-dp" },
 	{ .compatible = "apple,display-port-edp" },
 	{ .compatible = "apple,display-port-oled" },
 	{}
@@ -307,6 +309,40 @@ void appledrm_subsys_expected_counts(u32 *nr_engines_out, u32 *nr_ports_out)
 		*nr_engines_out = ne;
 	if (nr_ports_out)
 		*nr_ports_out = np_cnt;
+}
+
+const void *appledrm_subsys_dev_of_node(struct device *dev)
+{
+	return dev ? dev->of_node : NULL;
+}
+
+const void *appledrm_subsys_of_parse_phandle(struct device *dev, const char *prop, int index)
+{
+	struct device_node *np;
+
+	if (!dev || !dev->of_node || !prop)
+		return NULL;
+
+	np = of_parse_phandle(dev->of_node, prop, index);
+	if (!np)
+		return NULL;
+	/* Static DT node pointer used strictly as an opaque identity key. */
+	of_node_put(np);
+	return np;
+}
+
+bool appledrm_subsys_of_has_prop(struct device *dev, const char *prop)
+{
+	if (!dev || !dev->of_node || !prop)
+		return false;
+	return of_property_read_bool(dev->of_node, prop);
+}
+
+int appledrm_subsys_of_read_u32_index(struct device *dev, const char *prop, u32 index, u32 *out)
+{
+	if (!dev || !dev->of_node || !prop || !out)
+		return -EINVAL;
+	return of_property_read_u32_index(dev->of_node, prop, index, out);
 }
 
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
@@ -403,6 +439,16 @@ struct phy *appledrm_subsys_phy_get(struct device *dev, const char *name)
 	return IS_ERR(phy) ? NULL : phy;
 }
 
+int appledrm_subsys_phy_get_required(struct device *dev, const char *name, struct phy **out)
+{
+	struct phy *phy = devm_phy_get(dev, name);
+
+	if (IS_ERR(phy))
+		return PTR_ERR(phy);
+	*out = phy;
+	return 0;
+}
+
 int appledrm_subsys_phy_power(struct phy *phy, bool on)
 {
 	if (!phy)
@@ -467,6 +513,17 @@ struct mux_control *appledrm_subsys_mux_get(struct device *dev, const char *name
 	struct mux_control *mux = devm_mux_control_get(dev, name);
 
 	return IS_ERR(mux) ? NULL : mux;
+}
+
+int appledrm_subsys_mux_get_required(struct device *dev, const char *name,
+				     struct mux_control **out)
+{
+	struct mux_control *mux = devm_mux_control_get(dev, name);
+
+	if (IS_ERR(mux))
+		return PTR_ERR(mux);
+	*out = mux;
+	return 0;
 }
 
 int appledrm_subsys_mux_select(struct mux_control *mux, u32 state)
@@ -556,26 +613,71 @@ int appledrm_subsys_gpio_request_irq(struct device *dev, struct gpio_desc *desc,
 struct appledrm_typec_ctx {
 	appledrm_typec_cb_t cb;
 	void *ctx;
+	spinlock_t lock;
+	struct work_struct work;
+	bool hpd;
+	bool irq;
+	u32 dp_max_lanes;
+	u32 seq;
 };
+
+static void appledrm_typec_work_fn(struct work_struct *work)
+{
+	struct appledrm_typec_ctx *tc =
+		container_of(work, struct appledrm_typec_ctx, work);
+	unsigned long flags;
+	bool hpd, irq;
+	u32 dp_max_lanes, seq;
+
+	for (;;) {
+		spin_lock_irqsave(&tc->lock, flags);
+		hpd = tc->hpd;
+		irq = tc->irq;
+		tc->irq = false;
+		dp_max_lanes = tc->dp_max_lanes;
+		seq = tc->seq;
+		spin_unlock_irqrestore(&tc->lock, flags);
+
+		if (tc->cb)
+			tc->cb(tc->ctx, hpd, irq, dp_max_lanes);
+
+		spin_lock_irqsave(&tc->lock, flags);
+		if (seq == tc->seq) {
+			spin_unlock_irqrestore(&tc->lock, flags);
+			break;
+		}
+		spin_unlock_irqrestore(&tc->lock, flags);
+	}
+}
 
 static int appledrm_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
 {
 	struct appledrm_typec_ctx *tc = typec_mux_get_drvdata(mux);
-	struct typec_displayport_data *dp = state->data;
+	const struct typec_displayport_data *dp = state->data;
+	unsigned long flags;
 	bool hpd = false;
 	bool irq = false;
-	u32 dp_mode = 0;
+	u32 dp_max_lanes = 0;
 
 	if (!tc || !tc->cb)
 		return 0;
 
-	if (state->alt && state->alt->svid == USB_TYPEC_DP_SID && dp) {
+	if (state->alt && state->alt->svid == USB_TYPEC_DP_SID && dp &&
+	    (state->mode == TYPEC_DP_STATE_C || state->mode == TYPEC_DP_STATE_D ||
+	     state->mode == TYPEC_DP_STATE_E)) {
 		hpd = !!(dp->status & DP_STATUS_HPD_STATE);
-		irq = !!(dp->status & DP_STATUS_IRQ_HPD);
-		dp_mode = state->mode;
+		irq = hpd && !!(dp->status & DP_STATUS_IRQ_HPD);
+		dp_max_lanes = (state->mode == TYPEC_DP_STATE_D) ? 2 : 4;
 	}
 
-	tc->cb(tc->ctx, hpd, irq, dp_mode);
+	spin_lock_irqsave(&tc->lock, flags);
+	tc->hpd = hpd;
+	tc->irq |= irq;
+	tc->dp_max_lanes = dp_max_lanes;
+	tc->seq++;
+	spin_unlock_irqrestore(&tc->lock, flags);
+
+	queue_work(system_dfl_wq, &tc->work);
 	return 0;
 }
 
@@ -595,6 +697,8 @@ struct typec_mux_dev *appledrm_subsys_typec_mux_register(struct device *dev,
 		return NULL;
 	tc->cb = cb;
 	tc->ctx = ctx;
+	spin_lock_init(&tc->lock);
+	INIT_WORK(&tc->work, appledrm_typec_work_fn);
 
 	desc.drvdata = tc;
 	desc.fwnode = dev_fwnode(dev);
@@ -606,8 +710,14 @@ struct typec_mux_dev *appledrm_subsys_typec_mux_register(struct device *dev,
 
 void appledrm_subsys_typec_mux_unregister(struct typec_mux_dev *mux)
 {
-	if (mux)
-		typec_mux_unregister(mux);
+	struct appledrm_typec_ctx *tc;
+
+	if (!mux)
+		return;
+	tc = typec_mux_get_drvdata(mux);
+	typec_mux_unregister(mux);
+	if (tc)
+		cancel_work_sync(&tc->work);
 }
 
 struct appledrm_bl_ctx {

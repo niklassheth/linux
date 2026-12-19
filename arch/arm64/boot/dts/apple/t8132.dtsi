@@ -769,7 +769,7 @@
 			power-domains = <&ps_disp_fe>, <&ps_disp_cpu>;
 			power-domain-names = "fe", "cpu";
 			apple,pmp-report = <&pmp_report_boot_f>;
-			apple,display-shared-pmgr = <&pmgr_display_shared 0 0>;
+			apple,display-shared-pmgr = <&pmgr_dcp 0xa0000 0 0>;
 			clocks = <&clk_disp0>;
 			/* The audio controller depends on this engine, not the
 			 * reverse: keep the graph link one-way for fw_devlink. */
@@ -816,7 +816,7 @@
 			power-domains = <&ps_dispext0_fe>, <&ps_dispext0_cpu>;
 			power-domain-names = "fe", "cpu";
 			apple,pmp-report = <&pmp_report_boot_10>;
-			apple,display-shared-pmgr = <&pmgr_display_shared 1 3>;
+			apple,display-shared-pmgr = <&pmgr_dcp 0xa0000 1 3>;
 			clocks = <&clk_dispext0>;
 			/* The audio controller depends on this engine, not the
 			 * reverse: keep the graph link one-way for fw_devlink. */
@@ -860,7 +860,7 @@
 			power-domains = <&ps_dispext1_fe>, <&ps_dispext1_cpu>;
 			power-domain-names = "fe", "cpu";
 			apple,pmp-report = <&pmp_report_dispext1>;
-			apple,display-shared-pmgr = <&pmgr_display_shared 2 4>;
+			apple,display-shared-pmgr = <&pmgr_dcp 0xa0000 2 4>;
 			clocks = <&clk_dispext1>;
 			/* The audio controller depends on this engine, not the
 			 * reverse: keep the graph link one-way for fw_devlink. */
@@ -915,11 +915,6 @@
 		pmgr_power_gates: syscon@380725000 {
 			compatible = "syscon";
 			reg = <0x3 0x80725000 0 0x1000>;
-		};
-
-		pmgr_display_shared: syscon@3828a0000 {
-			compatible = "syscon";
-			reg = <0x3 0x828a0000 0 0xd000>;
 		};
 
 		aic: interrupt-controller@381180000 {

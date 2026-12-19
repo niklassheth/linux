@@ -229,6 +229,23 @@ pub extern "C" fn appledrm_rs_crtc_enable(
     };
     let (color_id, boot_color_id) =
         select_color_mode(&eng.cfg.hdr_caps, color_slice, intent).unwrap_or((0, None));
+    if let Some(cm) = color_slice.iter().find(|c| c.id == color_id) {
+        pr_info!(
+            "appledrm: engine {} mode {}x{}@{}Hz timing={} color={} (enc={} depth={} eotf={} range={} col={} boot={:?})\n",
+            crtc_idx,
+            tm.h.active,
+            tm.v.active,
+            tm.vrefresh_hz(),
+            tm.id,
+            cm.id,
+            cm.pixel_encoding,
+            cm.depth,
+            cm.eotf,
+            cm.dynamic_range,
+            cm.colorimetry,
+            boot_color_id
+        );
+    }
 
     let sel = ModeSelection {
         timing_mode_id: tm.id,

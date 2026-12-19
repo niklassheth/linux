@@ -365,7 +365,8 @@ fn try_bind_kms() {
     // immediately invokes `connector_detect` / `get_modes` callbacks into Rust.
     // SAFETY: `parent_dev` is the bound `apple,display-subsystem` platform device.
     let handle = unsafe { shim::appledrm_kms_register(parent_dev, &topo) };
-    if !handle.is_null() && (handle as isize) > 0 {
+    // Linux `IS_ERR_OR_NULL`: error pointers occupy `[usize::MAX - 4095, usize::MAX]`.
+    if !handle.is_null() && (handle as usize) < (usize::MAX - 4095) {
         {
             let mut st = f.state.lock();
             st.kms_handle = handle;
@@ -375,6 +376,8 @@ fn try_bind_kms() {
             topo.nr_crtcs,
             topo.nr_ports
         );
+    } else {
+        pr_err!("appledrm: appledrm_kms_register failed: {:p}\n", handle);
     }
 
     for pid in initial_hpd_ports.iter() {

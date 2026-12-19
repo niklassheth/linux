@@ -141,9 +141,11 @@ impl MemTable {
         Err(EACCES)
     }
 
-    /// Reserves the lowest free [`MemDescId`] slot and stores `entry`.
+    /// Reserves the lowest free non-zero [`MemDescId`] slot (`1..MAX_MAPPINGS`)
+    /// and stores `entry`. Slot `0` is reserved because DCP firmware treats
+    /// `mem_desc_id == 0` as an allocation failure.
     pub fn insert(&mut self, entry: MemEntryKind) -> Result<MemDescId> {
-        for (i, slot) in self.slots.iter_mut().enumerate() {
+        for (i, slot) in self.slots.iter_mut().enumerate().skip(1) {
             if slot.is_none() {
                 *slot = Some(entry);
                 return Ok(MemDescId(i as u32));
@@ -152,9 +154,21 @@ impl MemTable {
         Err(ENOSPC)
     }
 
+    /// Updates whether a `DmaBuffer` slot is currently mapped in the PIODMA IOMMU.
+    pub fn set_piodma_mapped(&mut self, id: MemDescId, mapped: bool) {
+        if let Some(Some(MemEntryKind::DmaBuffer { piodma_mapped, .. })) =
+            self.slots.get_mut(id.0 as usize)
+        {
+            *piodma_mapped = mapped;
+        }
+    }
+
     /// Validates a firmware-supplied `buffer` ID for PIODMA mapping (`D201`).
     pub fn validate_piodma_map(&self, raw_id: u64) -> Result<(MemDescId, u64, u64)> {
         let idx = usize::try_from(raw_id).map_err(|_| EINVAL)?;
+        if idx == 0 {
+            return Err(EINVAL);
+        }
         let entry = self.slots.get(idx).and_then(|s| *s).ok_or(EINVAL)?;
         match entry {
             MemEntryKind::DmaBuffer {
@@ -167,6 +181,9 @@ impl MemTable {
     /// Validates a firmware-supplied `(buffer, dva)` pair for PIODMA unmap (`D202`).
     pub fn validate_piodma_unmap(&self, raw_id: u64, expected_dva: u64) -> Result<(MemDescId, u64)> {
         let idx = usize::try_from(raw_id).map_err(|_| EINVAL)?;
+        if idx == 0 {
+            return Err(EINVAL);
+        }
         let entry = self.slots.get(idx).and_then(|s| *s).ok_or(EINVAL)?;
         match entry {
             MemEntryKind::DmaBuffer {
@@ -185,6 +202,9 @@ impl MemTable {
     /// against out-of-range IDs and double-frees.
     pub fn release(&mut self, raw_id: u32) -> Result<MemEntryKind> {
         let idx = usize::try_from(raw_id).map_err(|_| EINVAL)?;
+        if idx == 0 {
+            return Err(EINVAL);
+        }
         let slot = self.slots.get_mut(idx).ok_or(EINVAL)?;
         slot.take().ok_or(ENOENT)
     }

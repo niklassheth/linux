@@ -20,6 +20,7 @@
 #include <linux/set_memory.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 
 #include <asm/cacheflush.h>
 #include <asm/tlbflush.h>
@@ -91,11 +92,20 @@ struct appledrm_connector {
 
 struct appledrm_kms_handle {
 	struct drm_device drm;
+	struct work_struct hpd_work;
 	u32 nr_crtcs;
 	u32 nr_ports;
 	struct appledrm_crtc crtcs[APPLEDRM_MAX_CRTCS];
 	struct appledrm_connector conns[APPLEDRM_MAX_PORTS];
 };
+
+static void appledrm_hpd_work_fn(struct work_struct *work)
+{
+	struct appledrm_kms_handle *kms =
+		container_of(work, struct appledrm_kms_handle, hpd_work);
+
+	drm_helper_hpd_irq_event(&kms->drm);
+}
 
 static inline struct appledrm_crtc *to_apple_crtc(struct drm_crtc *c)
 {
@@ -362,6 +372,22 @@ static const struct drm_crtc_helper_funcs appledrm_crtc_helper_funcs = {
 
 /* ---- Plane helpers ---- */
 
+static int appledrm_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *new_pstate = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *new_cstate;
+
+	if (!new_pstate->crtc)
+		return 0;
+
+	new_cstate = drm_atomic_get_new_crtc_state(state, new_pstate->crtc);
+	if (WARN_ON(!new_cstate))
+		return -EINVAL;
+
+	return drm_atomic_helper_check_plane_state(new_pstate, new_cstate,
+						   0, INT_MAX, true, true);
+}
+
 static void appledrm_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
 	/* Multi-plane submission happens atomically in crtc_atomic_flush. */
@@ -376,6 +402,7 @@ static const struct drm_plane_funcs appledrm_plane_funcs = {
 };
 
 static const struct drm_plane_helper_funcs appledrm_plane_helper_funcs = {
+	.atomic_check = appledrm_plane_atomic_check,
 	.atomic_update = appledrm_plane_atomic_update,
 };
 
@@ -446,6 +473,10 @@ static const struct drm_mode_config_funcs appledrm_mode_config_funcs = {
 	.fb_create = drm_gem_fb_create,
 	.atomic_check = drm_atomic_helper_check,
 	.atomic_commit = drm_atomic_helper_commit,
+};
+
+static const struct drm_mode_config_helper_funcs appledrm_mode_config_helper_funcs = {
+	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
 };
 
 #define APPLEDRM_DART_PAGE_SIZE 16384
@@ -625,6 +656,7 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 
 	kms->nr_crtcs = topo->nr_crtcs;
 	kms->nr_ports = topo->nr_ports;
+	INIT_WORK(&kms->hpd_work, appledrm_hpd_work_fn);
 
 	ret = drmm_mode_config_init(&kms->drm);
 	if (ret)
@@ -635,6 +667,7 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 	kms->drm.mode_config.max_width = 7680;
 	kms->drm.mode_config.max_height = 4320;
 	kms->drm.mode_config.funcs = &appledrm_mode_config_funcs;
+	kms->drm.mode_config.helper_private = &appledrm_mode_config_helper_funcs;
 	kms->drm.mode_config.async_page_flip = true;
 
 	for (i = 0; i < topo->nr_crtcs; i++) {
@@ -730,6 +763,7 @@ void appledrm_kms_unregister(struct appledrm_kms_handle *kms)
 		return;
 
 	drm_kms_helper_poll_fini(&kms->drm);
+	cancel_work_sync(&kms->hpd_work);
 	for (i = 0; i < kms->nr_crtcs; i++)
 		hrtimer_cancel(&kms->crtcs[i].idle_timer);
 	drm_dev_unregister(&kms->drm);
@@ -739,7 +773,7 @@ void appledrm_kms_unregister(struct appledrm_kms_handle *kms)
 void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms)
 {
 	if (kms)
-		drm_kms_helper_hotplug_event(&kms->drm);
+		schedule_work(&kms->hpd_work);
 }
 
 void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, u64 hw_ktime_ns)

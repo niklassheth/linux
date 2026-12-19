@@ -21,12 +21,14 @@
 #include <linux/mux/consumer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/phy/phy-dp.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/usb/typec_dp.h>
@@ -108,6 +110,7 @@ struct device *appledrm_subsys_get_piodma_dev(struct device *dev)
 {
 	struct device_node *np;
 	struct platform_device *pdev;
+	int ret;
 
 	if (!dev || !dev->of_node)
 		return NULL;
@@ -119,18 +122,38 @@ struct device *appledrm_subsys_get_piodma_dev(struct device *dev)
 		return NULL;
 
 	pdev = of_find_device_by_node(np);
+	if (!pdev) {
+		pdev = of_platform_device_create(np, NULL, dev);
+		if (!pdev) {
+			of_node_put(np);
+			return NULL;
+		}
+		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(42));
+		if (ret) {
+			of_platform_device_destroy(&pdev->dev, NULL);
+			of_node_put(np);
+			return NULL;
+		}
+		ret = of_dma_configure(&pdev->dev, np, true);
+		if (ret) {
+			of_platform_device_destroy(&pdev->dev, NULL);
+			of_node_put(np);
+			return NULL;
+		}
+	}
 	of_node_put(np);
-	return pdev ? &pdev->dev : NULL;
+	return &pdev->dev;
 }
 
 int appledrm_subsys_piodma_map(struct device *piodma_dev, struct device *dcp_dev,
-			       u64 dva, size_t size, u64 *iova_out)
+			       void *cpu_ptr, u64 dva, size_t size, u64 *iova_out)
 {
-	struct iommu_domain *dcp_dom, *pio_dom;
-	phys_addr_t paddr;
+	struct iommu_domain *pio_dom;
+	struct sg_table sgt;
+	ssize_t mapped;
 	int ret;
 
-	if (!iova_out || !size)
+	if (!iova_out || !size || !cpu_ptr)
 		return -EINVAL;
 
 	/* If no distinct PIODMA domain exists, the DART DVA is directly usable. */
@@ -139,20 +162,21 @@ int appledrm_subsys_piodma_map(struct device *piodma_dev, struct device *dcp_dev
 		return 0;
 	}
 
-	dcp_dom = iommu_get_domain_for_dev(dcp_dev);
 	pio_dom = iommu_get_domain_for_dev(piodma_dev);
-	if (!dcp_dom || !pio_dom || dcp_dom == pio_dom) {
+	if (!pio_dom || pio_dom == iommu_get_domain_for_dev(dcp_dev)) {
 		*iova_out = dva;
 		return 0;
 	}
 
-	paddr = iommu_iova_to_phys(dcp_dom, (dma_addr_t)dva);
-	if (!paddr)
-		return -EFAULT;
-
-	ret = iommu_map(pio_dom, dva, paddr, size, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	ret = dma_get_sgtable(dcp_dev, &sgt, cpu_ptr, (dma_addr_t)dva, size);
 	if (ret)
 		return ret;
+
+	mapped = iommu_map_sgtable(pio_dom, (unsigned long)dva, &sgt,
+				   IOMMU_READ | IOMMU_WRITE);
+	sg_free_table(&sgt);
+	if (mapped < 0 || (size_t)mapped != size)
+		return mapped < 0 ? (int)mapped : -EIO;
 
 	*iova_out = dva;
 	return 0;

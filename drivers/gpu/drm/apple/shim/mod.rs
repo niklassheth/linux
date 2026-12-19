@@ -124,6 +124,7 @@ extern "C" {
     pub fn appledrm_subsys_piodma_map(
         piodma_dev: *mut c_void,
         dcp_dev: *mut c_void,
+        cpu_ptr: *mut u8,
         dva: u64,
         size: usize,
         iova_out: *mut u64,

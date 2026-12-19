@@ -375,9 +375,19 @@ pub fn build_surface(
 
     // SAFETY: zeroed `DcpSurfaceWire` is valid for all primitive byte/int fields.
     let mut wire: DcpSurfaceWire = unsafe { core::mem::zeroed() };
+    // DCP lacks native XRGB8/XBGR8/XRGB2101010; premultiplied blending over
+    // opaque black background is the standard bottommost-plane workaround.
+    let force_premul = matches!(
+        desc.drm_format,
+        drm_fmt::XRGB8888 | drm_fmt::XBGR8888 | drm_fmt::XRGB2101010
+    );
     wire.is_tiled = if desc.modifier != DRM_FORMAT_MOD_LINEAR { 1 } else { 0 };
     wire.is_tearing_allowed = if desc.tearing_allowed { 1 } else { 0 };
-    wire.is_premultiplied = if info.has_alpha && desc.premultiplied { 1 } else { 0 };
+    wire.is_premultiplied = if force_premul || (info.has_alpha && desc.premultiplied) {
+        1
+    } else {
+        0
+    };
     wire.plane_cnt = info.plane_cnt;
     wire.plane_cnt2 = info.plane_cnt;
     wire.format = info.dcp_format;
@@ -404,35 +414,44 @@ pub fn build_surface(
             _ => DcpColorspace::Bt709 as u8,
         }
     } else {
-        DcpColorspace::BgSrgb as u8
+        DcpColorspace::Native as u8
     };
     wire.stride = desc.pitches[0];
-    wire.pix_size = info.pix_size;
+    wire.pix_size = 1;
     wire.pel_w = info.pel_w;
     wire.pel_h = info.pel_h;
-    wire.offset = desc.offsets[0];
+    wire.offset = 0;
     wire.width = desc.fb_width;
     wire.height = desc.fb_height;
-    wire.buf_size = desc.buf_size;
     wire.surface_id = surface_id;
+    wire.has_comp = 1;
+    wire.has_planes = 1;
+    wire.has_compr_info = 1;
     wire.unk_num = 1;
     wire.unk_denom = 1;
 
-    if info.plane_cnt > 1 {
-        wire.has_planes = 1;
-        for idx in 0..(info.plane_cnt as usize).min(3) {
-            let sub = if idx == 0 { 1 } else { 2 };
-            let pw = (desc.fb_width / sub).max(1);
-            let ph = (desc.fb_height / sub).max(1);
-            let stride = desc.pitches[idx];
-            wire.planes[idx].width = pw;
-            wire.planes[idx].height = ph;
-            wire.planes[idx].offset = desc.offsets[idx];
-            wire.planes[idx].stride = stride;
-            wire.planes[idx].size = stride.saturating_mul(ph);
-            wire.planes[idx].address_fmt = if wire.is_tiled != 0 { 5 } else { 0 };
-        }
+    let mut total_size = 0u32;
+    let base_off = desc.offsets[0];
+    for idx in 0..(info.plane_cnt as usize).min(3) {
+        let sub = if idx == 0 { 1 } else { 2 };
+        let pw = (desc.fb_width / sub).max(1);
+        let ph = (desc.fb_height / sub).max(1);
+        let stride = desc.pitches[idx];
+        let rel_off = desc.offsets[idx].saturating_sub(base_off);
+        let plane_sz = stride.saturating_mul(ph);
+        wire.planes[idx].width = pw;
+        wire.planes[idx].height = ph;
+        wire.planes[idx].base = rel_off;
+        wire.planes[idx].offset = rel_off;
+        wire.planes[idx].tile_w = 1;
+        wire.planes[idx].tile_h = 1;
+        wire.planes[idx].stride = stride;
+        wire.planes[idx].size = plane_sz;
+        wire.planes[idx].tile_size = 1;
+        wire.planes[idx].address_fmt = if wire.is_tiled != 0 { 5 } else { 0 };
+        total_size = total_size.saturating_add(plane_sz);
     }
+    wire.buf_size = if total_size > 0 { total_size } else { desc.buf_size };
 
     let mut out = SurfaceModern::default();
     // SAFETY: `DcpSurfaceWire` is packed and has exact size `DCP_SURFACE_BASE_SIZE` (509).

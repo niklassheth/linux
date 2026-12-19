@@ -32,7 +32,7 @@ use crate::hw::wire_common::{
     MapBufReq, MapBufRespV26, MapRegReqModern, MapRegRespModern, ObjPropIntReq, PropEndReq,
     ReadEdtDataReq, ReadEdtDataRespV26, RectWire, RtBandwidthCompact, RtBandwidthLegacy,
     SetDigitalOutModeReq, SetFrameSyncPropsReqV26, SetMatrixReq, SurfaceModern,
-    SwapCompleteIntentV26, SwapStartReqV26, UnmapPiodmaReqV26, SWAP_SURFACES,
+    SwapStartReqV26, UnmapPiodmaReqV26, SWAP_SURFACES,
 };
 use crate::iface::{ModeSelection, PowerTransition, Rect, RefreshIntervals};
 use crate::iomfb_rpc::{
@@ -55,8 +55,8 @@ pub trait IomfbHostOps: Send + Sync {
     fn dma_map_reg(&self, paddr: u64, size: usize) -> Result<u64>;
     /// Unmaps a previously mapped physical register window from `dcp_dart`.
     fn dma_unmap_reg(&self, dva: u64, size: usize);
-    /// Maps a DMA buffer (identified by `dva` and `size`) into the PIODMA IOMMU domain.
-    fn piodma_map(&self, dva: u64, size: usize) -> Result<u64>;
+    /// Maps a DMA buffer (identified by `cpu_ptr`, `dva`, and `size`) into the PIODMA IOMMU domain.
+    fn piodma_map(&self, cpu_ptr: *mut u8, dva: u64, size: usize) -> Result<u64>;
     /// Unmaps a buffer from the PIODMA IOMMU domain.
     fn piodma_unmap(&self, dva: u64, size: usize);
     /// Returns the display bandwidth scratch physical address (if configured in DT).
@@ -149,6 +149,7 @@ struct IomfbState {
     fw_initialized: bool,
     boot_1_seen: bool,
     surfaces_cleared: bool,
+    active_surface_mask: u32,
     connected: bool,
     backlight_enabled: bool,
     power_state: u64,
@@ -706,12 +707,24 @@ impl IomfbCore {
             }
         };
 
-        let first_swap = {
+        let mut new_surface_mask = 0u32;
+        if !sub.clear {
+            for i in 0..SWAP_SURFACES {
+                if sub.surfaces[i].is_some() {
+                    new_surface_mask |= 1u32 << i;
+                }
+            }
+        }
+        let (first_swap, prev_surface_mask, use_timestamps) = {
             let mut st = self.state.lock();
             let first = !st.surfaces_cleared;
+            let prev = st.active_surface_mask;
             st.surfaces_cleared = true;
-            first
+            st.active_surface_mask = new_surface_mask;
+            let vrr = st.active_mode.map_or(false, |m| m.mode_vrr);
+            (first, prev, vrr)
         };
+        let disabled_mask = prev_surface_mask & !new_surface_mask;
         const IOMFB_SET_BACKGROUND: u32 = 1 << 31;
 
         match self.cfg.iomfb_abi {
@@ -729,40 +742,53 @@ impl IomfbCore {
                 req.unk_u32_ptr_null = 1;
                 req.unk_u32_out_null = 1;
 
-                let mut swap_enabled = if first_swap {
+                let mut swap_enabled = disabled_mask;
+                if first_swap {
                     req.swap.bg_color = Le32::new(0xFF00_0000);
-                    IOMFB_SET_BACKGROUND | 0x7
-                } else {
-                    0u32
-                };
+                    swap_enabled |= IOMFB_SET_BACKGROUND | 0x7;
+                }
                 let mut any_surface = false;
                 for i in 0..SWAP_SURFACES {
-                    if let Some((surf, iova, src, dst)) = sub.surfaces[i] {
-                        any_surface = true;
-                        swap_enabled |= 1u32 << i;
-                        req.surf[i] = surf;
-                        req.surf_iova[i] = Le64::new(iova);
-                        req.surf_null[i] = 0;
-                        req.swap.surf_ids[i] = Le32::new((i as u32) + 1);
-                        req.swap.src_rect[i] = rect_to_wire(src);
-                        req.swap.dst_rect[i] = rect_to_wire(dst);
-                    } else {
-                        req.surf_null[i] = 1;
+                    if !sub.clear {
+                        if let Some((surf, iova, src, dst)) = sub.surfaces[i] {
+                            any_surface = true;
+                            swap_enabled |= 1u32 << i;
+                            req.surf[i] = surf;
+                            req.surf_iova[i] = Le64::new(iova);
+                            req.surf_null[i] = 0;
+                            req.swap.surf_ids[i] = Le32::new((i as u32) + 1);
+                            req.swap.src_rect[i] = rect_to_wire(src);
+                            req.swap.dst_rect[i] = rect_to_wire(dst);
+                            continue;
+                        }
                     }
+                    req.surf_null[i] = 1;
                 }
                 if !any_surface || sub.clear {
-                    swap_enabled |= IOMFB_SET_BACKGROUND;
+                    swap_enabled |= IOMFB_SET_BACKGROUND | 0x7;
                     req.swap.bg_color = Le32::new(0xFF00_0000);
                     req.clear = Le32::new(1);
+                } else if use_timestamps {
+                    req.swap.ts1 = Le64::new(120);
+                    req.swap.ts2 = Le64::new(120);
+                    req.swap.ts3 = Le64::new(120);
                 }
                 req.swap.swap_enabled = Le32::new(swap_enabled);
-                req.swap.presents_surface = 1;
+                req.swap.swap_completed = Le32::new(swap_enabled);
+                req.swap.presents_surface = if any_surface { 1 } else { 0 };
                 if let Some(nits) = sub.brightness_nits {
                     if self.cfg.backlight_model == BacklightModel::Binary64Nits {
                         req.swap.set_brightness(nits);
                     }
                 }
-                let _ = self.call::<m4::methods::SwapSubmit>(false, &req)?;
+                let resp = self.call::<m4::methods::SwapSubmit>(false, &req)?;
+                if resp.ret.get() != 0 {
+                    pr_warn!(
+                        "IOMFB swap_submit id={} returned {:#x}\n",
+                        swap_id,
+                        resp.ret.get()
+                    );
+                }
             }
             IomfbAbi::V27_3M5 => {
                 // Heap-allocate the 0x1e80-byte SwapSubmitReq to avoid kernel stack overflow.
@@ -778,34 +804,40 @@ impl IomfbCore {
                 req.unk_u32_ptr_null = 1;
                 req.unk_u32_out_null = 1;
 
-                let mut swap_enabled = if first_swap {
+                let mut swap_enabled = disabled_mask;
+                if first_swap {
                     req.swap.bg_color = Le32::new(0xFF00_0000);
-                    IOMFB_SET_BACKGROUND | 0x7
-                } else {
-                    0u32
-                };
+                    swap_enabled |= IOMFB_SET_BACKGROUND | 0x7;
+                }
                 let mut any_surface = false;
                 for i in 0..SWAP_SURFACES {
-                    if let Some((surf, iova, src, dst)) = sub.surfaces[i] {
-                        any_surface = true;
-                        swap_enabled |= 1u32 << i;
-                        req.surf[i] = surf;
-                        req.surf_iova[i] = Le64::new(iova);
-                        req.surf_null[i] = 0;
-                        req.swap.surf_ids[i] = Le32::new((i as u32) + 1);
-                        req.swap.src_rect[i] = rect_to_wire(src);
-                        req.swap.dst_rect[i] = rect_to_wire(dst);
-                    } else {
-                        req.surf_null[i] = 1;
+                    if !sub.clear {
+                        if let Some((surf, iova, src, dst)) = sub.surfaces[i] {
+                            any_surface = true;
+                            swap_enabled |= 1u32 << i;
+                            req.surf[i] = surf;
+                            req.surf_iova[i] = Le64::new(iova);
+                            req.surf_null[i] = 0;
+                            req.swap.surf_ids[i] = Le32::new((i as u32) + 1);
+                            req.swap.src_rect[i] = rect_to_wire(src);
+                            req.swap.dst_rect[i] = rect_to_wire(dst);
+                            continue;
+                        }
                     }
+                    req.surf_null[i] = 1;
                 }
                 if !any_surface || sub.clear {
-                    swap_enabled |= IOMFB_SET_BACKGROUND;
+                    swap_enabled |= IOMFB_SET_BACKGROUND | 0x7;
                     req.swap.bg_color = Le32::new(0xFF00_0000);
                     req.clear = Le32::new(1);
+                } else if use_timestamps {
+                    req.swap.ts1 = Le64::new(120);
+                    req.swap.ts2 = Le64::new(120);
+                    req.swap.ts3 = Le64::new(120);
                 }
                 req.swap.swap_enabled = Le32::new(swap_enabled);
-                req.swap.presents_surface = 1;
+                req.swap.swap_completed = Le32::new(swap_enabled);
+                req.swap.presents_surface = if any_surface { 1 } else { 0 };
                 if let Some(nits) = sub.brightness_nits {
                     match self.cfg.backlight_model {
                         BacklightModel::LinearNitsWithPlanes | BacklightModel::OledPanel => {
@@ -814,7 +846,14 @@ impl IomfbCore {
                         _ => {}
                     }
                 }
-                let _ = self.call::<m5::methods::SwapSubmit>(false, &req)?;
+                let resp = self.call::<m5::methods::SwapSubmit>(false, &req)?;
+                if resp.ret.get() != 0 {
+                    pr_warn!(
+                        "IOMFB M5 swap_submit id={} returned {:#x}\n",
+                        swap_id,
+                        resp.ret.get()
+                    );
+                }
             }
         }
         Ok(swap_id)
@@ -1006,11 +1045,24 @@ fn cb_read_edt_data_v26(
 fn cb_prop_start(
     host: &mut CbHost,
     _tag: u16,
-    _raw_in: &[u8],
-    _raw_out: &mut [u8],
+    raw_in: &[u8],
+    raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
+    let mut ok = 0u8;
     host.st().prop_buf.clear();
     host.st().prop_name_len = 0;
+    if raw_in.len() >= 4 {
+        let total_len = u32::from_le_bytes([raw_in[0], raw_in[1], raw_in[2], raw_in[3]]) as usize;
+        // Cap untrusted firmware property blobs at 4 MiB.
+        if total_len > 0 && total_len <= 4 * 1024 * 1024 {
+            if host.st().prop_buf.resize(total_len, 0, GFP_KERNEL).is_ok() {
+                ok = 1;
+            }
+        }
+    }
+    if let Some(b) = raw_out.first_mut() {
+        *b = ok;
+    }
     Ok(CallbackAction::AckNow)
 }
 
@@ -1018,24 +1070,35 @@ fn cb_prop_chunk(
     host: &mut CbHost,
     _tag: u16,
     raw_in: &[u8],
-    _raw_out: &mut [u8],
+    raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
     // `PropChunkReq`: data[0x1000], offset: Le32 @ 0x1000, length: Le32 @ 0x1004.
+    let mut ok = 0u8;
     if raw_in.len() >= 0x1008 {
+        let offset = u32::from_le_bytes([
+            raw_in[0x1000],
+            raw_in[0x1001],
+            raw_in[0x1002],
+            raw_in[0x1003],
+        ]) as usize;
         let raw_len = u32::from_le_bytes([
             raw_in[0x1004],
             raw_in[0x1005],
             raw_in[0x1006],
             raw_in[0x1007],
         ]) as usize;
-        let chunk_len = raw_len.min(0x1000);
-        // Cap untrusted firmware property blobs at 1 MiB.
-        if host.st().prop_buf.len().saturating_add(chunk_len) <= 1024 * 1024 {
-            let _ = host
-                .st()
-                .prop_buf
-                .extend_from_slice(&raw_in[..chunk_len], GFP_KERNEL);
+        if raw_len <= 0x1000 {
+            let st = host.st();
+            if let Some(end) = offset.checked_add(raw_len) {
+                if end <= st.prop_buf.len() {
+                    st.prop_buf[offset..end].copy_from_slice(&raw_in[..raw_len]);
+                    ok = 1;
+                }
+            }
         }
+    }
+    if let Some(b) = raw_out.first_mut() {
+        *b = ok;
     }
     Ok(CallbackAction::AckNow)
 }
@@ -1044,7 +1107,7 @@ fn cb_prop_end(
     host: &mut CbHost,
     _tag: u16,
     raw_in: &[u8],
-    _raw_out: &mut [u8],
+    raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
     let mut name_buf = [0u8; 64];
     let mut name_len = 0usize;
@@ -1054,27 +1117,57 @@ fn cb_prop_end(
         name_buf[..name_len].copy_from_slice(&req.key[..name_len]);
     }
     let name = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
+    let blob_len = host.st().prop_buf.len();
     match name {
-        "TimingElements" => {
-            if let Ok(modes) = parse_timing_elements(&host.st().prop_buf) {
-                pr_info!("IOMFB parsed {} timing modes from TimingElements\n", modes.len());
+        "TimingElements" => match parse_timing_elements(&host.st().prop_buf) {
+            Ok(modes) => {
+                pr_info!(
+                    "IOMFB parsed {} timing modes from TimingElements ({} B)\n",
+                    modes.len(),
+                    blob_len
+                );
                 host.st().timing_modes = modes;
             }
-        }
-        "ColorElements" => {
-            if let Ok(colors) = parse_color_elements(&host.st().prop_buf) {
+            Err(_) => {
+                pr_warn!("IOMFB failed to parse TimingElements ({} B)\n", blob_len);
+            }
+        },
+        "ColorElements" => match parse_color_elements(&host.st().prop_buf) {
+            Ok(colors) => {
+                pr_info!(
+                    "IOMFB parsed {} color modes from ColorElements ({} B)\n",
+                    colors.len(),
+                    blob_len
+                );
                 host.st().color_modes = colors;
             }
-        }
-        "DisplayAttributes" => {
-            if let Ok(attrs) = parse_display_attributes(&host.st().prop_buf) {
+            Err(_) => {
+                pr_warn!("IOMFB failed to parse ColorElements ({} B)\n", blob_len);
+            }
+        },
+        "DisplayAttributes" => match parse_display_attributes(&host.st().prop_buf) {
+            Ok(attrs) => {
+                pr_info!(
+                    "IOMFB parsed DisplayAttributes ({} B): {}x{}mm\n",
+                    blob_len,
+                    attrs.width_mm,
+                    attrs.height_mm
+                );
                 host.st().attrs = attrs;
             }
+            Err(_) => {
+                pr_warn!("IOMFB failed to parse DisplayAttributes ({} B)\n", blob_len);
+            }
+        },
+        _ => {
+            pr_info!("IOMFB prop_end '{}' ({} B)\n", name, blob_len);
         }
-        _ => {}
     }
     host.st().prop_buf.clear();
     host.st().prop_name_len = 0;
+    if let Some(b) = raw_out.first_mut() {
+        *b = 1;
+    }
     Ok(CallbackAction::AckNow)
 }
 
@@ -1191,8 +1284,9 @@ fn cb_release_mem_desc(
     host: &mut CbHost,
     _tag: u16,
     raw_in: &[u8],
-    _raw_out: &mut [u8],
+    raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
+    let mut ok = 0u8;
     if raw_in.len() >= 4 {
         let id = u32::from_le_bytes([raw_in[0], raw_in[1], raw_in[2], raw_in[3]]);
         if let Ok(entry) = host.st().mem.release(id) {
@@ -1214,7 +1308,11 @@ fn cb_release_mem_desc(
                     host.ops.dma_unmap_reg(dva, size as usize);
                 }
             }
+            ok = 1;
         }
+    }
+    if let Some(b) = raw_out.first_mut() {
+        *b = ok;
     }
     Ok(CallbackAction::AckNow)
 }
@@ -1229,7 +1327,12 @@ fn cb_map_piodma(
         &raw_in[..core::mem::size_of::<MapBufReq>().min(raw_in.len())],
     )?;
     let (id, dva, mapped_size) = host.st().mem.validate_piodma_map(req.buffer.get())?;
-    let iova = host.ops.piodma_map(dva, mapped_size as usize)?;
+    let cpu_ptr = host.st().dma_ptrs[id.0 as usize]
+        .as_ref()
+        .map(|r| r.cpu_ptr)
+        .ok_or(EINVAL)?;
+    let iova = host.ops.piodma_map(cpu_ptr, dva, mapped_size as usize)?;
+    host.st().mem.set_piodma_mapped(id, true);
     let resp = MapBufRespV26 {
         buffer: Le32::new(id.0),
         dva: Le64::new(iova),
@@ -1251,12 +1354,13 @@ fn cb_unmap_piodma_v26(
         let req = UnmapPiodmaReqV26::read_from_slice(
             &raw_in[..core::mem::size_of::<UnmapPiodmaReqV26>()],
         )?;
-        if let Ok((_id, mapped_size)) = host
+        if let Ok((id, mapped_size)) = host
             .st()
             .mem
             .validate_piodma_unmap(req.buffer.get(), req.dva.get())
         {
             host.ops.piodma_unmap(req.dva.get(), mapped_size as usize);
+            host.st().mem.set_piodma_mapped(id, false);
         }
     }
     Ok(CallbackAction::AckNow)
@@ -1376,20 +1480,13 @@ fn cb_swap_complete(
 }
 
 fn cb_swap_complete_intent(
-    host: &mut CbHost,
+    _host: &mut CbHost,
     _tag: u16,
-    raw_in: &[u8],
+    _raw_in: &[u8],
     _raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
-    if raw_in.len() >= core::mem::size_of::<SwapCompleteIntentV26>() {
-        let req = SwapCompleteIntentV26::read_from_slice(
-            &raw_in[..core::mem::size_of::<SwapCompleteIntentV26>()],
-        )?;
-        let swap_id = req.swap_id.get();
-        let hw_ts = host.ops.cntvct_ticks();
-        host.st().swaps.record_complete(swap_id, Some(hw_ts));
-        host.deferred_swap = Some((swap_id, hw_ts));
-    }
+    // Advisory intent callback only; actual hardware presentation completion
+    // arrives via `D590`/`D594` (`cb_swap_complete`) with the 24 MHz timestamp.
     Ok(CallbackAction::AckNow)
 }
 

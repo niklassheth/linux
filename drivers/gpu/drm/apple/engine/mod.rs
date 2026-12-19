@@ -245,11 +245,18 @@ impl IomfbHostOps for EngineTransportBridge {
         unsafe { shim::appledrm_subsys_dma_unmap_reg(self.dev_raw, dva, size) };
     }
 
-    fn piodma_map(&self, dva: u64, size: usize) -> Result<u64> {
+    fn piodma_map(&self, cpu_ptr: *mut u8, dva: u64, size: usize) -> Result<u64> {
         let mut iova = 0u64;
-        // SAFETY: `piodma_raw` (optional) and `dev_raw` are valid device pointers.
+        // SAFETY: `piodma_raw` (optional), `dev_raw`, and `cpu_ptr` are valid pointers.
         let ret = unsafe {
-            shim::appledrm_subsys_piodma_map(self.piodma_raw, self.dev_raw, dva, size, &mut iova)
+            shim::appledrm_subsys_piodma_map(
+                self.piodma_raw,
+                self.dev_raw,
+                cpu_ptr,
+                dva,
+                size,
+                &mut iova,
+            )
         };
         if ret < 0 {
             Err(Error::from_errno(ret))
@@ -500,8 +507,12 @@ impl DcpEngine {
         self.iomfb.set_mode(sel)
     }
 
-    /// Aborts swaps and powers off display output.
+    /// Aborts swaps, clears active scanout surfaces, and powers off display output.
     pub fn disable_output(&self) {
+        let _ = self.iomfb.submit_swap(&SwapSubmission {
+            clear: true,
+            ..Default::default()
+        });
         let _ = self.iomfb.abort_swaps();
         let _ = self.iomfb.set_power_state(false, PowerTransition::DisplayOff);
     }

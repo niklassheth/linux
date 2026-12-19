@@ -27,7 +27,7 @@ void appledrm_subsys_rtkit_unmap_iova(void *cpu_ptr);
 int appledrm_subsys_dma_map_reg(struct device *dev, u64 paddr, size_t size, u64 *dva_out);
 void appledrm_subsys_dma_unmap_reg(struct device *dev, u64 dva, size_t size);
 int appledrm_subsys_piodma_map(struct device *piodma_dev, struct device *dcp_dev,
-			       u64 dva, size_t size, u64 *iova_out);
+			       void *cpu_ptr, u64 dva, size_t size, u64 *iova_out);
 void appledrm_subsys_piodma_unmap(struct device *piodma_dev, u64 iova, size_t size);
 struct device *appledrm_subsys_get_piodma_dev(struct device *dev);
 

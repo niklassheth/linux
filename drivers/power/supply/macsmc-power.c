@@ -427,6 +427,22 @@ static s16 macsmc_swap_b0rm(struct macsmc_power *power, s16 b0rm)
 	return power->fw_ge_27 ? b0rm : (s16)swab16(b0rm);
 }
 
+static bool macsmc_battery_prop_is_informational(enum power_supply_property psp)
+{
+	switch (psp) {
+	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
+	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+	case POWER_SUPPLY_PROP_MANUFACTURE_YEAR:
+	case POWER_SUPPLY_PROP_MANUFACTURE_MONTH:
+	case POWER_SUPPLY_PROP_MANUFACTURE_DAY:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static int macsmc_battery_get_property(struct power_supply *psy,
 				       enum power_supply_property psp,
 				       union power_supply_propval *val)
@@ -593,6 +609,15 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 	default:
 		return -EINVAL;
 	}
+
+	/*
+	 * Not every SMC firmware implements these informational keys (T6050 on
+	 * macOS 27 fails BITV, for example). Report them as unavailable rather
+	 * than as I/O errors, which would abort every battery uevent and keep
+	 * udev from ever seeing the device.
+	 */
+	if (ret < 0 && ret != -ENODATA && macsmc_battery_prop_is_informational(psp))
+		ret = -ENODATA;
 
 	return ret;
 }

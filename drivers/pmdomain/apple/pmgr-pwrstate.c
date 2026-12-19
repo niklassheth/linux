@@ -192,7 +192,9 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 		if (ps->force_reset)
 			reg_pre |= APPLE_PMGR_PS_RESET;
 
-		regmap_write(ps->regmap, ps->offset, reg_pre);
+		ret = regmap_write(ps->regmap, ps->offset, reg_pre);
+		if (ret)
+			return ret;
 
 		ret = regmap_read_poll_timeout_atomic(
 			ps->regmap, ps->offset, cur,
@@ -202,7 +204,7 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 
 		if (ret < 0)
 			dev_err(ps->dev, "PS %s: Failed to set reset/disable bits (now: 0x%x)\n",
-				genpd->name, reg);
+				genpd->name, cur);
 	}
 
 	if (ps->gate_map && pstate == APPLE_PMGR_PS_PWRGATE) {
@@ -218,22 +220,35 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 		ret = apple_pmgr_gate_set(ps, false);
 		if (ret)
 			return ret;
-	} else if (ps->gate_map && pstate == APPLE_PMGR_PS_ACTIVE) {
-		/* Restore running policy before target-f/AUTO and before RUN. */
-		ret = apple_pmgr_gate_set(ps, true);
-		if (ret)
-			return ret;
 	}
 
 	reg &= ~(APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_PS_RESET |
 		 APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS | APPLE_PMGR_PS_TARGET);
 	reg |= FIELD_PREP(APPLE_PMGR_PS_TARGET, pstate);
-	if (ps->gate_map && pstate == APPLE_PMGR_PS_PWRGATE)
+	/*
+	 * Acknowledge sticky was-clock-gated / was-power-gated status bits
+	 * (write one to clear) together with the power-off target.
+	 */
+	if (pstate == APPLE_PMGR_PS_PWRGATE)
 		reg |= APPLE_PMGR_FLAGS;
 
 	dev_dbg(ps->dev, "PS %s: pwrstate = 0x%x: 0x%x\n", genpd->name, pstate, reg);
 
-	regmap_write(ps->regmap, ps->offset, reg);
+	ret = regmap_write(ps->regmap, ps->offset, reg);
+	if (ret)
+		return ret;
+	reg &= ~APPLE_PMGR_FLAGS;
+
+	/*
+	 * A domain behind a power-gate sequencer only reaches the active state
+	 * once its gate pair is released, so the target is requested first and
+	 * the gates are opened before waiting for the state.
+	 */
+	if (ps->gate_map && pstate == APPLE_PMGR_PS_ACTIVE) {
+		ret = apple_pmgr_gate_set(ps, true);
+		if (ret)
+			return ret;
+	}
 
 	if (ps->externally_clocked && pstate == APPLE_PMGR_PS_ACTIVE) {
 		/*
@@ -251,16 +266,20 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 			APPLE_PMGR_PS_SET_TIMEOUT);
 	}
 
-	if (ret < 0)
+	if (ret < 0) {
 		dev_err(ps->dev, "PS %s: Failed to reach power state 0x%x (now: 0x%x)\n",
-			genpd->name, pstate, reg);
+			genpd->name, pstate, cur);
+		return ret;
+	}
 
 	if (auto_enable) {
 		/* Not all devices implement this; this is a no-op where not implemented. */
 		reg |= APPLE_PMGR_AUTO_ENABLE;
-		regmap_write(ps->regmap, ps->offset, reg);
+		ret = regmap_write(ps->regmap, ps->offset, reg);
+		if (ret)
+			return ret;
 	}
-	if (!ret && pstate == APPLE_PMGR_PS_ACTIVE)
+	if (pstate == APPLE_PMGR_PS_ACTIVE)
 		ret = apple_pmgr_release_control(ps);
 
 	return ret;

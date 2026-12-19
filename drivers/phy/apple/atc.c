@@ -826,6 +826,7 @@ struct apple_atcphy {
 	bool swap_lanes;
 	bool pipehandler_up;
 	bool usb2_up;
+	bool usb2_device;
 	bool usb3_host_ready;
 	bool fixed_dp;
 	bool cio4_running;
@@ -2886,6 +2887,7 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
+		atcphy->usb2_device = false;
 		if (atcphy->hw->gen == ATCPHY_GENERATION_T6040)
 			mask32(atcphy->regs.usb2phy + USB2PHY_SIG,
 			       USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
@@ -2894,6 +2896,7 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 		set32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
 		break;
 	case PHY_MODE_USB_DEVICE:
+		atcphy->usb2_device = true;
 		if (atcphy->hw->gen == ATCPHY_GENERATION_T6040)
 			set32(atcphy->regs.usb2phy + USB2PHY_SIG,
 			      USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
@@ -3229,7 +3232,12 @@ static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsign
 	if (atcphy->fixed_usb3 || atcphy->hw->t8130 ||
 	    atcphy->hw->gen == ATCPHY_GENERATION_T6040) {
 		atcphy_usb2_power_on(atcphy);
-		set32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
+		/*
+		 * dwc3 selects the USB2 role before it releases this reset; keep a
+		 * device-mode selection instead of forcing the PHY back to host.
+		 */
+		if (!atcphy->usb2_device)
+			set32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
 	}
 
 	/* T8130 has a distinct USB bus/PIPE clock block, also needed for

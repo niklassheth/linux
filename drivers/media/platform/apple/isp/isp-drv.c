@@ -845,7 +845,56 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.setfile_factory_lsc = true,
 };
 
+/*
+ * M5 Pro (T6050) runs the H16 boot and command protocol of T6041/T8132.
+ * Values from the K114s ADT and an m1n1 hypervisor trace of macOS 26.2
+ * booting the ISP:
+ * - DSID bases: dart-isp0's DAPF grants the four MCC ranges at
+ *   0x22x0004000; the base uses the T6041 offset within such a range.
+ * - Bandwidth request: DAPF grants dart-isp0 the word at 0x286724000.
+ * - The clock request scratch is not identified, so PMP_CTRL_SET is not
+ *   sent (clock_scratch = 0), as on T8132.
+ * - Boot args: macOS passes a 0x10 at +0xd0, like T6041.
+ */
+static const u64 apple_isp_t6050_dsid_bases[4] = {
+	0x2220014000, 0x2222014000, 0x2224014000, 0x2226014000,
+};
+
+static const struct apple_isp_hw apple_isp_hw_t6050 = {
+	.gen = ISP_GEN_T6041,
+	.boot_mode = ISP_BOOT_T6041,
+	.dsid_count = ARRAY_SIZE(apple_isp_t6050_dsid_bases),
+	.dsid_clr_bases = apple_isp_t6050_dsid_bases,
+	.dsid_clr_range0 = 0x2fc,
+	.dsid_v2 = true,
+	.dsid_v2_fixed8 = true,
+	.clock_scratch = 0,
+	.clock_size = 8,
+	.bandwidth_scratch = 0x286724000,
+	.bandwidth_size = 8,
+	.coproc_ctrl = ISP_COPROC_CONTROL_H16,
+	.coproc_status = ISP_COPROC_STATUS_H16,
+	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
+	.mbox2_doorbell = ISP_MBOX2_IRQ_DOORBELL_H16,
+	.mbox2_ack = ISP_MBOX2_IRQ_ACK_H16,
+	.meta_size = ISP_META_SIZE_T6031,
+	.bootargs_v2 = true,
+	.bootargs_size = 0x180,
+	.bootargs_d0 = 0x10,
+	.ch_info_cmd_size = 0x190,
+	.cam_cfg_cmd_size = 0x120,
+	.imx958_id = ISP_SENSOR_0958,
+	.cmd_outsize_nonzero = true,
+	.mbox_clear_extra_irqs = true,
+	.trace_enable = true,
+	.start_rpc = true,
+	.scl1 = true,
+	.halt_cores = true,
+	.setfile_factory_lsc = true,
+};
+
 static const struct of_device_id apple_isp_of_match[] = {
+	{ .compatible = "apple,t6050-isp", .data = &apple_isp_hw_t6050 },
 	{ .compatible = "apple,t8142-isp", .data = &apple_isp_hw_t8142 },
 	{ .compatible = "apple,t8140-isp", .data = &apple_isp_hw_t8140 },
 	{ .compatible = "apple,t6040-isp", .data = &apple_isp_hw_t6040 },

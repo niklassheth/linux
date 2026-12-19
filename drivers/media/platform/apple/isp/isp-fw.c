@@ -355,6 +355,10 @@ static int isp_boot_stage1_t6041(struct apple_isp *isp)
 	u64 expected = (isp->fw.heap_top & ~0xffffffffULL) | 1;
 	phys_addr_t code = iommu_iova_to_phys(isp->domain, expected & ~1ULL);
 
+	/* Boot handshake writes this before touching the GPIO scratch registers. */
+	if (isp->boot_control)
+		writel(1, isp->boot_control + 0x80);
+
 	isp_zero_gpios(isp, false);
 	isp_gpio_write32(isp, ISP_GPIO_6, 0x1);
 

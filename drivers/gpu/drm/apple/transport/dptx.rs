@@ -166,7 +166,9 @@ impl DptxService {
             st.connected = false;
             st.link_configured = false;
         }
-        *self.attached_phy.lock() = None;
+        if let Some(phy) = self.attached_phy.lock().take() {
+            let _ = phy.deactivate();
+        }
     }
 
     /// Returns whether `dcpdptx-port-epic` unit 0 has been announced by firmware.

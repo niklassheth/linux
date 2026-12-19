@@ -509,6 +509,9 @@ impl DcpEngine {
 
     /// Aborts swaps, clears active scanout surfaces, and powers off display output.
     pub fn disable_output(&self) {
+        if !self.iomfb.is_powered_on() {
+            return;
+        }
         let _ = self.iomfb.submit_swap(&SwapSubmission {
             clear: true,
             ..Default::default()

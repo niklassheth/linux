@@ -275,8 +275,9 @@ pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, _dp_mode: u32) {
         }
     } else if let Some(old_route) = xbar.release_route(port_id) {
         if let Some(eng) = get_engine(old_route.engine) {
+            eng.disable_output();
             eng.detach_dptx_phy();
-            eng.retire_if_idle();
+            eng.iomfb.mark_disconnected();
         }
         let _ = port.sleep_phy();
     }

@@ -301,6 +301,23 @@ impl IomfbCore {
         self.connected_flag.load(Ordering::Acquire)
     }
 
+    /// Returns whether the display pipe is currently powered on (`power_state != 0`).
+    pub fn is_powered_on(&self) -> bool {
+        self.state.lock().power_state != 0
+    }
+
+    /// Marks the display sink disconnected and clears stale cached modes on
+    /// hotplug removal so the next plug populates a fresh mode catalog.
+    pub fn mark_disconnected(&self) {
+        self.connected_flag.store(false, Ordering::Release);
+        let mut st = self.state.lock();
+        st.connected = false;
+        st.active_mode = None;
+        st.active_surface_mask = 0;
+        st.timing_modes.clear();
+        st.color_modes.clear();
+    }
+
     /// Returns the most recent 24 MHz hardware swap completion timestamp.
     #[inline]
     pub fn last_hw_timestamp(&self) -> u64 {

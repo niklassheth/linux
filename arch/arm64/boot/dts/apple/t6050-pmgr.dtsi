@@ -514,6 +514,15 @@
 		apple,always-on;
 	};
 
+	ps_nub_spmi_a1: power-controller@68 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x68 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "nub_spmi_a1";
+		apple,always-on;
+	};
+
 	ps_nub_spmi_ahb: power-controller@118 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x118 4>;

@@ -1244,6 +1244,18 @@
 			power-domains = <&ps_nub_spmi_a0>;
 		};
 
+		nub_spmi_a1: spmi@28a1a8000 {
+			compatible = "apple,t6050-spmi", "apple,t8142-spmi";
+			reg = <0x2 0x8a1a8000 0x0 0x4000>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			#interrupt-cells = <2>;
+			interrupt-controller;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 763 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_nub_spmi_a1>;
+		};
+
 		nub_spmi0: spmi@28a014000 {
 			compatible = "apple,t6050-spmi", "apple,t8142-spmi";
 			reg = <0x2 0x8a014000 0x0 0x4000>;

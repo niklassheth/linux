@@ -395,6 +395,15 @@ impl DcpEngine {
         )
     }
 
+    /// Fetches the connected sink's raw EDID blob via `dcpav-service-epic`.
+    pub(crate) fn copy_edid(&self) -> Result<KVec<u8>> {
+        if !self.dpavserv.is_ready() {
+            return Err(ENODEV);
+        }
+        let ep = self.afk_endpoint(DPAVSERV_ENDPOINT).ok_or(ENODEV)?;
+        self.dpavserv.copy_edid(ep)
+    }
+
     /// Finds the AFK endpoint registered for `ep`.
     pub(crate) fn afk_endpoint(&self, ep: u8) -> Option<&Arc<AfkEndpoint>> {
         self.afk_eps.iter().find(|(num, _)| *num == ep).map(|(_, e)| e)

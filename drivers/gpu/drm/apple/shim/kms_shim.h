@@ -61,6 +61,7 @@ struct appledrm_kms_topology {
 
 /* Rust callbacks invoked by kms_shim.c */
 extern bool appledrm_rs_connector_detect(u32 port_id);
+extern int appledrm_rs_connector_get_edid(u32 port_id, u8 *out_buf, size_t max_len);
 extern int appledrm_rs_connector_get_modes(u32 port_id,
 					   struct appledrm_kms_mode_desc *out_modes,
 					   u32 max_modes);

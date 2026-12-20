@@ -14,11 +14,17 @@ use kernel::prelude::*;
 use crate::common::av::AudioCmdTable;
 use crate::transport::afk::{AfkEndpoint, AfkEndpointHandler, AnnouncedService};
 
-/// Handler for `DPAVSERV_ENDPOINT` (`0x24`): sink EDID retrieval.
+/// Handler for `DPAVSERV_ENDPOINT` (`0x28`): sink EDID retrieval.
 pub(crate) struct DpavServHandler {
     /// Channel ID of active `dcpav-service-epic` instance (`0` if detached).
     pub(crate) channel: AtomicU32,
 }
+
+const EDID_LEADING_DATA_SIZE: usize = 8;
+const EDID_BLOCK_SIZE: usize = 128;
+const EDID_EXT_BLOCK_COUNT_OFFSET: usize = 0x7e;
+const EDID_COMPACT_MAX_SIZE: usize = 2048;
+const DPAVSERV_EDID_HDR_SIZE: usize = 48;
 
 impl DpavServHandler {
     /// Creates a new `dpavserv` handler.
@@ -33,11 +39,67 @@ impl DpavServHandler {
     pub(crate) fn is_ready(&self) -> bool {
         self.channel.load(Ordering::Acquire) != 0
     }
+
+    /// Fetches the connected sink's raw EDID blob from firmware via
+    /// `dcpav-service-epic` group 1 command 7 (`copy_edid`).
+    pub(crate) fn copy_edid(&self, ep: &AfkEndpoint) -> Result<KVec<u8>> {
+        let ch = self.channel.load(Ordering::Acquire);
+        if ch == 0 {
+            return Err(ENODEV);
+        }
+
+        // 2 KiB cap fits comfortably inside compact EPIC TX rings while
+        // supporting up to 15 EDID extension blocks.
+        let edid_buf_size = EDID_LEADING_DATA_SIZE + EDID_COMPACT_MAX_SIZE;
+        let mut cmd = [0u8; DPAVSERV_EDID_HDR_SIZE];
+        cmd[0..8].copy_from_slice(&(edid_buf_size as u64).to_le_bytes());
+
+        let resp = ep.send_service_call_padded(
+            ch,
+            1,
+            7,
+            &cmd,
+            edid_buf_size,
+            DPAVSERV_EDID_HDR_SIZE + edid_buf_size,
+            0,
+        )?;
+        if resp.len() < DPAVSERV_EDID_HDR_SIZE + EDID_LEADING_DATA_SIZE + EDID_BLOCK_SIZE {
+            return Err(EIO);
+        }
+
+        let resp_max = u64::from_le_bytes([
+            resp[0], resp[1], resp[2], resp[3], resp[4], resp[5], resp[6], resp[7],
+        ]) as usize;
+        if resp_max != edid_buf_size {
+            return Err(EIO);
+        }
+
+        let used_size = u64::from_le_bytes([
+            resp[32], resp[33], resp[34], resp[35], resp[36], resp[37], resp[38], resp[39],
+        ]) as usize;
+        if used_size > edid_buf_size
+            || used_size < EDID_LEADING_DATA_SIZE + EDID_BLOCK_SIZE
+            || DPAVSERV_EDID_HDR_SIZE + used_size > resp.len()
+        {
+            return Err(EIO);
+        }
+
+        let edid_slice =
+            &resp[DPAVSERV_EDID_HDR_SIZE + EDID_LEADING_DATA_SIZE..DPAVSERV_EDID_HDR_SIZE + used_size];
+        let num_ext = edid_slice[EDID_EXT_BLOCK_COUNT_OFFSET] as usize;
+        if (1 + num_ext) * EDID_BLOCK_SIZE != edid_slice.len() {
+            return Err(EIO);
+        }
+
+        let mut out = KVec::with_capacity(edid_slice.len(), GFP_KERNEL)?;
+        out.extend_from_slice(edid_slice, GFP_KERNEL)?;
+        Ok(out)
+    }
 }
 
 impl AfkEndpointHandler for DpavServHandler {
     fn on_announce(&self, svc: &AnnouncedService) -> bool {
-        if svc.name_str() == "dcpav-service-epic" {
+        if svc.unit == 0 && svc.name_str() == "dcpav-service-epic" {
             self.channel.store(svc.channel, Ordering::Release);
             true
         } else {

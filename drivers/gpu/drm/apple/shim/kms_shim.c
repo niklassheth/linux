@@ -101,6 +101,7 @@ struct appledrm_crtc {
 struct appledrm_connector {
 	struct drm_connector base;
 	struct drm_encoder encoder;
+	const struct drm_edid *drm_edid;
 	u32 port_id;
 	u32 width_mm;
 	u32 height_mm;
@@ -580,8 +581,15 @@ static enum drm_connector_status appledrm_conn_detect(struct drm_connector *conn
 {
 	struct appledrm_connector *ac = to_apple_conn(conn);
 
-	return appledrm_rs_connector_detect(ac->port_id) ? connector_status_connected
-							 : connector_status_disconnected;
+	if (appledrm_rs_connector_detect(ac->port_id))
+		return connector_status_connected;
+
+	if (ac->drm_edid) {
+		drm_edid_free(ac->drm_edid);
+		ac->drm_edid = NULL;
+		drm_edid_connector_update(conn, NULL);
+	}
+	return connector_status_disconnected;
 }
 
 static int appledrm_conn_get_modes(struct drm_connector *conn)
@@ -589,6 +597,20 @@ static int appledrm_conn_get_modes(struct drm_connector *conn)
 	struct appledrm_connector *ac = to_apple_conn(conn);
 	struct appledrm_kms_mode_desc *descs;
 	int count, i, added = 0;
+
+	if (!ac->drm_edid) {
+		u8 *edid_buf = kzalloc(2048, GFP_KERNEL);
+
+		if (edid_buf) {
+			int edid_len = appledrm_rs_connector_get_edid(ac->port_id, edid_buf, 2048);
+
+			if (edid_len > 0)
+				ac->drm_edid = drm_edid_alloc(edid_buf, edid_len);
+			kfree(edid_buf);
+		}
+	}
+	if (ac->drm_edid)
+		drm_edid_connector_update(conn, ac->drm_edid);
 
 	descs = kcalloc(64, sizeof(*descs), GFP_KERNEL);
 	if (!descs)
@@ -1033,6 +1055,10 @@ void appledrm_kms_unregister(struct appledrm_kms_handle *kms)
 	drm_atomic_helper_shutdown(&kms->drm);
 	for (i = 0; i < kms->nr_crtcs; i++)
 		hrtimer_cancel(&kms->crtcs[i].idle_timer);
+	for (i = 0; i < kms->nr_ports; i++) {
+		drm_edid_free(kms->conns[i].drm_edid);
+		kms->conns[i].drm_edid = NULL;
+	}
 	if (kms->scanout_pool_attached) {
 		of_reserved_mem_device_release(kms->drm.dev);
 		kms->scanout_pool_attached = false;

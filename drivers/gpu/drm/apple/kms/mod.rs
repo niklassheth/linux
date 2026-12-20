@@ -93,6 +93,33 @@ extern "C" fn appledrm_rs_connector_detect(port_id: u32) -> bool {
     false
 }
 
+/// Connector EDID fetch hook called by `shim/kms_shim.c`.
+/// Returns number of EDID bytes copied into `out_buf`, or a negative errno.
+#[no_mangle]
+unsafe extern "C" fn appledrm_rs_connector_get_edid(
+    port_id: u32,
+    out_buf: *mut u8,
+    max_len: usize,
+) -> c_int {
+    if out_buf.is_null() || max_len == 0 {
+        return EINVAL.to_errno();
+    }
+    let Some(eng) = coordinator::engine_for_port(PortId(port_id)) else {
+        return ENODEV.to_errno();
+    };
+    let edid = match eng.copy_edid() {
+        Ok(b) => b,
+        Err(e) => return e.to_errno(),
+    };
+    if edid.len() > max_len {
+        return EMSGSIZE.to_errno();
+    }
+    // SAFETY: caller provides a writable buffer of `max_len >= edid.len()` bytes.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out_buf, edid.len()) };
+    dst.copy_from_slice(&edid);
+    edid.len() as c_int
+}
+
 /// Connector `get_modes` hook called by `shim/kms_shim.c`.
 #[no_mangle]
 unsafe extern "C" fn appledrm_rs_connector_get_modes(

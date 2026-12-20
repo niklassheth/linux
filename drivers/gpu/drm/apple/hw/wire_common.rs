@@ -523,6 +523,10 @@ pub(crate) struct SwapCompleteV26 {
 }
 const _: () = assert!(size_of::<SwapCompleteV26>() == 0x730);
 const _: () = assert!(offset_of!(SwapCompleteV26, timestamps) == 0x27);
+/// Byte offset of `SwapCompleteV26::timestamps[2]` (24 MHz presentation clock).
+pub(crate) const SWAP_COMPLETE_V26_TS2_OFFSET: usize =
+    offset_of!(SwapCompleteV26, timestamps) + 2 * size_of::<Le64>();
+const _: () = assert!(SWAP_COMPLETE_V26_TS2_OFFSET == 0x37);
 unsafe impl WireRead for SwapCompleteV26 {}
 
 /// 26.6 `A406` `swap_start` request (0x10 bytes).

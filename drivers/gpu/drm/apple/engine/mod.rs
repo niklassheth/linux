@@ -111,6 +111,7 @@ impl rtkit::Operations for DcpRtkitOps {
         pr_err!("engine {} ({}) RTKit crashed!\n", data.id.0, data.cfg.name);
         data.lifecycle.lock().mark_crashed();
         data.iomfb.mark_crashed();
+        coordinator::notify_engine_crashed(data.id);
     }
 
     fn recv_message(data: ArcBorrow<'_, DcpEngine>, endpoint: u8, message: u64) {
@@ -302,7 +303,7 @@ impl EngineTransportBridge {
     }
 
     pub(crate) fn cntvct_ticks(&self) -> u64 {
-        // SAFETY: reads ARM64 CNTVCT_EL0 arch counter.
+        // SAFETY: reads Apple's 24 MHz DCP firmware clock (`S3_4_C15_C10_6`).
         unsafe { shim::appledrm_subsys_cntvct() }
     }
 

@@ -5,10 +5,10 @@
  * Razor-thin C DRM KMS shell for the Rust-owned Apple DCP driver.
  *
  * All hardware policy, routing, modesetting, plane surface construction,
- * color pipeline math, and 24 MHz hardware-timestamp vblank tracking live in
- * Rust (`kms/`, `coordinator/`, `engine/`). This file only registers DRM
- * objects, handles AMCC-safe GEM DMA scanout buffers, and forwards atomic
- * hooks to `appledrm_rs_*`.
+ * color pipeline math, and 24 MHz firmware clock conversion live in Rust
+ * (`kms/`, `coordinator/`, `engine/`). This file registers DRM objects,
+ * handles AMCC-safe GEM DMA scanout buffers, runs the per-CRTC phase-locked
+ * vblank grid + hrtimer, and forwards atomic hooks to `appledrm_rs_*`.
  */
 
 #include <linux/aperture.h>
@@ -16,6 +16,9 @@
 #include <linux/dma-direct.h>
 #include <linux/dma-mapping.h>
 #include <linux/hrtimer.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
+#include <linux/minmax.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
@@ -84,18 +87,25 @@ struct appledrm_crtc {
 	 * that raced with the submission.
 	 */
 	struct drm_pending_vblank_event *pending_event;
+	bool pending_event_vblank_ref;
 	u32 pending_swap_id;
 	u32 completed_swap_id;
 	bool pending_swap_valid;
 	bool completed_swap_valid;
-	/* Lightweight idle-vblank fallback timer ONLY active while userspace holds vblank_get */
-	struct hrtimer idle_timer;
-	ktime_t period_ns;
-	ktime_t last_hw_vblank_ts;
-	ktime_t last_reported_vblank_ts;
-	bool hw_ts_fresh;
-	bool vblank_enabled;
 	bool swap_in_flight;
+
+	/* Phase-locked vblank grid modelled from hardware swap completions. */
+	spinlock_t vblank_lock;
+	struct hrtimer vblank_timer;
+	bool vblank_enabled;
+	bool vblank_synced;
+	bool vblank_period_locked;
+	ktime_t vblank_base;
+	u64 vblank_period;
+	ktime_t vblank_ref;
+	u64 vblank_ref_frames;
+	s64 vblank_offset;
+	ktime_t vblank_last_ts;
 };
 
 struct appledrm_connector {
@@ -218,52 +228,149 @@ static u32 collect_planes(struct drm_crtc *crtc, struct drm_atomic_commit *state
 	return count;
 }
 
-/* ---- Idle vblank fallback timer (ONLY runs when userspace holds vblank_get) ---- */
+/*
+ * Phase-locked vblank timing for DCP.
+ *
+ * DCP raises no AP-visible vblank interrupt, but completes each swap on the
+ * frame boundary and (with A035/A033 presentation notifications enabled)
+ * reports its 24 MHz hardware presentation timestamp in D590/D594
+ * timestamps[2]. The frame grid is modelled from those completions and an
+ * absolute hrtimer delivers vblanks between swaps. Reported timestamps are
+ * offset so drm_crtc_next_vblank_start() lands on or before DCP's ~2.4 ms
+ * swap submission deadline for the next frame.
+ */
 
-static enum hrtimer_restart appledrm_idle_vblank_fn(struct hrtimer *timer)
+/* How long before presentation a swap must reach DCP to make the frame. */
+#define DCP_SWAP_LEAD_NS (2400 * NSEC_PER_USEC)
+
+/* Completions at most this far off the grid adjust it; larger jumps resync. */
+#define DCP_SYNC_WINDOW(period) ((period) / 4)
+
+/* Initial and steady-state windows (in frames) for measuring frame period. */
+#define DCP_PERIOD_FAST_FRAMES 60
+#define DCP_PERIOD_FRAMES 600
+
+/* Off by more than 0.5% from the mode's nominal period, reject measurement. */
+#define DCP_PERIOD_TOLERANCE(period) ((period) / 200)
+
+static s64 irq_snap_margin(u64 period)
 {
-	struct appledrm_crtc *ac = container_of(timer, struct appledrm_crtc, idle_timer);
+	return min_t(u64, period / 8, 500 * NSEC_PER_USEC);
+}
+
+static u64 mode_period(struct appledrm_crtc *ac)
+{
+	return drm_crtc_vblank_crtc(&ac->base)->framedur_ns;
+}
+
+/* Presentation timestamp minus the reported vblank timestamp of its frame. */
+static s64 completion_offset(struct appledrm_crtc *ac)
+{
+	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(&ac->base);
+	const struct drm_display_mode *mode = &vblank->hwmode;
+	s64 max_offset;
+	u64 blank;
+
+	if (!vblank->framedur_ns)
+		return 0;
+
+	max_offset = vblank->framedur_ns / 3;
+	if (!mode->crtc_vtotal)
+		return min_t(s64, DCP_SWAP_LEAD_NS, max_offset);
+
+	blank = div_u64((u64)vblank->framedur_ns *
+				(mode->crtc_vtotal - mode->crtc_vblank_start),
+			mode->crtc_vtotal);
+	return clamp_t(s64, (s64)DCP_SWAP_LEAD_NS - (s64)blank, 0, max_offset);
+}
+
+/* Largest grid point at or before @t. */
+static ktime_t grid_floor(struct appledrm_crtc *ac, ktime_t t)
+{
+	s64 period = ac->vblank_period;
+	s64 since = ktime_to_ns(ktime_sub(t, ac->vblank_base));
+	s64 n = div64_s64(since, period);
+
+	if (since < 0 && n * period != since)
+		n--;
+	return ktime_add_ns(ac->vblank_base, n * period);
+}
+
+/* Grid point nearest to @t. */
+static ktime_t grid_nearest(struct appledrm_crtc *ac, ktime_t t)
+{
+	return grid_floor(ac, ktime_add_ns(t, ac->vblank_period / 2));
+}
+
+static void reset_grid(struct appledrm_crtc *ac, ktime_t base)
+{
+	ac->vblank_base = base;
+	ac->vblank_ref = base;
+	ac->vblank_ref_frames = 0;
+	ac->vblank_period_locked = false;
+}
+
+static enum hrtimer_restart appledrm_vblank_timer_fn(struct hrtimer *timer)
+{
+	struct appledrm_crtc *ac = container_of(timer, struct appledrm_crtc, vblank_timer);
 	unsigned long flags;
-	bool keep_running = false;
-	bool fire_vblank = false;
+	ktime_t now, next;
 
-	spin_lock_irqsave(&ac->event_lock, flags);
-	if (ac->vblank_enabled) {
-		keep_running = true;
-		if (!ac->swap_in_flight) {
-			ktime_t now = ktime_get();
-			ktime_t min_gap = ktime_set(0, ktime_to_ns(ac->period_ns) / 2);
-
-			if (!ac->last_reported_vblank_ts ||
-			    ktime_after(now, ktime_add(ac->last_reported_vblank_ts, min_gap))) {
-				ac->hw_ts_fresh = false;
-				fire_vblank = true;
-			}
-		}
+	spin_lock_irqsave(&ac->vblank_lock, flags);
+	if (!ac->vblank_enabled || !ac->vblank_period) {
+		spin_unlock_irqrestore(&ac->vblank_lock, flags);
+		return HRTIMER_NORESTART;
 	}
-	spin_unlock_irqrestore(&ac->event_lock, flags);
+	now = ktime_add_ns(ktime_get(), irq_snap_margin(ac->vblank_period));
+	next = ktime_add_ns(grid_floor(ac, now), ac->vblank_period);
+	hrtimer_set_expires(timer, next);
+	spin_unlock_irqrestore(&ac->vblank_lock, flags);
 
-	if (fire_vblank)
-		drm_crtc_handle_vblank(&ac->base);
+	drm_crtc_handle_vblank(&ac->base);
+	return HRTIMER_RESTART;
+}
 
-	if (keep_running) {
-		hrtimer_forward_now(timer, ac->period_ns);
-		return HRTIMER_RESTART;
+/* Reset the grid and monotonic guard for a new mode. */
+static void appledrm_vblank_reset(struct appledrm_crtc *ac)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ac->vblank_lock, flags);
+	ac->vblank_synced = false;
+	ac->vblank_last_ts = 0;
+	ac->vblank_period = mode_period(ac);
+	ac->vblank_offset = completion_offset(ac);
+	reset_grid(ac, ktime_get());
+	if (ac->vblank_enabled && ac->vblank_period) {
+		ktime_t next = ktime_add_ns(grid_floor(ac, ktime_get()),
+					    ac->vblank_period);
+		hrtimer_start(&ac->vblank_timer, next, HRTIMER_MODE_ABS);
 	}
-	return HRTIMER_NORESTART;
+	spin_unlock_irqrestore(&ac->vblank_lock, flags);
 }
 
 static int appledrm_crtc_enable_vblank(struct drm_crtc *crtc)
 {
 	struct appledrm_crtc *ac = to_apple_crtc(crtc);
 	unsigned long flags;
+	ktime_t next;
 
-	spin_lock_irqsave(&ac->event_lock, flags);
+	spin_lock_irqsave(&ac->vblank_lock, flags);
+	if (!ac->vblank_period) {
+		ac->vblank_period = mode_period(ac);
+		ac->vblank_offset = completion_offset(ac);
+		ac->vblank_last_ts = 0;
+		reset_grid(ac, ktime_get());
+	}
+	if (!ac->vblank_period) {
+		spin_unlock_irqrestore(&ac->vblank_lock, flags);
+		return -EINVAL;
+	}
 	ac->vblank_enabled = true;
-	if (!ac->period_ns)
-		ac->period_ns = ns_to_ktime(16666667ULL);
-	hrtimer_start(&ac->idle_timer, ac->period_ns, HRTIMER_MODE_REL);
-	spin_unlock_irqrestore(&ac->event_lock, flags);
+	next = ktime_add_ns(grid_floor(ac, ktime_get()), ac->vblank_period);
+	hrtimer_start(&ac->vblank_timer, next, HRTIMER_MODE_ABS);
+	spin_unlock_irqrestore(&ac->vblank_lock, flags);
+
 	return 0;
 }
 
@@ -272,29 +379,177 @@ static void appledrm_crtc_disable_vblank(struct drm_crtc *crtc)
 	struct appledrm_crtc *ac = to_apple_crtc(crtc);
 	unsigned long flags;
 
-	spin_lock_irqsave(&ac->event_lock, flags);
-	ac->vblank_enabled = false;
-	spin_unlock_irqrestore(&ac->event_lock, flags);
 	/*
 	 * Called under the DRM vblank spinlocks, which the timer callback
 	 * takes in drm_crtc_handle_vblank(): waiting for a running callback
 	 * here would deadlock. A callback that is running sees vblank_enabled
 	 * cleared and does not rearm.
 	 */
-	hrtimer_try_to_cancel(&ac->idle_timer);
+	spin_lock_irqsave(&ac->vblank_lock, flags);
+	ac->vblank_enabled = false;
+	hrtimer_try_to_cancel(&ac->vblank_timer);
+	spin_unlock_irqrestore(&ac->vblank_lock, flags);
 }
 
-/* Sends @ev, if any. Must not be called with ac->event_lock held. */
+static bool appledrm_get_vblank_timestamp(struct drm_crtc *crtc, int *max_error,
+					  ktime_t *vblank_time, bool in_vblank_irq)
+{
+	struct appledrm_crtc *ac = to_apple_crtc(crtc);
+	unsigned long flags;
+	ktime_t now, ts;
+	bool ok;
+
+	spin_lock_irqsave(&ac->vblank_lock, flags);
+	ok = ac->vblank_period != 0;
+	if (ok) {
+		now = ktime_get();
+		if (in_vblank_irq)
+			now = ktime_add_ns(now, irq_snap_margin(ac->vblank_period));
+		ts = grid_floor(ac, now);
+		/*
+		 * drm_update_vblank_count() computes an unsigned diff against
+		 * vblank->time, so never let a grid adjustment move the
+		 * reported timestamp backwards.
+		 */
+		if (ac->vblank_last_ts && ktime_before(ts, ac->vblank_last_ts))
+			ts = ac->vblank_last_ts;
+		else
+			ac->vblank_last_ts = ts;
+		*vblank_time = ts;
+	}
+	spin_unlock_irqrestore(&ac->vblank_lock, flags);
+
+	return ok;
+}
+
+/* Fit the grid to a swap completion with presentation time @present. */
+static void appledrm_vblank_completion(struct appledrm_crtc *ac, ktime_t present,
+				       bool from_hw_ts)
+{
+	ktime_t seen, expected;
+	unsigned long flags;
+	s64 error, frames;
+	u64 period, window;
+
+	spin_lock_irqsave(&ac->vblank_lock, flags);
+	period = ac->vblank_period;
+	if (!period) {
+		spin_unlock_irqrestore(&ac->vblank_lock, flags);
+		return;
+	}
+
+	seen = ktime_sub_ns(present, ac->vblank_offset);
+	expected = grid_nearest(ac, seen);
+	error = ktime_to_ns(ktime_sub(seen, expected));
+
+	if (!ac->vblank_synced || abs(error) > (s64)DCP_SYNC_WINDOW(period)) {
+		ac->vblank_synced = true;
+		reset_grid(ac, seen);
+		if (ac->vblank_enabled) {
+			ktime_t next = ktime_add_ns(grid_floor(ac, ktime_get()),
+						    ac->vblank_period);
+			hrtimer_start(&ac->vblank_timer, next, HRTIMER_MODE_ABS);
+		}
+		goto out;
+	}
+
+	frames = div64_s64(ktime_to_ns(ktime_sub(expected, ac->vblank_base)) +
+				   (s64)(period / 2),
+			   period);
+	if (from_hw_ts) {
+		/*
+		 * Hardware presentation timestamps have sub-microsecond jitter
+		 * and no asymmetric late RTKit delivery tail.
+		 */
+		ac->vblank_base = ktime_add_ns(expected, error / 4);
+	} else {
+		/*
+		 * AP arrival timestamps can be late but never early, so trust
+		 * early samples immediately and damp late ones.
+		 */
+		ac->vblank_base = ktime_add_ns(expected,
+					       error < 0 ? error : error / 16);
+	}
+
+	if (frames > 0)
+		ac->vblank_ref_frames += frames;
+
+	window = (from_hw_ts && !ac->vblank_period_locked) ?
+		 DCP_PERIOD_FAST_FRAMES : DCP_PERIOD_FRAMES;
+	if (ac->vblank_ref_frames >= window) {
+		s64 elapsed = ktime_to_ns(ktime_sub(ac->vblank_base,
+						    ac->vblank_ref));
+		u64 nominal = mode_period(ac);
+
+		if (elapsed > 0 && nominal) {
+			u64 measured = div64_u64(elapsed, ac->vblank_ref_frames);
+
+			if (abs((s64)measured - (s64)nominal) <=
+			    (s64)DCP_PERIOD_TOLERANCE(nominal)) {
+				ac->vblank_period = measured;
+				ac->vblank_period_locked = true;
+			}
+		}
+		ac->vblank_ref = ac->vblank_base;
+		ac->vblank_ref_frames = 0;
+	}
+out:
+	spin_unlock_irqrestore(&ac->vblank_lock, flags);
+}
+
+/* Sends @ev immediately and drops @put_vblank_ref if held. */
 static void appledrm_crtc_send_event(struct appledrm_crtc *ac,
-				     struct drm_pending_vblank_event *ev)
+				     struct drm_pending_vblank_event *ev,
+				     bool put_vblank_ref)
 {
 	unsigned long flags;
 
-	if (!ev)
+	if (ev) {
+		spin_lock_irqsave(&ac->base.dev->event_lock, flags);
+		drm_crtc_send_vblank_event(&ac->base, ev);
+		spin_unlock_irqrestore(&ac->base.dev->event_lock, flags);
+	}
+	if (put_vblank_ref)
+		drm_crtc_vblank_put(&ac->base);
+}
+
+/* Arms @ev for the next vblank if @has_vblank_ref, or sends it immediately. */
+static void appledrm_crtc_arm_or_send_event(struct appledrm_crtc *ac,
+					    struct drm_pending_vblank_event *ev,
+					    bool has_vblank_ref)
+{
+	unsigned long flags;
+
+	if (!ev) {
+		if (has_vblank_ref)
+			drm_crtc_vblank_put(&ac->base);
 		return;
+	}
 	spin_lock_irqsave(&ac->base.dev->event_lock, flags);
-	drm_crtc_send_vblank_event(&ac->base, ev);
+	if (has_vblank_ref)
+		drm_crtc_arm_vblank_event(&ac->base, ev);
+	else
+		drm_crtc_send_vblank_event(&ac->base, ev);
 	spin_unlock_irqrestore(&ac->base.dev->event_lock, flags);
+}
+
+static void appledrm_crtc_drain_pending_event(struct appledrm_crtc *ac)
+{
+	struct drm_pending_vblank_event *ev;
+	bool put;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ac->event_lock, flags);
+	ev = ac->pending_event;
+	put = ac->pending_event_vblank_ref;
+	ac->pending_event = NULL;
+	ac->pending_event_vblank_ref = false;
+	ac->pending_swap_valid = false;
+	ac->completed_swap_valid = false;
+	ac->swap_in_flight = false;
+	spin_unlock_irqrestore(&ac->event_lock, flags);
+
+	appledrm_crtc_send_event(ac, ev, put);
 }
 
 /* ---- CRTC helpers ---- */
@@ -325,42 +580,26 @@ static void appledrm_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic
 	const struct drm_display_mode *m = &cstate->adjusted_mode;
 	u32 port_id = find_port_for_crtc_state(state, crtc);
 	u32 vrefresh = drm_mode_vrefresh(m) ? drm_mode_vrefresh(m) : 60;
-	unsigned long flags;
 
 	if (port_id != U32_MAX)
 		ac->active_port_id = port_id;
 
-	spin_lock_irqsave(&ac->event_lock, flags);
-	ac->period_ns = ns_to_ktime(NSEC_PER_SEC / vrefresh);
-	ac->hw_ts_fresh = false;
-	ac->last_hw_vblank_ts = 0;
-	ac->last_reported_vblank_ts = 0;
-	spin_unlock_irqrestore(&ac->event_lock, flags);
-
 	appledrm_rs_crtc_enable(ac->idx, ac->active_port_id, m->hdisplay, m->vdisplay, vrefresh);
+	appledrm_vblank_reset(ac);
 	drm_crtc_vblank_on(crtc);
 }
 
 static void appledrm_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct appledrm_crtc *ac = to_apple_crtc(crtc);
-	struct drm_pending_vblank_event *ev;
 	unsigned long flags;
 
-	spin_lock_irqsave(&ac->event_lock, flags);
-	ev = ac->pending_event;
-	ac->pending_event = NULL;
-	ac->pending_swap_valid = false;
-	ac->completed_swap_valid = false;
-	ac->swap_in_flight = false;
-	ac->hw_ts_fresh = false;
-	spin_unlock_irqrestore(&ac->event_lock, flags);
-
-	appledrm_crtc_send_event(ac, ev);
+	/* Flush any pending event before turning vblank off so its ref drops. */
+	appledrm_crtc_drain_pending_event(ac);
 
 	drm_crtc_vblank_off(crtc);
 	/* No DRM vblank lock is held here, so a running callback can be waited for. */
-	hrtimer_cancel(&ac->idle_timer);
+	hrtimer_cancel(&ac->vblank_timer);
 	appledrm_rs_crtc_disable(ac->idx, ac->active_port_id);
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
@@ -376,10 +615,10 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 	struct appledrm_crtc *ac = to_apple_crtc(crtc);
 	struct appledrm_kms_plane_desc planes[APPLEDRM_MAX_PLANES];
 	u32 nr_planes;
-	struct drm_pending_vblank_event *ev = NULL, *stale;
+	struct drm_pending_vblank_event *new_ev = NULL, *ev = NULL, *stale;
+	bool new_ev_ref = false, ev_ref = false, stale_ref = false;
 	u64 ctm9[9];
 	bool has_ctm = false;
-	bool has_event = false;
 	unsigned long flags;
 	s64 swap;
 
@@ -395,24 +634,28 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 
 	nr_planes = collect_planes(crtc, state, planes);
 
+	if (crtc->state->event) {
+		/* Keep vblanks counting until the event is retired. */
+		new_ev_ref = drm_crtc_vblank_get(crtc) == 0;
+		new_ev = crtc->state->event;
+		crtc->state->event = NULL;
+	}
+
 	spin_lock_irqsave(&ac->event_lock, flags);
 	/*
 	 * Commits on one CRTC are serialized, so an event still pending here
 	 * belongs to a swap the firmware never completed.
 	 */
 	stale = ac->pending_event;
-	ac->pending_event = NULL;
-	if (crtc->state->event) {
-		ac->pending_event = crtc->state->event;
-		crtc->state->event = NULL;
-		has_event = true;
-	}
+	stale_ref = ac->pending_event_vblank_ref;
+	ac->pending_event = new_ev;
+	ac->pending_event_vblank_ref = new_ev_ref;
 	ac->pending_swap_valid = false;
 	ac->completed_swap_valid = false;
 	ac->swap_in_flight = true;
 	spin_unlock_irqrestore(&ac->event_lock, flags);
 
-	appledrm_crtc_send_event(ac, stale);
+	appledrm_crtc_send_event(ac, stale, stale_ref);
 
 	swap = appledrm_rs_crtc_flush(ac->idx, ac->active_port_id, planes, nr_planes, has_ctm,
 				      has_ctm ? ctm9 : NULL);
@@ -421,7 +664,9 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 	if (swap < 0 || (ac->completed_swap_valid && ac->completed_swap_id == (u32)swap)) {
 		/* Nothing was submitted, or the swap already completed. */
 		ev = ac->pending_event;
+		ev_ref = ac->pending_event_vblank_ref;
 		ac->pending_event = NULL;
+		ac->pending_event_vblank_ref = false;
 		ac->swap_in_flight = false;
 	} else {
 		ac->pending_swap_id = (u32)swap;
@@ -429,35 +674,10 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 	}
 	spin_unlock_irqrestore(&ac->event_lock, flags);
 
-	if (has_event)
-		appledrm_crtc_send_event(ac, ev);
-}
-
-static bool appledrm_get_vblank_timestamp(struct drm_crtc *crtc, int *max_error,
-					  ktime_t *vblank_time, bool in_vblank_irq)
-{
-	struct appledrm_crtc *ac = to_apple_crtc(crtc);
-	unsigned long flags;
-	ktime_t ts;
-	bool used_hw = false;
-
-	spin_lock_irqsave(&ac->event_lock, flags);
-	if (in_vblank_irq && ac->hw_ts_fresh && ac->last_hw_vblank_ts > 0) {
-		ts = ac->last_hw_vblank_ts;
-		ac->hw_ts_fresh = false;
-		used_hw = true;
-	} else {
-		ts = ktime_get();
-	}
-	if (ac->last_reported_vblank_ts > 0 && ktime_before(ts, ac->last_reported_vblank_ts))
-		ts = ac->last_reported_vblank_ts;
-	ac->last_reported_vblank_ts = ts;
-	spin_unlock_irqrestore(&ac->event_lock, flags);
-
-	*vblank_time = ts;
-	if (used_hw && max_error)
-		*max_error = 1000; /* 1 us precision from 24 MHz CNTVCT */
-	return true;
+	if (swap < 0)
+		appledrm_crtc_arm_or_send_event(ac, ev, ev_ref);
+	else
+		appledrm_crtc_send_event(ac, ev, ev_ref);
 }
 
 static const struct drm_crtc_funcs appledrm_crtc_funcs = {
@@ -962,8 +1182,9 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 		ac->idx = i;
 		ac->active_port_id = U32_MAX;
 		spin_lock_init(&ac->event_lock);
-		hrtimer_setup(&ac->idle_timer, appledrm_idle_vblank_fn, CLOCK_MONOTONIC,
-			      HRTIMER_MODE_REL);
+		spin_lock_init(&ac->vblank_lock);
+		hrtimer_setup(&ac->vblank_timer, appledrm_vblank_timer_fn,
+			      CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
 
 		for (p = 0; p < nplanes; p++) {
 			enum drm_plane_type ptype = (p == 0) ? DRM_PLANE_TYPE_PRIMARY
@@ -1053,8 +1274,10 @@ void appledrm_kms_unregister(struct appledrm_kms_handle *kms)
 	cancel_work_sync(&kms->hpd_work);
 	drm_dev_unregister(&kms->drm);
 	drm_atomic_helper_shutdown(&kms->drm);
-	for (i = 0; i < kms->nr_crtcs; i++)
-		hrtimer_cancel(&kms->crtcs[i].idle_timer);
+	for (i = 0; i < kms->nr_crtcs; i++) {
+		appledrm_crtc_drain_pending_event(&kms->crtcs[i]);
+		hrtimer_cancel(&kms->crtcs[i].vblank_timer);
+	}
 	for (i = 0; i < kms->nr_ports; i++) {
 		drm_edid_free(kms->conns[i].drm_edid);
 		kms->conns[i].drm_edid = NULL;
@@ -1141,21 +1364,18 @@ void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms, u32 port_id)
 }
 
 void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, u32 swap_id,
-				 u64 hw_ktime_ns)
+				 u64 present_ktime_ns, bool from_hw_ts)
 {
 	struct appledrm_crtc *ac;
 	struct drm_pending_vblank_event *ev = NULL;
+	bool ev_ref = false;
 	unsigned long flags;
 
 	if (!kms || crtc_idx >= kms->nr_crtcs)
 		return;
 
 	ac = &kms->crtcs[crtc_idx];
-	spin_lock_irqsave(&ac->event_lock, flags);
-	ac->last_hw_vblank_ts = ns_to_ktime(hw_ktime_ns);
-	ac->hw_ts_fresh = true;
-	spin_unlock_irqrestore(&ac->event_lock, flags);
-
+	appledrm_vblank_completion(ac, ns_to_ktime(present_ktime_ns), from_hw_ts);
 	drm_crtc_handle_vblank(&ac->base);
 
 	spin_lock_irqsave(&ac->event_lock, flags);
@@ -1167,13 +1387,21 @@ void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, 
 		ac->completed_swap_valid = true;
 	} else if (ac->pending_swap_id == swap_id) {
 		ev = ac->pending_event;
+		ev_ref = ac->pending_event_vblank_ref;
 		ac->pending_event = NULL;
+		ac->pending_event_vblank_ref = false;
 		ac->pending_swap_valid = false;
 		ac->swap_in_flight = false;
 	}
-	if (ac->vblank_enabled && ac->period_ns > 0)
-		hrtimer_start(&ac->idle_timer, ac->period_ns, HRTIMER_MODE_REL);
 	spin_unlock_irqrestore(&ac->event_lock, flags);
 
-	appledrm_crtc_send_event(ac, ev);
+	appledrm_crtc_send_event(ac, ev, ev_ref);
+}
+
+void appledrm_kms_crtc_crashed(struct appledrm_kms_handle *kms, u32 crtc_idx)
+{
+	if (!kms || crtc_idx >= kms->nr_crtcs)
+		return;
+
+	appledrm_crtc_drain_pending_event(&kms->crtcs[crtc_idx]);
 }

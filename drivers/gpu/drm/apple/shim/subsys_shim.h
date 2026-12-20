@@ -61,6 +61,7 @@ int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
 int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *res_start_out, u64 *res_size_out,
 				      u32 *disp_idx_out, u32 *offset_out);
 u64 appledrm_subsys_cntvct(void);
+void appledrm_subsys_fw_clock_snapshot(u64 *ktime_ns_out, u64 *fw_ticks_out);
 
 /* PHY / Mux / GPIO helpers (Layer-2 physical output ports) */
 struct phy *appledrm_subsys_phy_get(struct device *dev, const char *name);

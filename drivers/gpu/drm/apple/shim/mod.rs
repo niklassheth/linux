@@ -179,6 +179,10 @@ extern "C" {
         offset_out: *mut u32,
     ) -> c_int;
     pub(crate) fn appledrm_subsys_cntvct() -> u64;
+    pub(crate) fn appledrm_subsys_fw_clock_snapshot(
+        ktime_ns_out: *mut u64,
+        fw_ticks_out: *mut u64,
+    );
 
     pub(crate) fn appledrm_subsys_phy_get(dev: *mut c_void, name: *const c_char) -> *mut c_void;
     pub(crate) fn appledrm_subsys_phy_get_required(
@@ -254,8 +258,10 @@ extern "C" {
         kms: *mut c_void,
         crtc_idx: u32,
         swap_id: u32,
-        hw_ktime_ns: u64,
+        present_ktime_ns: u64,
+        from_hw_ts: bool,
     );
+    pub(crate) fn appledrm_kms_crtc_crashed(kms: *mut c_void, crtc_idx: u32);
     pub(crate) fn appledrm_kms_commit_crtc(kms: *mut c_void, crtc_idx: u32) -> c_int;
     pub(crate) fn appledrm_kms_suspend(kms: *mut c_void) -> c_int;
     pub(crate) fn appledrm_kms_resume(kms: *mut c_void) -> c_int;

@@ -11,7 +11,6 @@ pub(crate) mod plane;
 use core::ffi::c_int;
 
 use kernel::prelude::*;
-use kernel::time::{ClockSource, Monotonic};
 
 use crate::coordinator;
 use crate::engine::iomfb::SwapSubmission;
@@ -23,28 +22,29 @@ use crate::port::PortId;
 use crate::shim::{self, KmsModeDesc, KmsPlaneDesc};
 use crate::xbar::EngineId;
 
-/// Apple Silicon architectural timer frequency (24 MHz = 24,000,000 ticks/sec).
-const APPLE_CNTVCT_HZ: u64 = 24_000_000;
+/// Apple Silicon DCP firmware timebase frequency (`S3_4_C15_C10_6`: 24 MHz).
+const APPLE_FW_CLOCK_HZ: u64 = 24_000_000;
 
-/// Converts a 24 MHz `CNTVCT_EL0` hardware presentation timestamp from DCP
-/// `D590`/`D594` directly into `CLOCK_MONOTONIC` nanoseconds (`ktime_t`).
-///
-/// Replaces the entire legacy `vblank.c` software phase-grid estimator!
-pub(crate) fn cntvct_to_ktime_ns(hw_ts_ticks: u64) -> u64 {
-    // SAFETY: reads ARM64 `CNTVCT_EL0`.
-    let now_ticks = unsafe { shim::appledrm_subsys_cntvct() };
-    let now_ns = Monotonic::ktime_get() as u64;
+/// Converts a 24 MHz DCP firmware hardware presentation timestamp (`D590`/`D594`
+/// `timestamps[2]`) into `(present_ktime_ns, from_hw_ts)` on `CLOCK_MONOTONIC`
+/// using an IRQ-disabled paired `(ktime_get_ns, S3_4_C15_C10_6)` snapshot,
+/// falling back cleanly to `(now_ns, false)` when unavailable or stale (`>= 1 s`).
+pub(crate) fn fw_ts_to_ktime_ns(hw_ts_ticks: u64) -> (u64, bool) {
+    let mut now_ns = 0u64;
+    let mut now_ticks = 0u64;
+    // SAFETY: reads paired `(ktime_get_ns(), S3_4_C15_C10_6)` with IRQs disabled.
+    unsafe { shim::appledrm_subsys_fw_clock_snapshot(&mut now_ns, &mut now_ticks) };
+
     if hw_ts_ticks == 0 || hw_ts_ticks > now_ticks {
-        return now_ns;
+        return (now_ns, false);
     }
     let delta_ticks = now_ticks - hw_ts_ticks;
-    // Reject bogus/stale timestamps (> 1 s old) and fall back cleanly to AP arrival time.
-    if delta_ticks >= APPLE_CNTVCT_HZ {
-        return now_ns;
+    if delta_ticks >= APPLE_FW_CLOCK_HZ {
+        return (now_ns, false);
     }
-    // Convert ticks to ns using u128 so intermediate multiply never overflows.
-    let delta_ns = ((delta_ticks as u128) * 1_000_000_000u128 / (APPLE_CNTVCT_HZ as u128)) as u64;
-    now_ns.saturating_sub(delta_ns)
+    // `delta_ticks < 24_000_000`, so `delta_ticks * 1_000_000_000 < 2.4e16 << u64::MAX`.
+    let age_ns = (delta_ticks * 1_000_000_000) / APPLE_FW_CLOCK_HZ;
+    (now_ns.saturating_sub(age_ns), true)
 }
 
 fn convert_plane_desc(raw: &KmsPlaneDesc) -> PlaneFrameDesc {

@@ -15,6 +15,8 @@
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
+#include <linux/irqflags.h>
+#include <linux/ktime.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mutex.h>
 #include <linux/mux/consumer.h>
@@ -36,7 +38,7 @@
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/workqueue.h>
-#include <asm/arch_timer.h>
+#include <asm/sysreg.h>
 
 #include "subsys_shim.h"
 
@@ -778,9 +780,34 @@ int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *res_start_out, u6
 	return -ENOENT;
 }
 
+/*
+ * DCP firmware uses Apple's 24 MHz timebase register (S3_4_C15_C10_6),
+ * independent of CNTFRQ_EL0 / CNTVOFF_EL2 (CNTVCT_EL0 runs at 1 GHz on M4+).
+ */
+static inline u64 appledrm_read_fw_time(void)
+{
+	return read_sysreg_s(sys_reg(3, 4, 15, 10, 6));
+}
+
 u64 appledrm_subsys_cntvct(void)
 {
-	return __arch_counter_get_cntvct();
+	return appledrm_read_fw_time();
+}
+
+void appledrm_subsys_fw_clock_snapshot(u64 *ktime_ns_out, u64 *fw_ticks_out)
+{
+	unsigned long irqflags;
+	u64 now_ns, ticks;
+
+	local_irq_save(irqflags);
+	now_ns = ktime_get_ns();
+	ticks = appledrm_read_fw_time();
+	local_irq_restore(irqflags);
+
+	if (ktime_ns_out)
+		*ktime_ns_out = now_ns;
+	if (fw_ticks_out)
+		*fw_ticks_out = ticks;
 }
 
 struct phy *appledrm_subsys_phy_get(struct device *dev, const char *name)

@@ -827,9 +827,9 @@ pub(crate) fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
     }
 }
 
-/// Handles a hardware swap completion (`D590`/`D594`) carrying a 24 MHz `CNTVCT`
-/// timestamp, converting it directly to `ktime_ns` and delivering DRM vblank +
-/// page-flip completion with zero software vblank grid.
+/// Handles a hardware swap completion (`D590`/`D594`) carrying a 24 MHz DCP
+/// firmware presentation timestamp, converting it via an IRQ-disabled paired
+/// clock snapshot and feeding the CRTC's phase-locked vblank grid.
 pub(crate) fn notify_engine_swap_complete(engine_id: EngineId, swap_id: u32, hw_ts_ticks: u64) {
     let Some(f) = fabric() else {
         return;
@@ -838,9 +838,42 @@ pub(crate) fn notify_engine_swap_complete(engine_id: EngineId, swap_id: u32, hw_
     if kms_handle.is_null() {
         return;
     }
-    let hw_ktime_ns = kms::cntvct_to_ktime_ns(hw_ts_ticks);
-    // SAFETY: delivers vblank + pending flip event to DRM CRTC `engine_id.0`.
-    unsafe { shim::appledrm_kms_deliver_vblank(kms_handle, engine_id.0, swap_id, hw_ktime_ns) };
+    let (present_ns, from_hw_ts) = kms::fw_ts_to_ktime_ns(hw_ts_ticks);
+    // SAFETY: updates CRTC vblank grid and delivers vblank + pending flip event.
+    unsafe {
+        shim::appledrm_kms_deliver_vblank(
+            kms_handle,
+            engine_id.0,
+            swap_id,
+            present_ns,
+            from_hw_ts,
+        );
+    }
+}
+
+/// Drains any pending DRM CRTC page-flip event and notifies hotplug on RTKit crash.
+pub(crate) fn notify_engine_crashed(engine_id: EngineId) {
+    let Some(f) = fabric() else {
+        return;
+    };
+    let (kms_handle, port_id) = {
+        let st = f.state.lock();
+        let pid = st
+            .xbar
+            .as_ref()
+            .and_then(|x| x.port_for_engine(engine_id))
+            .map(|p| p.0)
+            .unwrap_or(u32::MAX);
+        (st.kms_handle, pid)
+    };
+    if !kms_handle.is_null() {
+        // SAFETY: flushes any pending flip event and drops its vblank reference.
+        unsafe { shim::appledrm_kms_crtc_crashed(kms_handle, engine_id.0) };
+        if port_id != u32::MAX {
+            // SAFETY: triggers per-connector DRM hotplug uevent after crash.
+            unsafe { shim::appledrm_kms_hotplug_event(kms_handle, port_id) };
+        }
+    }
 }
 
 /// Registers the DRM KMS card once `apple,display-subsystem` and at least one

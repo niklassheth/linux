@@ -34,7 +34,7 @@ use crate::hw::wire_common::{
     MapBufReq, MapBufRespV26, MapRegReqModern, MapRegRespModern, ObjPropIntReq, PropEndReq,
     ReadEdtDataReq, ReadEdtDataRespV26, RectWire, RtBandwidthCompact, RtBandwidthLegacy,
     SetDigitalOutModeReq, SetFrameSyncPropsReqV26, SetMatrixReq, SurfaceModern,
-    SwapStartReqV26, UnmapPiodmaReqV26, SWAP_SURFACES,
+    SwapStartReqV26, UnmapPiodmaReqV26, SWAP_COMPLETE_V26_TS2_OFFSET, SWAP_SURFACES,
 };
 use crate::iface::{ModeSelection, PowerTransition, Rect, RefreshIntervals};
 use crate::iomfb_rpc::{
@@ -1735,19 +1735,22 @@ fn cb_swap_complete(
     raw_in: &[u8],
     _raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
-    // `SwapCompleteV26`: swap_id @ 0x0, timestamps[0..5] @ 0x27; hardware
-    // 24 MHz presentation timestamp is `timestamps[2]` @ 0x37.
-    if raw_in.len() >= 0x3f {
+    // `SwapCompleteV26` (0x730 bytes on both M4 `D590` and M5 `D594`):
+    // `swap_id` @ 0x0, `timestamps[0..5]` @ 0x27, `timestamps[2]` @ 0x37.
+    // Slice directly without materializing the 1840-byte struct on the stack.
+    const TS2_OFF: usize = SWAP_COMPLETE_V26_TS2_OFFSET;
+    const TS2_END: usize = TS2_OFF + core::mem::size_of::<u64>();
+    if raw_in.len() >= TS2_END {
         let swap_id = u32::from_le_bytes([raw_in[0], raw_in[1], raw_in[2], raw_in[3]]);
         let hw_ts = u64::from_le_bytes([
-            raw_in[0x37],
-            raw_in[0x38],
-            raw_in[0x39],
-            raw_in[0x3a],
-            raw_in[0x3b],
-            raw_in[0x3c],
-            raw_in[0x3d],
-            raw_in[0x3e],
+            raw_in[TS2_OFF],
+            raw_in[TS2_OFF + 1],
+            raw_in[TS2_OFF + 2],
+            raw_in[TS2_OFF + 3],
+            raw_in[TS2_OFF + 4],
+            raw_in[TS2_OFF + 5],
+            raw_in[TS2_OFF + 6],
+            raw_in[TS2_OFF + 7],
         ]);
         host.st.swaps.record_complete(swap_id, Some(hw_ts));
         host.deferred_swap = Some((swap_id, hw_ts));
@@ -1908,6 +1911,7 @@ impl<'a> CbHost<'a> {
         const_cb_nop(580, "IOMFB_AP::unk_580"),
         const_cb_nop(582, "IOMFB_AP::swap_associated_notify"),
         const_cb_true(586, "IOMFB_AP::unk_586"),
+        const_cb_nop(590, "IOMFB_AP::swap_notify_m5"),
         raw_cb(594, "IOMFB_AP::swap_complete", cb_swap_complete),
         raw_cb(596, "IOMFB_AP::swap_complete_intent_gated", cb_swap_complete_intent),
         const_cb_nop(598, "IOMFB_AP::display_reenable_notify"),

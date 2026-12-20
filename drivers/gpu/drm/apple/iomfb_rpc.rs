@@ -10,19 +10,18 @@
 //! dispatch tables with human-readable C++ method and callback names.
 
 use core::mem::size_of;
-use core::ptr;
 use kernel::prelude::*;
 
 use crate::wire::{parse_cb_tag, reverse_tag, IomfbMethod, Le32, WireRead, WireWrite};
 
 /// Fixed IOMFB shared memory window size (1 MiB).
-pub const SHMEM_SIZE: usize = 0x10_0000;
+pub(crate) const SHMEM_SIZE: usize = 0x10_0000;
 
 /// Packet offset alignment inside each IOMFB shmem context region.
-pub const PACKET_ALIGNMENT: usize = 0x40;
+pub(crate) const PACKET_ALIGNMENT: usize = 0x40;
 
 /// Maximum nested RPC call depth on a single channel.
-pub const MAX_CALL_DEPTH: usize = 8;
+pub(crate) const MAX_CALL_DEPTH: usize = 8;
 
 /// Size of each half-region inside `SHMEM_SIZE` (`0x8000` bytes).
 const REGION_SIZE: usize = 0x8000;
@@ -30,11 +29,9 @@ const REGION_SIZE: usize = 0x8000;
 /// IOMFB RTKit endpoint message types (bits 3..0).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u8)]
-pub enum MessageType {
+pub(crate) enum MessageType {
     /// Host -> FW: register shmem DVA.
     SetShmem = 0,
-    /// FW -> Host: IOMFB initialized.
-    Initialized = 1,
     /// Bidirectional: RPC message or ACK.
     Msg = 2,
 }
@@ -42,7 +39,7 @@ pub enum MessageType {
 /// IOMFB RPC execution contexts (bits 11..8).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u8)]
-pub enum ContextId {
+pub(crate) enum ContextId {
     /// Callback context.
     Cb = 0,
     /// Synchronous command context.
@@ -59,7 +56,7 @@ pub enum ContextId {
 
 impl ContextId {
     /// Decodes a raw 4-bit context field from an RTKit message.
-    pub const fn from_raw(raw: u8) -> Option<Self> {
+    pub(crate) const fn from_raw(raw: u8) -> Option<Self> {
         match raw {
             0 => Some(Self::Cb),
             2 => Some(Self::Cmd),
@@ -72,19 +69,9 @@ impl ContextId {
     }
 
     /// Human-readable short context label for call-stack traces.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Cb => "CB",
-            Self::Cmd => "CMD",
-            Self::Async => "ASYNC",
-            Self::OobCb => "OOBCB",
-            Self::OobCmd => "OOBCMD",
-            Self::OobAsync => "OOBASYNC",
-        }
-    }
 
     /// TX shmem base offset for host-submitted calls on this context.
-    pub const fn tx_offset(self) -> Option<usize> {
+    pub(crate) const fn tx_offset(self) -> Option<usize> {
         match self {
             Self::Cb | Self::Cmd => Some(0x00000),
             Self::OobCb | Self::OobCmd => Some(0x08000),
@@ -93,7 +80,7 @@ impl ContextId {
     }
 
     /// RX shmem base offset for firmware-initiated callbacks / ACKs.
-    pub const fn rx_offset(self) -> usize {
+    pub(crate) const fn rx_offset(self) -> usize {
         match self {
             Self::Async => 0x40000,
             Self::OobAsync => 0x48000,
@@ -105,7 +92,7 @@ impl ContextId {
     }
 
     /// Dense array index `0..6` for channel tables.
-    pub const fn idx(self) -> usize {
+    pub(crate) const fn idx(self) -> usize {
         match self {
             Self::Cb => 0,
             Self::Cmd => 1,
@@ -119,7 +106,7 @@ impl ContextId {
 
 /// Decoded 64-bit RTKit message on `IOMFB_ENDPOINT` (`0x37`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum IomfbRtkitMsg {
+pub(crate) enum IomfbRtkitMsg {
     /// Firmware signaled IOMFB is initialized and ready for startup.
     Initialized,
     /// RPC callback or ACK referencing a shmem slice.
@@ -138,13 +125,13 @@ pub enum IomfbRtkitMsg {
 impl IomfbRtkitMsg {
     /// Encodes `IOMFB_MESSAGE_TYPE_SET_SHMEM` (`flag=4`, DVA in bits 63..16).
     #[inline]
-    pub const fn encode_set_shmem(dart_va: u64) -> u64 {
+    pub(crate) const fn encode_set_shmem(dart_va: u64) -> u64 {
         (MessageType::SetShmem as u64) | (4u64 << 4) | (dart_va << 16)
     }
 
     /// Encodes an RPC command notification word.
     #[inline]
-    pub const fn encode_msg(ctx: ContextId, length: u32, offset: u16) -> u64 {
+    pub(crate) const fn encode_msg(ctx: ContextId, length: u32, offset: u16) -> u64 {
         (MessageType::Msg as u64)
             | ((ctx as u64) << 8)
             | ((offset as u64) << 16)
@@ -153,12 +140,12 @@ impl IomfbRtkitMsg {
 
     /// Encodes an RPC callback acknowledgement word.
     #[inline]
-    pub const fn encode_ack(ctx: ContextId) -> u64 {
+    pub(crate) const fn encode_ack(ctx: ContextId) -> u64 {
         Self::encode_msg(ctx, 0, 0) | (1u64 << 6)
     }
 
     /// Decodes an untrusted 64-bit RTKit message from firmware.
-    pub fn decode(raw: u64) -> Result<Self> {
+    pub(crate) fn decode(raw: u64) -> Result<Self> {
         let ty = (raw & 0xf) as u8;
         match ty {
             1 => Ok(Self::Initialized),
@@ -182,13 +169,13 @@ impl IomfbRtkitMsg {
 /// 12-byte IOMFB packet header placed at the start of every shmem RPC frame.
 #[derive(Copy, Clone, Default)]
 #[repr(C)]
-pub struct PacketHeader {
+pub(crate) struct PacketHeader {
     /// Fourcc tag in reversed wire byte order (e.g. `b"704A"` for `"A407"`).
-    pub tag: [u8; 4],
+    pub(crate) tag: [u8; 4],
     /// Input payload length in bytes.
-    pub in_len: Le32,
+    pub(crate) in_len: Le32,
     /// Output payload length in bytes.
-    pub out_len: Le32,
+    pub(crate) out_len: Le32,
 }
 
 const _: () = assert!(size_of::<PacketHeader>() == 12);
@@ -198,32 +185,32 @@ unsafe impl WireWrite for PacketHeader {}
 
 /// Transport-level quirks parameterized per chip backend (no `#ifdef`s).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct RpcQuirks {
+pub(crate) struct RpcQuirks {
     /// On Neo (`t8140`) 26.6, ACKs repeat the context with `offset = 0`; the
     /// reply pointer must be recovered from the saved TX stack entry rather
     /// than `rx_base + offset + header + in_len`.
-    pub ack_uses_saved_output_ptr: bool,
+    pub(crate) ack_uses_saved_output_ptr: bool,
     /// Callback tags whose shmem output buffer must NOT be zeroed prior to
     /// invoking the handler (e.g. Neo `D575` hotplug notification).
-    pub preserve_out_tags: &'static [u16],
+    pub(crate) preserve_out_tags: &'static [u16],
 }
 
 impl RpcQuirks {
     /// Standard IOMFB transport behavior.
-    pub const STANDARD: Self = Self {
+    pub(crate) const STANDARD: Self = Self {
         ack_uses_saved_output_ptr: false,
         preserve_out_tags: &[],
     };
 
     /// Returns `true` if `tag` must keep its incoming output bytes untouched.
-    pub fn preserves_output(&self, tag: u16) -> bool {
+    pub(crate) fn preserves_output(&self, tag: u16) -> bool {
         self.preserve_out_tags.contains(&tag)
     }
 }
 
 /// Action returned by an inbound callback handler.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum CallbackAction {
+pub(crate) enum CallbackAction {
     /// Immediately send `dcpep_ack(ctx)` and pop this callback frame.
     AckNow,
     /// Handler initiated a nested outbound RPC and will ACK once it unwinds.
@@ -231,13 +218,13 @@ pub enum CallbackAction {
 }
 
 /// Entry in a chip backend's internal `Dxxx` callback dispatch table.
-pub struct CallbackEntry<H> {
+pub(crate) struct CallbackEntry<H> {
     /// Numeric callback ID (`0..=999`, e.g. `452` for `"D452"`).
-    pub tag: u16,
+    pub(crate) tag: u16,
     /// Human-readable C++ callback name (e.g. `"IOMFB_AP::map_physical"`).
-    pub name: &'static str,
+    pub(crate) name: &'static str,
     /// Handler receiving `(host, tag, in_bytes, out_bytes)`.
-    pub invoke: fn(&mut H, u16, &[u8], &mut [u8]) -> Result<CallbackAction>,
+    pub(crate) invoke: fn(&mut H, u16, &[u8], &mut [u8]) -> Result<CallbackAction>,
 }
 
 impl<H> Copy for CallbackEntry<H> {}
@@ -270,7 +257,7 @@ macro_rules! typed_cb {
 
 /// Creates a callback entry for handlers that inspect raw slices and may defer
 /// ACK to run nested outbound calls (e.g. `D121` `boot_1`, `D582` `create_dfb`).
-pub const fn raw_cb<H>(
+pub(crate) const fn raw_cb<H>(
     tag: u16,
     name: &'static str,
     invoke: fn(&mut H, u16, &[u8], &mut [u8]) -> Result<CallbackAction>,
@@ -279,7 +266,7 @@ pub const fn raw_cb<H>(
 }
 
 /// Stub callback that ACKs immediately leaving output zeroed (`trampoline_nop`).
-pub const fn const_cb_nop<H>(tag: u16, name: &'static str) -> CallbackEntry<H> {
+pub(crate) const fn const_cb_nop<H>(tag: u16, name: &'static str) -> CallbackEntry<H> {
     CallbackEntry {
         tag,
         name,
@@ -288,7 +275,7 @@ pub const fn const_cb_nop<H>(tag: u16, name: &'static str) -> CallbackEntry<H> {
 }
 
 /// Stub callback returning `u8(1)` (`trampoline_true`).
-pub const fn const_cb_true<H>(tag: u16, name: &'static str) -> CallbackEntry<H> {
+pub(crate) const fn const_cb_true<H>(tag: u16, name: &'static str) -> CallbackEntry<H> {
     CallbackEntry {
         tag,
         name,
@@ -302,7 +289,7 @@ pub const fn const_cb_true<H>(tag: u16, name: &'static str) -> CallbackEntry<H> 
 }
 
 /// Stub callback returning `u8(0)` (`trampoline_false`).
-pub const fn const_cb_false<H>(tag: u16, name: &'static str) -> CallbackEntry<H> {
+pub(crate) const fn const_cb_false<H>(tag: u16, name: &'static str) -> CallbackEntry<H> {
     CallbackEntry {
         tag,
         name,
@@ -316,7 +303,7 @@ pub const fn const_cb_false<H>(tag: u16, name: &'static str) -> CallbackEntry<H>
 }
 
 /// Stub callback returning `u32(0)` (`trampoline_zero`).
-pub const fn const_cb_zero<H>(tag: u16, name: &'static str) -> CallbackEntry<H> {
+pub(crate) const fn const_cb_zero<H>(tag: u16, name: &'static str) -> CallbackEntry<H> {
     CallbackEntry {
         tag,
         name,
@@ -330,22 +317,19 @@ pub const fn const_cb_zero<H>(tag: u16, name: &'static str) -> CallbackEntry<H> 
 
 /// Metadata recorded on the per-channel RPC call stack for one in-flight frame.
 #[derive(Copy, Clone)]
-pub struct CallFrame {
-    /// Human-readable C++ method or callback name.
-    pub name: &'static str,
+pub(crate) struct CallFrame {
     /// Human-order ASCII tag (`b"A407"`, `b"D452"`, etc.).
-    pub tag: [u8; 4],
+    pub(crate) tag: [u8; 4],
     /// End offset of this packet inside its shmem region (aligned to 0x40).
-    pub end_offset: u16,
+    pub(crate) end_offset: u16,
     /// Byte offset inside `SHMEM_SIZE` where this frame's output payload lives.
-    pub output_shmem_offset: usize,
+    pub(crate) output_shmem_offset: usize,
     /// Expected output byte length for ACK verification.
-    pub expected_out_len: usize,
+    pub(crate) expected_out_len: usize,
 }
 
 impl CallFrame {
     const EMPTY: Self = Self {
-        name: "",
         tag: [0; 4],
         end_offset: 0,
         output_shmem_offset: 0,
@@ -354,35 +338,29 @@ impl CallFrame {
 }
 
 /// Per-context call stack (depth up to [`MAX_CALL_DEPTH`]).
-pub struct ChannelStack {
+pub(crate) struct ChannelStack {
     frames: [CallFrame; MAX_CALL_DEPTH],
     depth: u8,
 }
 
 impl ChannelStack {
     /// Creates an empty call stack.
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             frames: [CallFrame::EMPTY; MAX_CALL_DEPTH],
             depth: 0,
         }
     }
 
-    /// Returns the current nesting depth (`0..=8`).
-    #[inline]
-    pub const fn depth(&self) -> u8 {
-        self.depth
-    }
-
     /// Returns `true` if a command is currently in flight on this channel.
     #[inline]
-    pub const fn is_busy(&self) -> bool {
+    pub(crate) const fn is_busy(&self) -> bool {
         self.depth != 0
     }
 
     /// Returns the starting byte offset for the next packet pushed onto this channel.
     #[inline]
-    pub fn next_packet_offset(&self) -> u16 {
+    pub(crate) fn next_packet_offset(&self) -> u16 {
         if self.depth == 0 {
             0
         } else {
@@ -391,7 +369,7 @@ impl ChannelStack {
     }
 
     /// Pushes a new frame onto the stack, rejecting overflow cleanly.
-    pub fn push(&mut self, frame: CallFrame) -> Result<u8> {
+    pub(crate) fn push(&mut self, frame: CallFrame) -> Result<u8> {
         let d = self.depth as usize;
         if d >= MAX_CALL_DEPTH {
             return Err(EBUSY);
@@ -402,7 +380,7 @@ impl ChannelStack {
     }
 
     /// Pops the top frame from the stack.
-    pub fn pop(&mut self) -> Result<CallFrame> {
+    pub(crate) fn pop(&mut self) -> Result<CallFrame> {
         if self.depth == 0 {
             return Err(EPROTO);
         }
@@ -414,7 +392,7 @@ impl ChannelStack {
     }
 
     /// Returns the innermost in-flight frame without removing it.
-    pub fn top(&self) -> Option<&CallFrame> {
+    pub(crate) fn top(&self) -> Option<&CallFrame> {
         match self.depth {
             0 => None,
             d => Some(&self.frames[(d - 1) as usize]),
@@ -424,26 +402,26 @@ impl ChannelStack {
 
 /// Validated byte ranges for a single packet inside `SHMEM_SIZE`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct ValidatedPacket {
+pub(crate) struct ValidatedPacket {
     /// Numeric callback tag `0..=999` (if `Dxxx`).
-    pub cb_tag: Option<u16>,
+    pub(crate) cb_tag: Option<u16>,
     /// Raw wire tag bytes.
-    pub wire_tag: [u8; 4],
+    pub(crate) wire_tag: [u8; 4],
     /// Offset of input payload inside `SHMEM_SIZE`.
-    pub in_offset: usize,
+    pub(crate) in_offset: usize,
     /// Input payload byte length.
-    pub in_len: usize,
+    pub(crate) in_len: usize,
     /// Offset of output payload inside `SHMEM_SIZE`.
-    pub out_offset: usize,
+    pub(crate) out_offset: usize,
     /// Output payload byte length.
-    pub out_len: usize,
+    pub(crate) out_len: usize,
     /// Aligned end offset within the context's `0x8000`-byte region.
-    pub next_region_offset: u16,
+    pub(crate) next_region_offset: u16,
 }
 
 /// Validates an incoming shmem packet header and computes safe bounds inside
 /// `SHMEM_SIZE` without ever trusting firmware lengths or offsets.
-pub fn validate_rx_packet(
+pub(crate) fn validate_rx_packet(
     shmem: &[u8],
     ctx: ContextId,
     offset: u16,
@@ -497,7 +475,7 @@ pub fn validate_rx_packet(
 
 /// Serializes an outbound typed [`IomfbMethod`] packet into `shmem` and returns
 /// `(ctx, offset, total_len, CallFrame)` ready to ring the RTKit doorbell.
-pub fn prepare_tx_packet<M: IomfbMethod>(
+pub(crate) fn prepare_tx_packet<M: IomfbMethod>(
     shmem: &mut [u8],
     channels: &mut [ChannelStack; 6],
     oob: bool,
@@ -553,7 +531,6 @@ pub fn prepare_tx_packet<M: IomfbMethod>(
     }
 
     let frame = CallFrame {
-        name: M::NAME,
         tag: M::TAG,
         end_offset: end_offset as u16,
         output_shmem_offset: out_start,
@@ -564,7 +541,7 @@ pub fn prepare_tx_packet<M: IomfbMethod>(
 }
 
 /// Looks up a callback tag in a chip's registered dispatch table.
-pub fn lookup_callback<H>(table: &[CallbackEntry<H>], tag: u16) -> Option<&CallbackEntry<H>> {
+pub(crate) fn lookup_callback<H>(table: &[CallbackEntry<H>], tag: u16) -> Option<&CallbackEntry<H>> {
     table.iter().find(|entry| entry.tag == tag)
 }
 
@@ -573,7 +550,7 @@ pub fn lookup_callback<H>(table: &[CallbackEntry<H>], tag: u16) -> Option<&Callb
 ///
 /// The output payload is cleared before the handler lookup, so a callback
 /// without a handler is acknowledged with an all-zero reply.
-pub fn dispatch_rx_callback<H>(
+pub(crate) fn dispatch_rx_callback<H>(
     host: &mut H,
     table: &[CallbackEntry<H>],
     quirks: RpcQuirks,
@@ -602,7 +579,6 @@ pub fn dispatch_rx_callback<H>(
 
     let ch = &mut channels[ctx.idx()];
     let _depth = ch.push(CallFrame {
-        name: entry.name,
         tag: reverse_tag(pkt.wire_tag),
         end_offset: pkt.next_region_offset,
         output_shmem_offset: pkt.out_offset,
@@ -635,7 +611,7 @@ pub fn dispatch_rx_callback<H>(
 /// The ACK is validated against the innermost in-flight frame of `ctx` before
 /// that frame is removed: a reply that does not describe the outstanding call
 /// leaves the call stack untouched and is reported as a protocol error.
-pub fn resolve_rx_ack<'a>(
+pub(crate) fn resolve_rx_ack<'a>(
     quirks: RpcQuirks,
     shmem: &'a [u8],
     channels: &mut [ChannelStack; 6],
@@ -673,7 +649,7 @@ pub fn resolve_rx_ack<'a>(
 /// # Safety
 /// `base` must point to a valid `SHMEM_SIZE`-byte mapped shmem buffer.
 #[inline]
-pub unsafe fn shmem_as_slice<'a>(base: *const u8) -> &'a [u8] {
+pub(crate) unsafe fn shmem_as_slice<'a>(base: *const u8) -> &'a [u8] {
     // SAFETY: Caller guarantees `base` points to `SHMEM_SIZE` readable bytes.
     unsafe { core::slice::from_raw_parts(base, SHMEM_SIZE) }
 }
@@ -683,21 +659,7 @@ pub unsafe fn shmem_as_slice<'a>(base: *const u8) -> &'a [u8] {
 /// # Safety
 /// `base` must point to a valid, exclusively accessible `SHMEM_SIZE`-byte buffer.
 #[inline]
-pub unsafe fn shmem_as_mut_slice<'a>(base: *mut u8) -> &'a mut [u8] {
+pub(crate) unsafe fn shmem_as_mut_slice<'a>(base: *mut u8) -> &'a mut [u8] {
     // SAFETY: Caller guarantees exclusive access to `SHMEM_SIZE` bytes at `base`.
     unsafe { core::slice::from_raw_parts_mut(base, SHMEM_SIZE) }
-}
-
-/// Helper to read an unaligned `u64` from raw pointer without UB.
-#[inline]
-pub fn read_le64_slice(bytes: &[u8]) -> Option<u64> {
-    if bytes.len() < 8 {
-        return None;
-    }
-    let mut tmp = [0u8; 8];
-    // SAFETY: length >= 8 verified above.
-    unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), tmp.as_mut_ptr(), 8);
-    }
-    Some(u64::from_le_bytes(tmp))
 }

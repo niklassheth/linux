@@ -8,7 +8,7 @@ use kernel::prelude::*;
 /// Standard DisplayPort link rates encoded as multiples of 270 Mbps.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u32)]
-pub enum LinkRate {
+pub(crate) enum LinkRate {
     /// 1.62 Gbps (RBR).
     Rbr = 0x06,
     /// 2.70 Gbps (HBR).
@@ -19,39 +19,20 @@ pub enum LinkRate {
     Hbr3 = 0x1e,
 }
 
-impl LinkRate {
-    /// Parses a raw firmware link-rate value.
-    pub const fn from_raw(raw: u32) -> Option<Self> {
-        match raw {
-            0x06 => Some(Self::Rbr),
-            0x0a => Some(Self::Hbr),
-            0x14 => Some(Self::Hbr2),
-            0x1e => Some(Self::Hbr3),
-            _ => None,
-        }
-    }
-
-    /// Returns link rate in Mbps (`raw * 270`).
-    #[inline]
-    pub const fn mbps(self) -> u32 {
-        (self as u32) * 270
-    }
-}
-
 /// Validated per-lane voltage swing / pre-emphasis setting decoded from Neo
 /// 26.6 DPTX group-1 commands 3 and 4.
 #[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
-pub struct NeoDriveSettings {
+pub(crate) struct NeoDriveSettings {
     /// Active lane count (`1`, `2`, or `4`).
-    pub lanes: u8,
+    pub(crate) lanes: u8,
     /// Per-lane `(reserved_zero, voltage_swing, pre_emphasis)` triples.
-    pub entries: [[u32; 3]; 4],
+    pub(crate) entries: [[u32; 3]; 4],
 }
 
 /// Validates an untrusted Neo DPTX group-1 `set_drive_settings` (`idx == 3`) or
 /// `get_drive_settings` (`idx == 4`) request envelope (32-byte header +
 /// `lanes * 12` bytes of triples). Matches `dptxport_call_neo_drive()`.
-pub fn parse_neo_drive_request(idx: u32, data: &[u8]) -> Result<NeoDriveSettings> {
+pub(crate) fn parse_neo_drive_request(idx: u32, data: &[u8]) -> Result<NeoDriveSettings> {
     if (idx != 3 && idx != 4) || data.len() < 32 {
         return Err(EINVAL);
     }

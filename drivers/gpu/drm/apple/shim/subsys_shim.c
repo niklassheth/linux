@@ -95,27 +95,6 @@ void appledrm_subsys_rtkit_unmap_iova(void *cpu_ptr)
 		memunmap(cpu_ptr);
 }
 
-int appledrm_subsys_dma_map_reg(struct device *dev, u64 paddr, size_t size, u64 *dva_out)
-{
-	dma_addr_t dva;
-
-	if (!dev || !size || !dva_out)
-		return -EINVAL;
-
-	dva = dma_map_resource(dev, (phys_addr_t)paddr, size, DMA_BIDIRECTIONAL, 0);
-	if (dma_mapping_error(dev, dva))
-		return -ENOMEM;
-
-	*dva_out = (u64)dva;
-	return 0;
-}
-
-void appledrm_subsys_dma_unmap_reg(struct device *dev, u64 dva, size_t size)
-{
-	if (dev && size)
-		dma_unmap_resource(dev, (dma_addr_t)dva, size, DMA_BIDIRECTIONAL, 0);
-}
-
 struct device *appledrm_subsys_get_piodma_dev(struct device *dev)
 {
 	struct device_node *np;
@@ -713,21 +692,6 @@ const void *appledrm_subsys_dev_of_node(struct device *dev)
 	return dev ? dev->of_node : NULL;
 }
 
-const void *appledrm_subsys_of_parse_phandle(struct device *dev, const char *prop, int index)
-{
-	struct device_node *np;
-
-	if (!dev || !dev->of_node || !prop)
-		return NULL;
-
-	np = of_parse_phandle(dev->of_node, prop, index);
-	if (!np)
-		return NULL;
-	/* Static DT node pointer used strictly as an opaque identity key. */
-	of_node_put(np);
-	return np;
-}
-
 int appledrm_subsys_of_parse_route(struct device *dev, int index,
 				   const void **engine_np_out, u32 *mux_out)
 {
@@ -772,13 +736,6 @@ int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *
 	ret = of_property_read_u32(np, prop, out);
 	of_node_put(np);
 	return ret;
-}
-
-bool appledrm_subsys_of_has_prop(struct device *dev, const char *prop)
-{
-	if (!dev || !dev->of_node || !prop)
-		return false;
-	return of_property_read_bool(dev->of_node, prop);
 }
 
 int appledrm_subsys_of_read_u32_index(struct device *dev, const char *prop, u32 index, u32 *out)

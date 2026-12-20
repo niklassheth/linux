@@ -14,28 +14,28 @@ use crate::port::PortId;
 
 /// Unique identifier for a registered Layer-1 `DcpEngine`.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
-pub struct EngineId(pub u32);
+pub(crate) struct EngineId(pub(crate) u32);
 
 /// One valid crossbar route connecting `engine` to `port`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct XbarEdge {
+pub(crate) struct XbarEdge {
     /// Source display engine.
-    pub engine: EngineId,
+    pub(crate) engine: EngineId,
     /// Destination physical output port.
-    pub port: PortId,
+    pub(crate) port: PortId,
     /// Upstream-facing port (UFP) index on the crossbar (`mux-index`).
-    pub ufp_index: u32,
+    pub(crate) ufp_index: u32,
 }
 
 /// Active programmed route held while a port is connected to an engine.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct ActiveRoute {
+pub(crate) struct ActiveRoute {
     /// Claimed display engine.
-    pub engine: EngineId,
+    pub(crate) engine: EngineId,
     /// Connected physical output port.
-    pub port: PortId,
+    pub(crate) port: PortId,
     /// Selected crossbar UFP mux index.
-    pub ufp_index: u32,
+    pub(crate) ufp_index: u32,
 }
 
 struct XbarInner {
@@ -47,14 +47,14 @@ struct XbarInner {
 
 /// Thread-safe display crossbar routing table.
 #[pin_data]
-pub struct DisplayXbar {
+pub(crate) struct DisplayXbar {
     #[pin]
     inner: Mutex<XbarInner>,
 }
 
 impl DisplayXbar {
     /// Creates an empty crossbar router.
-    pub fn new() -> Result<Arc<Self>> {
+    pub(crate) fn new() -> Result<Arc<Self>> {
         let inner = XbarInner {
             edges: KVec::new(),
             active: KVec::new(),
@@ -70,12 +70,12 @@ impl DisplayXbar {
     }
 
     /// Sets an optional global cap on simultaneously active display routes (`0` = unlimited).
-    pub fn set_max_active_displays(&self, max_displays: u32) {
+    pub(crate) fn set_max_active_displays(&self, max_displays: u32) {
         self.inner.lock().max_active_displays = max_displays;
     }
 
     /// Registers a hardware-reachable `(engine, port, ufp_index)` crossbar edge.
-    pub fn add_edge(&self, edge: XbarEdge) -> Result<()> {
+    pub(crate) fn add_edge(&self, edge: XbarEdge) -> Result<()> {
         let mut inner = self.inner.lock();
         if !inner.edges.iter().any(|e| *e == edge) {
             inner.edges.push(edge, GFP_KERNEL)?;
@@ -88,7 +88,7 @@ impl DisplayXbar {
     }
 
     /// Returns a bitmask of `EngineId`s that can drive `port` (for DRM `possible_crtcs`).
-    pub fn possible_engines_mask(&self, port: PortId) -> u32 {
+    pub(crate) fn possible_engines_mask(&self, port: PortId) -> u32 {
         let inner = self.inner.lock();
         let mut mask = 0u32;
         for edge in inner.edges.iter() {
@@ -103,7 +103,7 @@ impl DisplayXbar {
     /// 1. `preferred` if free and reachable (e.g. iBoot-lit engine for handoff),
     /// 2. the last engine used by `port` (affinity),
     /// 3. the lowest-ID idle reachable engine.
-    pub fn claim_route(&self, port: PortId, preferred: Option<EngineId>) -> Result<ActiveRoute> {
+    pub(crate) fn claim_route(&self, port: PortId, preferred: Option<EngineId>) -> Result<ActiveRoute> {
         let mut inner = self.inner.lock();
 
         if let Some(existing) = inner.active.iter().find(|r| r.port == port) {
@@ -163,14 +163,14 @@ impl DisplayXbar {
     }
 
     /// Releases the active route owned by `port`, returning the freed `ActiveRoute`.
-    pub fn release_route(&self, port: PortId) -> Option<ActiveRoute> {
+    pub(crate) fn release_route(&self, port: PortId) -> Option<ActiveRoute> {
         let mut inner = self.inner.lock();
         let idx = inner.active.iter().position(|r| r.port == port)?;
         Some(inner.active.swap_remove(idx))
     }
 
     /// Looks up the engine currently routed to `port`, if any.
-    pub fn engine_for_port(&self, port: PortId) -> Option<EngineId> {
+    pub(crate) fn engine_for_port(&self, port: PortId) -> Option<EngineId> {
         let inner = self.inner.lock();
         inner
             .active
@@ -180,7 +180,7 @@ impl DisplayXbar {
     }
 
     /// Looks up the port currently driven by `engine`, if any.
-    pub fn port_for_engine(&self, engine: EngineId) -> Option<PortId> {
+    pub(crate) fn port_for_engine(&self, engine: EngineId) -> Option<PortId> {
         let inner = self.inner.lock();
         inner
             .active

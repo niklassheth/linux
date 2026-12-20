@@ -29,7 +29,7 @@ unsafe extern "C" fn hdmi_hpd_irq_callback(ctx: *mut c_void, connected: bool) {
 }
 
 /// Physical HDMI output port completely decoupled from any `DcpEngine`.
-pub struct FixedHdmiPort {
+pub(crate) struct FixedHdmiPort {
     id: PortId,
     dptx_target: (u8, u8),
     standalone_dptx_phy: bool,
@@ -48,7 +48,7 @@ unsafe impl Sync for FixedHdmiPort {}
 
 impl FixedHdmiPort {
     /// Constructs a fixed HDMI port from a probed platform `struct device *`.
-    pub fn from_device(id: PortId, dev_raw: *mut c_void, dptx_target: (u8, u8)) -> Result<Arc<Self>> {
+    pub(crate) fn from_device(id: PortId, dev_raw: *mut c_void, dptx_target: (u8, u8)) -> Result<Arc<Self>> {
         // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
         // Power DP2HDMI rails on during probe (`init_high = true`) because the
         // converter must be powered for HPD detection and link bring-up.
@@ -277,14 +277,6 @@ impl OutputPort for FixedHdmiPort {
             hpd,
             irq: false,
             dp_mode: 0,
-        }
-    }
-
-    fn xbar_mux_index(&self, engine_ufp: u32) -> Option<u32> {
-        if self.xbar_mux.is_null() {
-            None
-        } else {
-            Some(engine_ufp)
         }
     }
 

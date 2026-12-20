@@ -22,6 +22,7 @@ use crate::common::mem::{MemEntryKind, MemTable, PhysRange, IOMMU_PAGE_SIZE};
 use crate::common::parser::parse_refresh_intervals;
 use crate::common::swap::SwapTracker;
 use crate::config::{BacklightModel, ChipConfig, IomfbAbi};
+use crate::engine::EngineTransportBridge;
 use crate::engine::os_parser::{
     parse_color_elements, parse_display_attributes, parse_timing_elements, ParsedColorMode,
     ParsedDisplayAttrs, ParsedTimingMode,
@@ -44,47 +45,16 @@ use crate::iomfb_rpc::{
 use crate::transport::endpoints::IOMFB as IOMFB_ENDPOINT;
 use crate::wire::{IomfbMethod, Le32, Le64, WireRead, WireWrite};
 
-/// Host-side DMA, PIODMA, DT, clock, and KMS event hooks implemented by [`DcpEngine`].
-pub trait IomfbHostOps: Send + Sync {
-    /// Sends a 64-bit RTKit message on `IOMFB_ENDPOINT` (`0x37`).
-    fn rtkit_send(&self, ep: u8, msg: u64) -> Result<()>;
-    /// Allocates a coherent DMA buffer mapped into `dcp_dart`, returning `(cpu_ptr, dva)`.
-    fn dma_alloc_dcp(&self, size: usize) -> Result<(*mut u8, u64)>;
-    /// Frees a coherent DMA buffer allocated by `dma_alloc_dcp`.
-    fn dma_free_dcp(&self, cpu_ptr: *mut u8, dva: u64, size: usize);
-    /// Maps a validated physical register window into `dcp_dart`, returning `dva`.
-    fn dma_map_reg(&self, paddr: u64, size: usize) -> Result<u64>;
-    /// Unmaps a previously mapped physical register window from `dcp_dart`.
-    fn dma_unmap_reg(&self, dva: u64, size: usize);
-    /// Maps a DMA buffer (identified by `cpu_ptr`, `dva`, and `size`) into the PIODMA IOMMU domain,
-    /// returning `(iova, mapped_in_distinct_piodma_domain)`.
-    fn piodma_map(&self, cpu_ptr: *mut u8, dva: u64, size: usize) -> Result<(u64, bool)>;
-    /// Unmaps a buffer from the PIODMA IOMMU domain.
-    fn piodma_unmap(&self, dva: u64, size: usize);
-    /// Returns the display bandwidth scratch physical address (if configured in DT).
-    fn bw_scratch_paddr(&self) -> Option<(u64, u32)>;
-    /// Returns the display clock frequency in Hz.
-    fn display_clock_hz(&self) -> u64;
-    /// Reads a named DT / EDT property from the engine's device node into `out`.
-    fn read_dt_prop(&self, name: &str, out: &mut [u8]) -> Result<usize>;
-    /// Reads current monotonic 24 MHz ARM arch timer counter (`CNTVCT_EL0`).
-    fn cntvct_ticks(&self) -> u64;
-    /// Notifies KMS / coordinator of a firmware hotplug state change (`D575`).
-    fn on_hotplug(&self, connected: bool);
-    /// Notifies KMS of a completed atomic swap with its 24 MHz hardware timestamp.
-    fn on_swap_complete(&self, swap_id: u32, hw_ts_ticks: u64);
-}
-
 /// Active multi-plane frame passed from KMS atomic flush to [`IomfbCore::submit_swap`].
-pub struct SwapSubmission {
+pub(crate) struct SwapSubmission {
     /// Active hardware surfaces (`0..=4`).
-    pub surfaces: [Option<(SurfaceModern, u64, Rect, Rect)>; SWAP_SURFACES],
+    pub(crate) surfaces: [Option<(SurfaceModern, u64, Rect, Rect)>; SWAP_SURFACES],
     /// Optional brightness update in nits (staged asynchronously by panel controller).
-    pub brightness_nits: Option<u32>,
+    pub(crate) brightness_nits: Option<u32>,
     /// Maximum panel nits (used by M5 `LinearNitsWithPlanes` / `OledPanel`).
-    pub max_nits: u32,
+    pub(crate) max_nits: u32,
     /// Set true when submitting a blank / clear frame.
-    pub clear: bool,
+    pub(crate) clear: bool,
 }
 
 impl Default for SwapSubmission {
@@ -232,7 +202,7 @@ impl IomfbState {
 /// plus the host hooks, borrowed for the duration of one dispatch.
 struct CbHost<'a> {
     cfg: &'static ChipConfig,
-    ops: &'a dyn IomfbHostOps,
+    ops: &'a EngineTransportBridge,
     st: &'a mut CbState,
     deferred_hotplug: Option<bool>,
     deferred_swap: Option<(u32, u64)>,
@@ -243,9 +213,9 @@ type TxnGuard<'a> = kernel::sync::MutexGuard<'a, ()>;
 
 /// Thread-safe Rust IOMFB protocol core owned by one [`DcpEngine`].
 #[pin_data(PinnedDrop)]
-pub struct IomfbCore {
+pub(crate) struct IomfbCore {
     cfg: &'static ChipConfig,
-    ops: Arc<dyn IomfbHostOps>,
+    ops: Arc<EngineTransportBridge>,
     ready: AtomicBool,
     crashed: AtomicBool,
     connected_flag: AtomicBool,
@@ -263,11 +233,11 @@ pub struct IomfbCore {
 }
 
 impl IomfbCore {
-    /// Creates a new IOMFB core bound to `cfg` and host callbacks `ops`.
+    /// Creates a new IOMFB core bound to `cfg` and host bridge `ops`.
     #[inline(never)]
-    pub fn new(
+    pub(crate) fn new(
         cfg: &'static ChipConfig,
-        ops: Arc<dyn IomfbHostOps>,
+        ops: Arc<EngineTransportBridge>,
         disp_regs: &[Option<PhysRange>],
     ) -> Result<Arc<Self>> {
         let st = IomfbState::new_boxed(disp_regs)?;
@@ -290,7 +260,7 @@ impl IomfbCore {
     }
 
     /// Marks the IOMFB coprocessor crashed and wakes any blocked RPC waiters.
-    pub fn mark_crashed(&self) {
+    pub(crate) fn mark_crashed(&self) {
         self.crashed.store(true, Ordering::Release);
         self.ready.store(false, Ordering::Release);
         self.ack_wq.notify_all();
@@ -299,21 +269,21 @@ impl IomfbCore {
     /// Stops accepting calls once the in-flight transaction has finished.
     /// Used before the coprocessor is parked: a call sent to a stopped
     /// coprocessor would never be answered.
-    pub fn set_offline(&self) {
+    pub(crate) fn set_offline(&self) {
         let _txn = self.txn.lock();
         self.state.lock().offline = true;
         self.ack_wq.notify_all();
     }
 
     /// Accepts calls again after the coprocessor has (re)started.
-    pub fn set_online(&self) {
+    pub(crate) fn set_online(&self) {
         let _txn = self.txn.lock();
         self.state.lock().offline = false;
     }
 
     /// Allocates the 1 MiB IOMFB shmem window, sends `SET_SHMEM` on EP `0x37`,
     /// and waits for firmware's `Initialized` message.
-    pub fn start_shmem(&self) -> Result<()> {
+    pub(crate) fn start_shmem(&self) -> Result<()> {
         let _txn = self.txn.lock();
         let dva = {
             let mut st = self.state.lock();
@@ -349,15 +319,9 @@ impl IomfbCore {
         Ok(())
     }
 
-    /// Returns whether firmware has finished IOMFB startup (`Initialized`).
-    #[inline]
-    pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
-    }
-
     /// Returns whether firmware reports a connected display sink.
     #[inline]
-    pub fn is_connected(&self) -> bool {
+    pub(crate) fn is_connected(&self) -> bool {
         self.connected_flag.load(Ordering::Acquire)
     }
 
@@ -366,7 +330,7 @@ impl IomfbCore {
     ///
     /// Firmware drops a built-in panel's sink when the output is powered off
     /// and announces it again (with its modes) some time after power-on.
-    pub fn wait_sink(&self, timeout_ms: u32) -> bool {
+    pub(crate) fn wait_sink(&self, timeout_ms: u32) -> bool {
         let mut st = self.state.lock();
         let mut remaining = msecs_to_jiffies(timeout_ms);
         while !st.cb.connected
@@ -380,13 +344,13 @@ impl IomfbCore {
     }
 
     /// Returns whether the display pipe is currently powered on (`power_state != 0`).
-    pub fn is_powered_on(&self) -> bool {
+    pub(crate) fn is_powered_on(&self) -> bool {
         self.state.lock().power_state != 0
     }
 
     /// Marks the display sink disconnected and clears stale cached modes on
     /// hotplug removal so the next plug populates a fresh mode catalog.
-    pub fn mark_disconnected(&self) {
+    pub(crate) fn mark_disconnected(&self) {
         self.connected_flag.store(false, Ordering::Release);
         let mut st = self.state.lock();
         st.cb.connected = false;
@@ -398,7 +362,7 @@ impl IomfbCore {
     }
 
     /// Dispatches one incoming 64-bit RTKit message received on `IOMFB_ENDPOINT` (`0x37`).
-    pub fn handle_rtkit_msg(&self, raw: u64) -> Result<()> {
+    pub(crate) fn handle_rtkit_msg(&self, raw: u64) -> Result<()> {
         let msg = IomfbRtkitMsg::decode(raw)?;
         match msg {
             IomfbRtkitMsg::Initialized => {
@@ -774,7 +738,7 @@ impl IomfbCore {
     /// non-blockingly executes `SetCreateDfb -> CreateDefaultFb -> SetupVideoLimits
     /// -> FlushSupportsPower -> LateInitSignal -> SetDisplayRefreshProperties` on
     /// the RTKit thread before `StartSignal` returns!
-    pub fn run_startup(&self) -> Result<()> {
+    pub(crate) fn run_startup(&self) -> Result<()> {
         let txn = self.txn.lock();
         match (self.cfg.iomfb_abi, self.cfg.first_client_before_start) {
             (IomfbAbi::V26_6M4, false) => {
@@ -799,7 +763,7 @@ impl IomfbCore {
     }
 
     /// Applies a display power state (`0` = off, `1` = on).
-    pub fn set_power_state(&self, power_on: bool, transition: PowerTransition) -> Result<()> {
+    pub(crate) fn set_power_state(&self, power_on: bool, transition: PowerTransition) -> Result<()> {
         let txn = self.txn.lock();
         self.set_power_state_locked(&txn, power_on, transition)
     }
@@ -835,7 +799,7 @@ impl IomfbCore {
 
     /// Quiesces IOMFB prior to retained engine retirement (`A500` on M4 26.6)
     /// and stops accepting calls, all within one transaction.
-    pub fn prepare_retained_sleep(&self) -> Result<()> {
+    pub(crate) fn prepare_retained_sleep(&self) -> Result<()> {
         let txn = self.txn.lock();
         let res = self.prepare_retained_sleep_locked(&txn);
         self.state.lock().offline = true;
@@ -869,7 +833,7 @@ impl IomfbCore {
     }
 
     /// Programs a timing + color mode via `set_digital_out_mode`.
-    pub fn set_mode(&self, sel: ModeSelection) -> Result<()> {
+    pub(crate) fn set_mode(&self, sel: ModeSelection) -> Result<()> {
         let txn = self.txn.lock();
         if let Some(boot_color) = sel.bootstrap_color_mode_id {
             let boot_req = SetDigitalOutModeReq {
@@ -903,7 +867,7 @@ impl IomfbCore {
     }
 
     /// Uploads a 3x3 color transformation matrix (`IOMFB::set_matrix`).
-    pub fn set_matrix(&self, req: &SetMatrixReq) -> Result<()> {
+    pub(crate) fn set_matrix(&self, req: &SetMatrixReq) -> Result<()> {
         let txn = self.txn.lock();
         match self.cfg.iomfb_abi {
             IomfbAbi::V26_6M4 => {
@@ -919,7 +883,7 @@ impl IomfbCore {
     /// Submits a multi-plane atomic swap (`swap_start` + `swap_submit`) as one
     /// transaction, returning its `swap_id`. Firmware reports completion of
     /// that `swap_id` through [`IomfbHostOps::on_swap_complete`].
-    pub fn submit_swap(&self, sub: &SwapSubmission) -> Result<u32> {
+    pub(crate) fn submit_swap(&self, sub: &SwapSubmission) -> Result<u32> {
         let txn = self.txn.lock();
         self.submit_swap_locked(&txn, sub)
     }
@@ -1094,7 +1058,7 @@ impl IomfbCore {
 
     /// Clears the scanout surfaces, aborts queued swaps and powers the display
     /// pipe off, as one transaction.
-    pub fn blank(&self) {
+    pub(crate) fn blank(&self) {
         let txn = self.txn.lock();
         if self.state.lock().power_state == 0 {
             return;
@@ -1114,7 +1078,7 @@ impl IomfbCore {
     }
 
     /// Returns a cloned snapshot of firmware-advertised timing modes.
-    pub fn timing_modes(&self) -> Result<KVec<ParsedTimingMode>> {
+    pub(crate) fn timing_modes(&self) -> Result<KVec<ParsedTimingMode>> {
         let st = self.state.lock();
         let mut out = KVec::with_capacity(st.cb.timing_modes.len(), GFP_KERNEL)?;
         for m in st.cb.timing_modes.iter() {
@@ -1124,18 +1088,13 @@ impl IomfbCore {
     }
 
     /// Returns a cloned snapshot of firmware-advertised color modes.
-    pub fn color_modes(&self) -> Result<KVec<ParsedColorMode>> {
+    pub(crate) fn color_modes(&self) -> Result<KVec<ParsedColorMode>> {
         let st = self.state.lock();
         let mut out = KVec::with_capacity(st.cb.color_modes.len(), GFP_KERNEL)?;
         for c in st.cb.color_modes.iter() {
             out.push(*c, GFP_KERNEL)?;
         }
         Ok(out)
-    }
-
-    /// Returns parsed VRR refresh intervals (in 24 MHz ticks).
-    pub fn refresh_intervals(&self) -> RefreshIntervals {
-        self.state.lock().cb.refresh_intervals
     }
 }
 
@@ -1521,23 +1480,17 @@ fn cb_release_mem_desc(
     if raw_in.len() >= 4 {
         let id = u32::from_le_bytes([raw_in[0], raw_in[1], raw_in[2], raw_in[3]]);
         if let Ok(entry) = host.st.mem.release(id) {
-            match entry {
-                MemEntryKind::DmaBuffer {
-                    dva,
-                    mapped_size,
-                    piodma_mapped,
-                    ..
-                } => {
-                    if piodma_mapped {
-                        host.ops.piodma_unmap(dva, mapped_size as usize);
-                    }
-                    if let Some(rec) = host.st.dma_ptrs[id as usize].take() {
-                        host.ops.dma_free_dcp(rec.cpu_ptr, rec.dva, rec.size);
-                    }
-                }
-                MemEntryKind::PhysReg { dva, size, .. } => {
-                    host.ops.dma_unmap_reg(dva, size as usize);
-                }
+            let MemEntryKind::DmaBuffer {
+                dva,
+                mapped_size,
+                piodma_mapped,
+                ..
+            } = entry;
+            if piodma_mapped {
+                host.ops.piodma_unmap(dva, mapped_size as usize);
+            }
+            if let Some(rec) = host.st.dma_ptrs[id as usize].take() {
+                host.ops.dma_free_dcp(rec.cpu_ptr, rec.dva, rec.size);
             }
             ok = 1;
         }

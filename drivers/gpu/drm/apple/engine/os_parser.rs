@@ -11,7 +11,7 @@
 use kernel::prelude::*;
 
 /// Magic header word at the start of every DCP serialized property blob.
-pub const DCP_PARSE_HEADER: u32 = 0xd3;
+pub(crate) const DCP_PARSE_HEADER: u32 = 0xd3;
 
 /// Maximum nesting depth accepted from untrusted firmware blobs.
 const MAX_PARSE_DEPTH: u8 = 16;
@@ -19,7 +19,7 @@ const MAX_PARSE_DEPTH: u8 = 16;
 /// Tag types in DCP's binary serializer (`bits 28..24`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u8)]
-pub enum TagType {
+pub(crate) enum TagType {
     Dictionary = 1,
     Array = 2,
     Int64 = 4,
@@ -44,21 +44,20 @@ impl TagType {
 
 /// Decoded 32-bit DCP serializer tag.
 #[derive(Copy, Clone, Debug)]
-pub struct ParseTag {
-    pub size: usize,
-    pub ty: TagType,
-    pub last: bool,
+pub(crate) struct ParseTag {
+    pub(crate) size: usize,
+    pub(crate) ty: TagType,
 }
 
 /// Zero-copy cursor over an immutable firmware serialized byte slice.
-pub struct Cursor<'a> {
+pub(crate) struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Cursor<'a> {
     /// Initializes a cursor after validating the `0xd3` 32-bit header word.
-    pub fn new(buf: &'a [u8]) -> Result<Self> {
+    pub(crate) fn new(buf: &'a [u8]) -> Result<Self> {
         let mut c = Self { buf, pos: 0 };
         let hdr = c.read_u32()?;
         if hdr != DCP_PARSE_HEADER {
@@ -68,7 +67,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Reads `n` raw bytes without advancing past `self.buf.len()`.
-    pub fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(crate) fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(n).ok_or(EINVAL)?;
         if end > self.buf.len() {
             return Err(EINVAL);
@@ -79,13 +78,13 @@ impl<'a> Cursor<'a> {
     }
 
     /// Reads a little-endian `u32`.
-    pub fn read_u32(&mut self) -> Result<u32> {
+    pub(crate) fn read_u32(&mut self) -> Result<u32> {
         let b = self.read_bytes(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     /// Aligns cursor up to a 4-byte boundary and reads the next [`ParseTag`].
-    pub fn read_tag(&mut self) -> Result<ParseTag> {
+    pub(crate) fn read_tag(&mut self) -> Result<ParseTag> {
         let aligned = (self.pos + 3) & !3;
         if aligned > self.buf.len() {
             return Err(EINVAL);
@@ -98,12 +97,11 @@ impl<'a> Cursor<'a> {
         }
         let size = (word & 0x00ff_ffff) as usize;
         let ty = TagType::from_u8(((word >> 24) & 0x1f) as u8)?;
-        let last = (word >> 31) != 0;
-        Ok(ParseTag { size, ty, last })
+        Ok(ParseTag { size, ty })
     }
 
     /// Reads a tag and validates its expected [`TagType`].
-    pub fn read_tag_of(&mut self, expected: TagType) -> Result<ParseTag> {
+    pub(crate) fn read_tag_of(&mut self, expected: TagType) -> Result<ParseTag> {
         let tag = self.read_tag()?;
         if tag.ty != expected {
             return Err(EINVAL);
@@ -112,7 +110,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Reads a UTF-8 string value, trimming any trailing NUL byte.
-    pub fn read_string(&mut self) -> Result<&'a str> {
+    pub(crate) fn read_string(&mut self) -> Result<&'a str> {
         let tag = self.read_tag_of(TagType::String)?;
         let bytes = self.read_bytes(tag.size)?;
         let trimmed = match bytes.iter().position(|&b| b == 0) {
@@ -123,7 +121,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Reads a signed 64-bit integer value.
-    pub fn read_i64(&mut self) -> Result<i64> {
+    pub(crate) fn read_i64(&mut self) -> Result<i64> {
         let _ = self.read_tag_of(TagType::Int64)?;
         let b = self.read_bytes(8)?;
         Ok(i64::from_le_bytes([
@@ -132,19 +130,13 @@ impl<'a> Cursor<'a> {
     }
 
     /// Reads a boolean value (stored in tag `size != 0`, zero payload bytes).
-    pub fn read_bool(&mut self) -> Result<bool> {
+    pub(crate) fn read_bool(&mut self) -> Result<bool> {
         let tag = self.read_tag_of(TagType::Bool)?;
         Ok(tag.size != 0)
     }
 
-    /// Reads a raw byte blob.
-    pub fn read_blob(&mut self) -> Result<&'a [u8]> {
-        let tag = self.read_tag_of(TagType::Blob)?;
-        self.read_bytes(tag.size)
-    }
-
     /// Skips one arbitrary serialized object (bounded by [`MAX_PARSE_DEPTH`]).
-    pub fn skip(&mut self) -> Result<()> {
+    pub(crate) fn skip(&mut self) -> Result<()> {
         self.skip_depth(0)
     }
 
@@ -182,44 +174,44 @@ impl<'a> Cursor<'a> {
 
 /// Parsed horizontal or vertical video timing dimension.
 #[derive(Copy, Clone, Default, Debug)]
-pub struct Dimension {
-    pub active: u32,
-    pub total: u32,
-    pub front_porch: u32,
-    pub sync_width: u32,
-    pub precise_sync_rate: i64,
+pub(crate) struct Dimension {
+    pub(crate) active: u32,
+    pub(crate) total: u32,
+    pub(crate) front_porch: u32,
+    pub(crate) sync_width: u32,
+    pub(crate) precise_sync_rate: i64,
 }
 
 /// One firmware-advertised color mode inside `ColorElements` / `TimingElements`.
 #[derive(Copy, Clone, Default, Debug)]
-pub struct ParsedColorMode {
-    pub id: u32,
-    pub colorimetry: u32,
-    pub depth: u32,
-    pub dynamic_range: u32,
-    pub eotf: u32,
-    pub pixel_encoding: u32,
-    pub score: i64,
-    pub is_virtual: bool,
+pub(crate) struct ParsedColorMode {
+    pub(crate) id: u32,
+    pub(crate) colorimetry: u32,
+    pub(crate) depth: u32,
+    pub(crate) dynamic_range: u32,
+    pub(crate) eotf: u32,
+    pub(crate) pixel_encoding: u32,
+    pub(crate) score: i64,
+    pub(crate) is_virtual: bool,
 }
 
 /// One firmware-advertised timing mode inside `TimingElements`.
 #[derive(Default, Debug)]
-pub struct ParsedTimingMode {
-    pub id: u32,
-    pub h: Dimension,
-    pub v: Dimension,
-    pub min_vrr: u32,
-    pub max_vrr: u32,
-    pub is_preferred: bool,
-    pub is_virtual: bool,
-    pub score: i64,
-    pub color_modes: KVec<ParsedColorMode>,
+pub(crate) struct ParsedTimingMode {
+    pub(crate) id: u32,
+    pub(crate) h: Dimension,
+    pub(crate) v: Dimension,
+    pub(crate) min_vrr: u32,
+    pub(crate) max_vrr: u32,
+    pub(crate) is_preferred: bool,
+    pub(crate) is_virtual: bool,
+    pub(crate) score: i64,
+    pub(crate) color_modes: KVec<ParsedColorMode>,
 }
 
 impl ParsedTimingMode {
     /// Fallibly clones this parsed timing mode using `GFP_KERNEL`.
-    pub fn try_clone(&self) -> Result<Self> {
+    pub(crate) fn try_clone(&self) -> Result<Self> {
         let mut color_modes = KVec::with_capacity(self.color_modes.len(), GFP_KERNEL)?;
         for &c in self.color_modes.iter() {
             color_modes.push(c, GFP_KERNEL)?;
@@ -238,12 +230,12 @@ impl ParsedTimingMode {
     }
     /// Returns true if this mode supports Variable Refresh Rate.
     #[inline]
-    pub fn is_vrr(&self) -> bool {
+    pub(crate) fn is_vrr(&self) -> bool {
         self.min_vrr > 0 && self.max_vrr > self.min_vrr
     }
 
     /// Computes vertical refresh rate in Hz (rounded) from `v.precise_sync_rate` (16.16 fixed).
-    pub fn vrefresh_hz(&self) -> u32 {
+    pub(crate) fn vrefresh_hz(&self) -> u32 {
         if self.v.precise_sync_rate <= 0 {
             return 60;
         }
@@ -251,7 +243,7 @@ impl ParsedTimingMode {
     }
 
     /// Computes DRM pixel clock in kHz from `h.total * v.total * v.precise_sync_rate / 2^16 / 1000`.
-    pub fn clock_khz(&self) -> u32 {
+    pub(crate) fn clock_khz(&self) -> u32 {
         let pixels = (self.h.total as u64).saturating_mul(self.v.total as u64);
         let rate = if self.v.precise_sync_rate > 0 {
             self.v.precise_sync_rate as u64
@@ -265,19 +257,19 @@ impl ParsedTimingMode {
 
 /// Parsed physical display attributes from `DisplayAttributes`.
 #[derive(Copy, Clone, Default, Debug)]
-pub struct ParsedDisplayAttrs {
-    pub width_mm: u32,
-    pub height_mm: u32,
-    pub max_nits: u32,
-    pub min_nits: u32,
+pub(crate) struct ParsedDisplayAttrs {
+    pub(crate) width_mm: u32,
+    pub(crate) height_mm: u32,
+    pub(crate) max_nits: u32,
+    pub(crate) min_nits: u32,
 }
 
 /// Parsed AFK/EPIC announcement metadata (`EPICName` + `EPICUnit`).
 #[derive(Clone, Debug)]
-pub struct ParsedEpicAnnounce {
-    pub name: [u8; 64],
-    pub name_len: usize,
-    pub unit: i64,
+pub(crate) struct ParsedEpicAnnounce {
+    pub(crate) name: [u8; 64],
+    pub(crate) name_len: usize,
+    pub(crate) unit: i64,
 }
 
 impl Default for ParsedEpicAnnounce {
@@ -287,13 +279,6 @@ impl Default for ParsedEpicAnnounce {
             name_len: 0,
             unit: 0,
         }
-    }
-}
-
-impl ParsedEpicAnnounce {
-    /// Returns the parsed `EPICName` as a `&str`.
-    pub fn name_str(&self) -> &str {
-        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("")
     }
 }
 
@@ -340,7 +325,7 @@ fn parse_color_modes_array(c: &mut Cursor<'_>) -> Result<KVec<ParsedColorMode>> 
 }
 
 /// Parses a `TimingElements` binary serialized array into typed timing modes.
-pub fn parse_timing_elements(blob: &[u8]) -> Result<KVec<ParsedTimingMode>> {
+pub(crate) fn parse_timing_elements(blob: &[u8]) -> Result<KVec<ParsedTimingMode>> {
     let mut c = Cursor::new(blob)?;
     let arr = c.read_tag_of(TagType::Array)?;
     let mut modes = KVec::new();
@@ -374,13 +359,13 @@ pub fn parse_timing_elements(blob: &[u8]) -> Result<KVec<ParsedTimingMode>> {
 }
 
 /// Parses a standalone `ColorElements` serialized array.
-pub fn parse_color_elements(blob: &[u8]) -> Result<KVec<ParsedColorMode>> {
+pub(crate) fn parse_color_elements(blob: &[u8]) -> Result<KVec<ParsedColorMode>> {
     let mut c = Cursor::new(blob)?;
     parse_color_modes_array(&mut c)
 }
 
 /// Parses `DisplayAttributes` dictionary for physical dimensions and luminance range.
-pub fn parse_display_attributes(blob: &[u8]) -> Result<ParsedDisplayAttrs> {
+pub(crate) fn parse_display_attributes(blob: &[u8]) -> Result<ParsedDisplayAttrs> {
     let mut c = Cursor::new(blob)?;
     let dict = c.read_tag_of(TagType::Dictionary)?;
     let mut attrs = ParsedDisplayAttrs::default();
@@ -406,7 +391,7 @@ pub fn parse_display_attributes(blob: &[u8]) -> Result<ParsedDisplayAttrs> {
 }
 
 /// Parses an AFK/EPIC service announcement dictionary (`EPICName` / `EPICUnit`).
-pub fn parse_epic_announce(blob: &[u8]) -> Result<ParsedEpicAnnounce> {
+pub(crate) fn parse_epic_announce(blob: &[u8]) -> Result<ParsedEpicAnnounce> {
     let mut c = Cursor::new(blob)?;
     let dict = c.read_tag_of(TagType::Dictionary)?;
     let mut out = ParsedEpicAnnounce::default();
@@ -429,23 +414,4 @@ pub fn parse_epic_announce(blob: &[u8]) -> Result<ParsedEpicAnnounce> {
         return Err(ENOENT);
     }
     Ok(out)
-}
-
-/// Parses a `powerlog-service` dictionary for actual display brightness in millinits.
-pub fn parse_powerlog_mnits(blob: &[u8]) -> Result<u32> {
-    let mut c = Cursor::new(blob)?;
-    let dict = c.read_tag_of(TagType::Dictionary)?;
-    let mut mnits: Option<u32> = None;
-    for _ in 0..dict.size {
-        let key = c.read_string()?;
-        if key == "mNits" {
-            let v = c.read_i64()?;
-            if v >= 0 {
-                mnits = Some(v.clamp(0, u32::MAX as i64) as u32);
-            }
-        } else {
-            c.skip()?;
-        }
-    }
-    mnits.ok_or(ENOENT)
 }

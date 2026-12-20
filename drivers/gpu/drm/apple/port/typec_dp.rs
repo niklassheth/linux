@@ -18,7 +18,7 @@ use crate::shim;
 use crate::transport::dptx::DptxPhyOps;
 
 /// Physical USB-C DP Alt-Mode port backed by `atcphy` + `typec_mux`.
-pub struct TypecDpPort {
+pub(crate) struct TypecDpPort {
     id: PortId,
     dptx_target: (u8, u8),
     phy: *mut c_void,
@@ -60,7 +60,7 @@ unsafe extern "C" fn typec_mux_callback(ctx: *mut c_void, hpd: bool, irq: bool, 
 
 impl TypecDpPort {
     /// Constructs a USB-C DP port from a probed platform `struct device *`.
-    pub fn from_device(id: PortId, dev_raw: *mut c_void, dptx_target: (u8, u8)) -> Result<Arc<Self>> {
+    pub(crate) fn from_device(id: PortId, dev_raw: *mut c_void, dptx_target: (u8, u8)) -> Result<Arc<Self>> {
         let mut phy = core::ptr::null_mut();
         // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
         let mut ret = unsafe {
@@ -251,14 +251,6 @@ impl OutputPort for TypecDpPort {
             hpd: self.hpd.load(Ordering::Acquire),
             irq: self.irq_pending.swap(false, Ordering::AcqRel),
             dp_mode: self.dp_max_lanes.load(Ordering::Acquire),
-        }
-    }
-
-    fn xbar_mux_index(&self, engine_ufp: u32) -> Option<u32> {
-        if self.xbar_mux.is_null() {
-            None
-        } else {
-            Some(engine_ufp)
         }
     }
 

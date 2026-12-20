@@ -6,41 +6,37 @@
 //! All firmware IPC (AFK/EPIC rings, DPTX, AV/EDID, and System/iBoot) lives
 //! cleanly in Rust on top of `kernel::soc::apple::rtkit`.
 
-pub mod afk;
-pub mod av;
-pub mod dptx;
-pub mod system;
+pub(crate) mod afk;
+pub(crate) mod av;
+pub(crate) mod dptx;
+pub(crate) mod system;
 
 /// Standard DCP RTKit application endpoint numbers (M4 26.6+ & M5 27.3+).
-pub mod endpoints {
+pub(crate) mod endpoints {
     /// System / powerlog AFK endpoint.
-    pub const SYSTEM: u8 = 0x20;
+    pub(crate) const SYSTEM: u8 = 0x20;
     /// DCP expert / diagnostics AFK endpoint.
-    pub const DCP_EXPERT: u8 = 0x22;
+    pub(crate) const DCP_EXPERT: u8 = 0x22;
     /// Internal iBoot `disp0-service` AFK endpoint.
-    pub const DISP0: u8 = 0x23;
+    pub(crate) const DISP0: u8 = 0x23;
     /// DP/HDMI AV link-controller endpoint (`dcpav-controller-epic`, `dcpdp-controller-epic`).
-    pub const DPAVCTRL: u8 = 0x24;
+    pub(crate) const DPAVCTRL: u8 = 0x24;
     /// Auxiliary compact endpoint 0x25.
-    pub const EPIC25: u8 = 0x25;
+    pub(crate) const EPIC25: u8 = 0x25;
     /// DP SAC endpoint (`dcpav-sac-epic`).
-    pub const DPSAC: u8 = 0x26;
+    pub(crate) const DPSAC: u8 = 0x26;
     /// DP device endpoint (`dcpdp-device-epic`).
-    pub const DPDEV: u8 = 0x27;
+    pub(crate) const DPDEV: u8 = 0x27;
     /// DP/HDMI AV service (EDID) AFK endpoint (`dcpav-service-epic`).
-    pub const DPAVSERV: u8 = 0x28;
+    pub(crate) const DPAVSERV: u8 = 0x28;
     /// DP/HDMI audio & CEC AFK endpoint (`dcpav-audio-interface-epic`).
-    pub const AV: u8 = 0x29;
-    /// Default M4/M5 DPTX port endpoint (`0x2c` on M4 Max `t6041-dcpext`).
-    pub const DPTX_DEFAULT: u8 = 0x2a;
+    pub(crate) const AV: u8 = 0x29;
     /// HDCP interface AFK endpoint (`dcpdptx-hdcp-interface`).
-    pub const HDCP: u8 = 0x2b;
+    pub(crate) const HDCP: u8 = 0x2b;
     /// Auxiliary compact endpoint 0x2c (or DPTX on `t6041-dcpext`).
-    pub const EPIC2C: u8 = 0x2c;
+    pub(crate) const EPIC2C: u8 = 0x2c;
     /// Remote allocator AFK endpoint.
-    pub const REMOTE_ALLOC: u8 = 0x2d;
-    /// Protected-host secondary queue endpoint (M5/exclave).
-    pub const PROTECTED_HOST: u8 = 0x30;
+    pub(crate) const REMOTE_ALLOC: u8 = 0x2d;
     /// IOMFB 6-context shared-memory RPC endpoint.
-    pub const IOMFB: u8 = 0x37;
+    pub(crate) const IOMFB: u8 = 0x37;
 }

@@ -23,53 +23,49 @@ use crate::iface::Rect;
 
 /// DRM FourCC helper matching `<drm/drm_fourcc.h>`.
 #[inline]
-pub const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+pub(crate) const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
 }
 
 /// Standard DRM pixel formats supported by Apple M4+ display pipes.
-pub mod drm_fmt {
+pub(crate) mod drm_fmt {
     use super::fourcc;
-    pub const XRGB8888: u32 = fourcc(b'X', b'R', b'2', b'4');
-    pub const ARGB8888: u32 = fourcc(b'A', b'R', b'2', b'4');
-    pub const XBGR8888: u32 = fourcc(b'X', b'B', b'2', b'4');
-    pub const ABGR8888: u32 = fourcc(b'A', b'B', b'2', b'4');
-    pub const XRGB2101010: u32 = fourcc(b'X', b'R', b'3', b'0');
-    pub const ARGB2101010: u32 = fourcc(b'A', b'R', b'3', b'0');
-    pub const ABGR16161616F: u32 = fourcc(b'A', b'B', b'4', b'H');
-    pub const NV12: u32 = fourcc(b'N', b'V', b'1', b'2');
-    pub const P010: u32 = fourcc(b'P', b'0', b'1', b'0');
-    pub const P030: u32 = fourcc(b'P', b'0', b'3', b'0');
+    pub(crate) const XRGB8888: u32 = fourcc(b'X', b'R', b'2', b'4');
+    pub(crate) const ARGB8888: u32 = fourcc(b'A', b'R', b'2', b'4');
+    pub(crate) const XBGR8888: u32 = fourcc(b'X', b'B', b'2', b'4');
+    pub(crate) const ABGR8888: u32 = fourcc(b'A', b'B', b'2', b'4');
+    pub(crate) const XRGB2101010: u32 = fourcc(b'X', b'R', b'3', b'0');
+    pub(crate) const ARGB2101010: u32 = fourcc(b'A', b'R', b'3', b'0');
+    pub(crate) const ABGR16161616F: u32 = fourcc(b'A', b'B', b'4', b'H');
+    pub(crate) const NV12: u32 = fourcc(b'N', b'V', b'1', b'2');
+    pub(crate) const P010: u32 = fourcc(b'P', b'0', b'1', b'0');
+    pub(crate) const P030: u32 = fourcc(b'P', b'0', b'3', b'0');
 }
 
 /// DCP wire pixel format codes (matching `iomfb_plane.h`).
-pub mod dcp_fmt {
+pub(crate) mod dcp_fmt {
     use super::fourcc;
-    pub const BGRA: u32 = fourcc(b'A', b'R', b'G', b'B');
-    pub const RGBA: u32 = fourcc(b'A', b'B', b'G', b'R');
-    pub const AHGR: u32 = fourcc(b'A', b'h', b'G', b'R');
-    pub const W30R: u32 = fourcc(b'r', b'0', b'3', b'w');
-    pub const L10R: u32 = fourcc(b'r', b'0', b'1', b'l');
-    pub const Y420V: u32 = fourcc(b'v', b'0', b'2', b'4');
-    pub const Y420F: u32 = fourcc(b'f', b'0', b'2', b'4');
-    pub const X420: u32 = fourcc(b'0', b'2', b'4', b'x');
-    pub const XF20: u32 = fourcc(b'0', b'2', b'f', b'x');
-    pub const P420: u32 = fourcc(b'0', b'2', b'4', b'p');
-    pub const PF20: u32 = fourcc(b'0', b'2', b'f', b'p');
+    pub(crate) const BGRA: u32 = fourcc(b'A', b'R', b'G', b'B');
+    pub(crate) const RGBA: u32 = fourcc(b'A', b'B', b'G', b'R');
+    pub(crate) const AHGR: u32 = fourcc(b'A', b'h', b'G', b'R');
+    pub(crate) const L10R: u32 = fourcc(b'r', b'0', b'1', b'l');
+    pub(crate) const Y420V: u32 = fourcc(b'v', b'0', b'2', b'4');
+    pub(crate) const Y420F: u32 = fourcc(b'f', b'0', b'2', b'4');
+    pub(crate) const X420: u32 = fourcc(b'0', b'2', b'4', b'x');
+    pub(crate) const XF20: u32 = fourcc(b'0', b'2', b'f', b'x');
+    pub(crate) const P420: u32 = fourcc(b'0', b'2', b'4', b'p');
+    pub(crate) const PF20: u32 = fourcc(b'0', b'2', b'f', b'p');
 }
 
 /// DRM format modifiers supported for scanout.
-pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+pub(crate) const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 /// `DRM_FORMAT_MOD_APPLE_GPU_TILED` vendor prefix (`0x0c`).
-pub const DRM_FORMAT_MOD_VENDOR_APPLE: u64 = 0x0c;
-/// Interchange compressed/tiled layout (`FOURCC_MOD_APPLE_INTERCHANGE` family).
-pub const DRM_FORMAT_MOD_APPLE_INTERCHANGE_MASK: u64 = 0xff00_0000_0000_0000;
+pub(crate) const DRM_FORMAT_MOD_VENDOR_APPLE: u64 = 0x0c;
 
 /// DCP colorspace wire IDs.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u8)]
-pub enum DcpColorspace {
-    BgSrgb = 0,
+pub(crate) enum DcpColorspace {
     Bt601 = 1,
     Bt709 = 2,
     BgBt2020 = 9,
@@ -79,49 +75,38 @@ pub enum DcpColorspace {
 /// DCP transfer function wire IDs.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u8)]
-pub enum DcpXferFunc {
-    Bt601 = 1,
-    Bt1886 = 2,
+pub(crate) enum DcpXferFunc {
     Sdr = 13,
-    Hdr = 16,
 }
 
 /// Plane framebuffer geometry passed from KMS atomic state.
 #[derive(Copy, Clone, Debug)]
-pub struct PlaneFrameDesc {
-    /// Plane index on the CRTC (`0..max_planes`).
-    pub plane_idx: u8,
+pub(crate) struct PlaneFrameDesc {
     /// DRM FourCC (`drm_fmt::*`).
-    pub drm_format: u32,
+    pub(crate) drm_format: u32,
     /// DRM format modifier (`0` = linear).
-    pub modifier: u64,
+    pub(crate) modifier: u64,
     /// Framebuffer pixel dimensions.
-    pub fb_width: u32,
-    pub fb_height: u32,
+    pub(crate) fb_width: u32,
+    pub(crate) fb_height: u32,
     /// Source rectangle in integer pixels.
-    pub src: Rect,
+    pub(crate) src: Rect,
     /// Destination rectangle on CRTC in integer pixels.
-    pub dst: Rect,
-    /// Number of color planes (`1` for RGB, `2` for NV12/P010/P030).
-    pub num_planes: u8,
+    pub(crate) dst: Rect,
     /// Per-plane byte strides.
-    pub pitches: [u32; 3],
+    pub(crate) pitches: [u32; 3],
     /// Per-plane byte offsets from BO base.
-    pub offsets: [u32; 3],
+    pub(crate) offsets: [u32; 3],
     /// Per-plane DART IOVA (`dva`) visible to the display pipe.
-    pub iovas: [u64; 3],
+    pub(crate) iovas: [u64; 3],
     /// Total backing buffer size in bytes.
-    pub buf_size: u32,
+    pub(crate) buf_size: u32,
     /// YCbCr full range (`true`) vs limited/video range (`false`).
-    pub full_range: bool,
+    pub(crate) full_range: bool,
     /// YCbCr encoding (`0`=BT601, `1`=BT709, `2`=BT2020).
-    pub ycbcr_encoding: u8,
-    /// Whether this plane carries HDR PQ (ST 2084) content.
-    pub is_hdr: bool,
+    pub(crate) ycbcr_encoding: u8,
     /// Whether alpha channel is premultiplied.
-    pub premultiplied: bool,
-    /// Whether async tearing flip is requested.
-    pub tearing_allowed: bool,
+    pub(crate) premultiplied: bool,
 }
 
 /// Wire layout of `struct dcp_plane_info` (76 bytes, packed).
@@ -209,7 +194,6 @@ const _: () = assert!(size_of::<DcpSurfaceWire>() == DCP_SURFACE_BASE_SIZE);
 #[derive(Copy, Clone)]
 struct FormatInfo {
     dcp_format: u32,
-    pix_size: u16,
     pel_w: u8,
     pel_h: u8,
     plane_cnt: u32,
@@ -221,7 +205,6 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
     match drm_format {
         drm_fmt::XRGB8888 => Ok(FormatInfo {
             dcp_format: dcp_fmt::BGRA,
-            pix_size: 4,
             pel_w: 1,
             pel_h: 1,
             plane_cnt: 1,
@@ -230,7 +213,6 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
         }),
         drm_fmt::ARGB8888 => Ok(FormatInfo {
             dcp_format: dcp_fmt::BGRA,
-            pix_size: 4,
             pel_w: 1,
             pel_h: 1,
             plane_cnt: 1,
@@ -239,7 +221,6 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
         }),
         drm_fmt::XBGR8888 => Ok(FormatInfo {
             dcp_format: dcp_fmt::RGBA,
-            pix_size: 4,
             pel_w: 1,
             pel_h: 1,
             plane_cnt: 1,
@@ -248,7 +229,6 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
         }),
         drm_fmt::ABGR8888 => Ok(FormatInfo {
             dcp_format: dcp_fmt::RGBA,
-            pix_size: 4,
             pel_w: 1,
             pel_h: 1,
             plane_cnt: 1,
@@ -261,7 +241,6 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
             }
             Ok(FormatInfo {
                 dcp_format: dcp_fmt::L10R,
-                pix_size: 4,
                 pel_w: 1,
                 pel_h: 1,
                 plane_cnt: 1,
@@ -275,7 +254,6 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
             }
             Ok(FormatInfo {
                 dcp_format: dcp_fmt::AHGR,
-                pix_size: 8,
                 pel_w: 1,
                 pel_h: 1,
                 plane_cnt: 1,
@@ -289,7 +267,6 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
             }
             Ok(FormatInfo {
                 dcp_format: if full_range { dcp_fmt::Y420F } else { dcp_fmt::Y420V },
-                pix_size: 1,
                 pel_w: 1,
                 pel_h: 1,
                 plane_cnt: 2,
@@ -303,7 +280,6 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
             }
             Ok(FormatInfo {
                 dcp_format: if full_range { dcp_fmt::XF20 } else { dcp_fmt::X420 },
-                pix_size: 2,
                 pel_w: 1,
                 pel_h: 1,
                 plane_cnt: 2,
@@ -317,7 +293,6 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
             }
             Ok(FormatInfo {
                 dcp_format: if full_range { dcp_fmt::PF20 } else { dcp_fmt::P420 },
-                pix_size: 4,
                 pel_w: 3,
                 pel_h: 1,
                 plane_cnt: 2,
@@ -330,7 +305,7 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
 }
 
 /// Validates a set of active planes against `caps` during DRM `atomic_check`.
-pub fn validate_planes(caps: &PlaneCaps, planes: &[PlaneFrameDesc]) -> Result<()> {
+pub(crate) fn validate_planes(caps: &PlaneCaps, planes: &[PlaneFrameDesc]) -> Result<()> {
     if planes.len() > caps.max_planes as usize {
         return Err(EINVAL);
     }
@@ -359,7 +334,7 @@ pub fn validate_planes(caps: &PlaneCaps, planes: &[PlaneFrameDesc]) -> Result<()
 }
 
 /// Builds a wire [`SurfaceModern`] and primary IOVA from a validated [`PlaneFrameDesc`].
-pub fn build_surface(
+pub(crate) fn build_surface(
     caps: &PlaneCaps,
     desc: &PlaneFrameDesc,
     surface_id: u32,
@@ -378,7 +353,7 @@ pub fn build_surface(
         drm_fmt::XRGB8888 | drm_fmt::XBGR8888 | drm_fmt::XRGB2101010
     );
     wire.is_tiled = if desc.modifier != DRM_FORMAT_MOD_LINEAR { 1 } else { 0 };
-    wire.is_tearing_allowed = if desc.tearing_allowed { 1 } else { 0 };
+    wire.is_tearing_allowed = 0;
     wire.is_premultiplied = if force_premul || (info.has_alpha && desc.premultiplied) {
         1
     } else {
@@ -396,14 +371,8 @@ pub fn build_surface(
     } else {
         0
     };
-    wire.xfer_func = if desc.is_hdr {
-        DcpXferFunc::Hdr as u8
-    } else {
-        DcpXferFunc::Sdr as u8
-    };
-    wire.colorspace = if desc.is_hdr {
-        DcpColorspace::BgBt2020 as u8
-    } else if info.is_yuv {
+    wire.xfer_func = DcpXferFunc::Sdr as u8;
+    wire.colorspace = if info.is_yuv {
         match desc.ycbcr_encoding {
             0 => DcpColorspace::Bt601 as u8,
             2 => DcpColorspace::BgBt2020 as u8,

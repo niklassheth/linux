@@ -19,10 +19,8 @@ struct appledrm_kms_plane_desc {
 	u8 num_planes;
 	u8 full_range;
 	u8 ycbcr_encoding;
-	u8 is_hdr;
 	u8 premultiplied;
-	u8 tearing_allowed;
-	u8 _pad;
+	u8 _pad[3];
 	u32 drm_format;
 	u64 modifier;
 	u32 fb_width;
@@ -41,8 +39,6 @@ struct appledrm_kms_mode_desc {
 	u16 hdisplay, hsync_start, hsync_end, htotal;
 	u16 vdisplay, vsync_start, vsync_end, vtotal;
 	u32 timing_mode_id;
-	u32 min_vrr;
-	u32 max_vrr;
 	u8 is_preferred;
 	u8 _pad[3];
 };
@@ -72,8 +68,7 @@ extern int appledrm_rs_crtc_atomic_check(u32 crtc_idx, u32 port_id,
 					 const struct appledrm_kms_plane_desc *planes,
 					 u32 nr_planes);
 extern void appledrm_rs_crtc_enable(u32 crtc_idx, u32 port_id,
-				    u32 hdisplay, u32 vdisplay, u32 vrefresh_hz,
-				    bool vrr_enabled, bool hdr_enabled);
+				    u32 hdisplay, u32 vdisplay, u32 vrefresh_hz);
 extern void appledrm_rs_crtc_disable(u32 crtc_idx, u32 port_id);
 /* Returns the id of the submitted swap, or a negative errno if none was submitted. */
 extern s64 appledrm_rs_crtc_flush(u32 crtc_idx, u32 port_id,

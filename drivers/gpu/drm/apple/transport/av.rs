@@ -4,6 +4,9 @@
 //! Rust `dcpav-audio-interface-epic` (`0x29`) and `dcpav-service-epic` (`0x24`)
 //! handlers for DisplayPort / HDMI audio, EDID retrieval, and future CEC.
 
+// Temporary until EDID and Audio commits wire up these handlers.
+#![allow(dead_code)]
+
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use kernel::prelude::*;
@@ -12,14 +15,14 @@ use crate::common::av::AudioCmdTable;
 use crate::transport::afk::{AfkEndpoint, AfkEndpointHandler, AnnouncedService};
 
 /// Handler for `DPAVSERV_ENDPOINT` (`0x24`): sink EDID retrieval.
-pub struct DpavServHandler {
+pub(crate) struct DpavServHandler {
     /// Channel ID of active `dcpav-service-epic` instance (`0` if detached).
-    pub channel: AtomicU32,
+    pub(crate) channel: AtomicU32,
 }
 
 impl DpavServHandler {
     /// Creates a new `dpavserv` handler.
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             channel: AtomicU32::new(0),
         }
@@ -27,7 +30,7 @@ impl DpavServHandler {
 
     /// Returns whether `dcpav-service-epic` is currently announced and ready.
     #[inline]
-    pub fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.channel.load(Ordering::Acquire) != 0
     }
 }
@@ -51,7 +54,7 @@ impl AfkEndpointHandler for DpavServHandler {
 }
 
 /// Handler for `AV_ENDPOINT` (`0x29`): DisplayPort / HDMI audio + CEC hook.
-pub struct AvServiceHandler {
+pub(crate) struct AvServiceHandler {
     cmds: AudioCmdTable,
     audio_channel: AtomicU32,
     cec_channel: AtomicU32,
@@ -60,7 +63,7 @@ pub struct AvServiceHandler {
 
 impl AvServiceHandler {
     /// Creates a new AV service handler using `cmds`.
-    pub const fn new(cmds: AudioCmdTable) -> Self {
+    pub(crate) const fn new(cmds: AudioCmdTable) -> Self {
         Self {
             cmds,
             audio_channel: AtomicU32::new(0),
@@ -70,7 +73,7 @@ impl AvServiceHandler {
     }
 
     /// Opens the AV audio service after DPTX link connect.
-    pub fn open(&self, ep: &AfkEndpoint) -> Result<()> {
+    pub(crate) fn open(&self, ep: &AfkEndpoint) -> Result<()> {
         let ch = self.audio_channel.load(Ordering::Acquire);
         if ch == 0 {
             return Err(ENODEV);
@@ -81,7 +84,7 @@ impl AvServiceHandler {
     }
 
     /// Closes the AV audio service before disconnect / power-down.
-    pub fn close(&self, ep: &AfkEndpoint) -> Result<()> {
+    pub(crate) fn close(&self, ep: &AfkEndpoint) -> Result<()> {
         let ch = self.audio_channel.load(Ordering::Acquire);
         if ch == 0 || !self.opened.swap(false, Ordering::AcqRel) {
             return Ok(());
@@ -91,7 +94,7 @@ impl AvServiceHandler {
     }
 
     /// Prepares audio stream with 24-byte sound cookie.
-    pub fn prepare(&self, ep: &AfkEndpoint, cookie: &[u8; 24]) -> Result<()> {
+    pub(crate) fn prepare(&self, ep: &AfkEndpoint, cookie: &[u8; 24]) -> Result<()> {
         let ch = self.audio_channel.load(Ordering::Acquire);
         if ch == 0 {
             return Err(ENODEV);
@@ -101,7 +104,7 @@ impl AvServiceHandler {
     }
 
     /// Starts the audio link.
-    pub fn start_link(&self, ep: &AfkEndpoint, cookie: &[u8; 24]) -> Result<()> {
+    pub(crate) fn start_link(&self, ep: &AfkEndpoint, cookie: &[u8; 24]) -> Result<()> {
         let ch = self.audio_channel.load(Ordering::Acquire);
         if ch == 0 {
             return Err(ENODEV);
@@ -111,7 +114,7 @@ impl AvServiceHandler {
     }
 
     /// Stops the audio link.
-    pub fn stop_link(&self, ep: &AfkEndpoint) -> Result<()> {
+    pub(crate) fn stop_link(&self, ep: &AfkEndpoint) -> Result<()> {
         let ch = self.audio_channel.load(Ordering::Acquire);
         if ch == 0 {
             return Ok(());
@@ -121,7 +124,7 @@ impl AvServiceHandler {
     }
 
     /// Unprepares the audio link.
-    pub fn unprepare(&self, ep: &AfkEndpoint) -> Result<()> {
+    pub(crate) fn unprepare(&self, ep: &AfkEndpoint) -> Result<()> {
         let ch = self.audio_channel.load(Ordering::Acquire);
         if ch == 0 {
             return Ok(());

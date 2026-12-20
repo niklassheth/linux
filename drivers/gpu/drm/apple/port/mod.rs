@@ -8,73 +8,42 @@
 //! controller (including the [`PanelController`] hook designed for M5 Pro
 //! `K114s` PROLED XDR OLED brightness / AOP `dcp-control` compensation).
 
-pub mod edp;
-pub mod hdmi;
-pub mod typec_dp;
+pub(crate) mod edp;
+pub(crate) mod hdmi;
+pub(crate) mod typec_dp;
 
 use kernel::prelude::*;
-use kernel::sync::Arc;
 
 use crate::iface::ConnectorType;
-use crate::transport::dptx::DptxPhyOps;
 
 /// Unique identifier for a registered physical output port in [`DisplayFabric`].
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
-pub struct PortId(pub u32);
+pub(crate) struct PortId(pub(crate) u32);
 
 /// Physical port kind.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum PortKind {
+pub(crate) enum PortKind {
     /// Internal eDP / mini-LED / PROLED XDR OLED panel.
     EdpPanel,
     /// Fixed HDMI port (`dptxphy` / `lpdptx-phy` + HPD/power/dp2hdmi GPIOs).
     FixedHdmi,
     /// USB-C DP Alt-Mode port (`atcphy` + `typec_mux` + HPD/IRQ).
     TypecDp,
-    /// USB4 / Thunderbolt DP-IN tunnel adapter (`dpin0`/`dpin1`).
-    Usb4DpIn,
-}
-
-/// Optional internal panel controller hook (smooth backlight, mini-LED, and
-/// M5 Pro `K114s` PROLED XDR OLED compensation / AOP `dcp-control` bridge).
-pub trait PanelController: Send + Sync {
-    /// Returns panel physical dimensions `(width_mm, height_mm)` if known.
-    fn size_mm(&self) -> Option<(u32, u32)>;
-    /// Returns notch height in pixels (`0` for non-notched panels).
-    fn notch_height(&self) -> u32 {
-        0
-    }
-    /// Maximum supported brightness in nits.
-    fn max_nits(&self) -> u32;
-    /// Stages a new requested brightness in nits (non-blocking — never sleeps
-    /// synchronously inside sysfs `update_status`).
-    fn set_target_nits(&self, nits: u32) -> Result<()>;
-    /// Reads current brightness (requested or firmware telemetry).
-    fn current_nits(&self) -> u32;
-    /// Hook invoked on panel wake before unblanking (e.g. OLED compensation /
-    /// AOP `dcp-control` handshake on `K114s`).
-    fn on_panel_prepare(&self) -> Result<()> {
-        Ok(())
-    }
-    /// Hook invoked on panel blank / sleep (e.g. OLED safe blanking).
-    fn on_panel_unprepare(&self) -> Result<()> {
-        Ok(())
-    }
 }
 
 /// Live connection state reported by a physical output port.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct PortLinkState {
+pub(crate) struct PortLinkState {
     /// Hotplug detect asserted.
-    pub hpd: bool,
+    pub(crate) hpd: bool,
     /// Pending short HPD IRQ pulse.
-    pub irq: bool,
+    pub(crate) irq: bool,
     /// Active Type-C DP pin assignment (`0` for non-Type-C ports).
-    pub dp_mode: u32,
+    pub(crate) dp_mode: u32,
 }
 
 /// Core trait implemented by every Layer-2 physical output port.
-pub trait OutputPort: Send + Sync {
+pub(crate) trait OutputPort: Send + Sync {
     /// Stable ID assigned at registration.
     fn id(&self) -> PortId;
     /// Human-readable port label (e.g. `"HDMI-A"`, `"USB-C-0"`, `"eDP-OLED"`).
@@ -85,8 +54,6 @@ pub trait OutputPort: Send + Sync {
     fn connector_type(&self) -> ConnectorType;
     /// Current live HPD / link state.
     fn link_state(&self) -> PortLinkState;
-    /// Crossbar mux index required when routing engine `engine_ufp` to this port.
-    fn xbar_mux_index(&self, engine_ufp: u32) -> Option<u32>;
     /// Powers up the port's PHY / HDMI power rails before link training.
     fn wake_phy(&self) -> Result<()>;
     /// Powers down the port's PHY / HDMI power rails after disconnect.
@@ -121,13 +88,5 @@ pub trait OutputPort: Send + Sync {
     /// Built-in panel camera notch height in pixels (`0` for non-notched displays).
     fn panel_notch_height(&self) -> u32 {
         0
-    }
-    /// Returns DPTX PHY callbacks if this port uses `dcpdptx-port-epic`.
-    fn dptx_phy(&self) -> Option<Arc<dyn DptxPhyOps>> {
-        None
-    }
-    /// Returns internal panel controller if this port drives a built-in panel.
-    fn panel(&self) -> Option<Arc<dyn PanelController>> {
-        None
     }
 }

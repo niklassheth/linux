@@ -5,8 +5,8 @@
 //! flush, CTM upload, connector detection, mode list population, and 24 MHz
 //! hardware-timestamp vblank conversion called by `shim/kms_shim.c`.
 
-pub mod color;
-pub mod plane;
+pub(crate) mod color;
+pub(crate) mod plane;
 
 use core::ffi::c_int;
 
@@ -16,7 +16,7 @@ use crate::coordinator;
 use crate::engine::iomfb::SwapSubmission;
 use crate::hw::wire_common::SWAP_SURFACES;
 use crate::iface::{ModeSelection, Rect};
-use crate::kms::color::{build_ctm_matrix_req, select_color_mode, ColorIntent};
+use crate::kms::color::{build_ctm_matrix_req, select_color_mode};
 use crate::kms::plane::{build_surface, validate_planes, PlaneFrameDesc};
 use crate::port::PortId;
 use crate::shim::{self, KmsModeDesc, KmsPlaneDesc};
@@ -29,7 +29,7 @@ const APPLE_CNTVCT_HZ: u64 = 24_000_000;
 /// `D590`/`D594` directly into `CLOCK_MONOTONIC` nanoseconds (`ktime_t`).
 ///
 /// Replaces the entire legacy `vblank.c` software phase-grid estimator!
-pub fn cntvct_to_ktime_ns(hw_ts_ticks: u64) -> u64 {
+pub(crate) fn cntvct_to_ktime_ns(hw_ts_ticks: u64) -> u64 {
     // SAFETY: reads ARM64 `CNTVCT_EL0` and kernel `ktime_get_ns()`.
     let (now_ticks, now_ns) = unsafe {
         (
@@ -52,7 +52,6 @@ pub fn cntvct_to_ktime_ns(hw_ts_ticks: u64) -> u64 {
 
 fn convert_plane_desc(raw: &KmsPlaneDesc) -> PlaneFrameDesc {
     PlaneFrameDesc {
-        plane_idx: raw.plane_idx,
         drm_format: raw.drm_format,
         modifier: raw.modifier,
         fb_width: raw.fb_width,
@@ -69,22 +68,19 @@ fn convert_plane_desc(raw: &KmsPlaneDesc) -> PlaneFrameDesc {
             w: raw.dst_w,
             h: raw.dst_h,
         },
-        num_planes: raw.num_planes,
         pitches: raw.pitches,
         offsets: raw.offsets,
         iovas: raw.iovas,
         buf_size: raw.buf_size,
         full_range: raw.full_range != 0,
         ycbcr_encoding: raw.ycbcr_encoding,
-        is_hdr: raw.is_hdr != 0,
         premultiplied: raw.premultiplied != 0,
-        tearing_allowed: raw.tearing_allowed != 0,
     }
 }
 
 /// Connector detect hook called by `shim/kms_shim.c`.
 #[no_mangle]
-pub extern "C" fn appledrm_rs_connector_detect(port_id: u32) -> bool {
+extern "C" fn appledrm_rs_connector_detect(port_id: u32) -> bool {
     let pid = PortId(port_id);
     // A built-in panel stays attached while its engine is blanked or parked,
     // even though firmware drops the sink for that time.
@@ -99,7 +95,7 @@ pub extern "C" fn appledrm_rs_connector_detect(port_id: u32) -> bool {
 
 /// Connector `get_modes` hook called by `shim/kms_shim.c`.
 #[no_mangle]
-pub unsafe extern "C" fn appledrm_rs_connector_get_modes(
+unsafe extern "C" fn appledrm_rs_connector_get_modes(
     port_id: u32,
     out_modes: *mut KmsModeDesc,
     max_modes: u32,
@@ -145,8 +141,6 @@ pub unsafe extern "C" fn appledrm_rs_connector_get_modes(
             vsync_end: vsync_end as u16,
             vtotal: m.v.total.max(vsync_end) as u16,
             timing_mode_id: m.id,
-            min_vrr: m.min_vrr,
-            max_vrr: m.max_vrr,
             is_preferred: if m.is_preferred { 1 } else { 0 },
             _pad: [0; 3],
         };
@@ -157,7 +151,7 @@ pub unsafe extern "C" fn appledrm_rs_connector_get_modes(
 /// CRTC `atomic_check` hook validating connector->engine routing and all active
 /// planes against `ChipConfig::plane_caps`.
 #[no_mangle]
-pub unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
+unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
     crtc_idx: u32,
     port_id: u32,
     planes: *const KmsPlaneDesc,
@@ -180,23 +174,19 @@ pub unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
     // SAFETY: caller passes a valid array of `nr_planes` descriptors.
     let raw_slice = unsafe { core::slice::from_raw_parts(planes, count) };
     let mut parsed = [PlaneFrameDesc {
-        plane_idx: 0,
         drm_format: 0,
         modifier: 0,
         fb_width: 0,
         fb_height: 0,
         src: Rect::default(),
         dst: Rect::default(),
-        num_planes: 0,
         pitches: [0; 3],
         offsets: [0; 3],
         iovas: [0; 3],
         buf_size: 0,
         full_range: false,
         ycbcr_encoding: 0,
-        is_hdr: false,
         premultiplied: false,
-        tearing_allowed: false,
     }; SWAP_SURFACES];
     for i in 0..count {
         parsed[i] = convert_plane_desc(&raw_slice[i]);
@@ -209,14 +199,12 @@ pub unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
 
 /// CRTC `atomic_enable` hook selecting matching timing + color mode and powering output on.
 #[no_mangle]
-pub extern "C" fn appledrm_rs_crtc_enable(
+extern "C" fn appledrm_rs_crtc_enable(
     crtc_idx: u32,
     port_id: u32,
     hdisplay: u32,
     vdisplay: u32,
     vrefresh_hz: u32,
-    vrr_enabled: bool,
-    hdr_enabled: bool,
 ) {
     let Some(fab) = coordinator::routed_fabric() else {
         return;
@@ -266,11 +254,6 @@ pub extern "C" fn appledrm_rs_crtc_enable(
         return;
     };
 
-    let intent = if hdr_enabled {
-        ColorIntent::Hdr10Pq
-    } else {
-        ColorIntent::Sdr
-    };
     let global_colors = eng.iomfb.color_modes().ok();
     let color_slice = if !tm.color_modes.is_empty() {
         tm.color_modes.as_slice()
@@ -279,8 +262,7 @@ pub extern "C" fn appledrm_rs_crtc_enable(
     } else {
         &[]
     };
-    let (color_id, boot_color_id) =
-        select_color_mode(&eng.cfg.hdr_caps, color_slice, intent).unwrap_or((0, None));
+    let (color_id, boot_color_id) = select_color_mode(color_slice).unwrap_or((0, None));
     if let Some(cm) = color_slice.iter().find(|c| c.id == color_id) {
         pr_info!(
             "appledrm: engine {} mode {}x{}@{}Hz timing={} color={} (enc={} depth={} eotf={} range={} col={} boot={:?})\n",
@@ -304,9 +286,6 @@ pub extern "C" fn appledrm_rs_crtc_enable(
         color_mode_id: color_id,
         bootstrap_color_mode_id: boot_color_id,
         mode_vrr: tm.is_vrr(),
-        vrr_requested: vrr_enabled && tm.is_vrr(),
-        min_vrr: tm.min_vrr,
-        max_vrr: tm.max_vrr,
     };
     if let Err(e) = eng.enable_output(sel) {
         pr_warn!("appledrm: engine {} enable_output failed: {:?}\n", crtc_idx, e);
@@ -315,7 +294,7 @@ pub extern "C" fn appledrm_rs_crtc_enable(
 
 /// CRTC `atomic_disable` hook aborting swaps and powering down display pipe.
 #[no_mangle]
-pub extern "C" fn appledrm_rs_crtc_disable(crtc_idx: u32, port_id: u32) {
+extern "C" fn appledrm_rs_crtc_disable(crtc_idx: u32, port_id: u32) {
     let Some(fab) = coordinator::routed_fabric() else {
         return;
     };
@@ -350,7 +329,7 @@ fn routed_engine(crtc_idx: u32, port_id: u32) -> Option<kernel::sync::Arc<crate:
 /// panel brightness to firmware. Returns the id of the submitted swap, or a
 /// negative errno if no swap was submitted.
 #[no_mangle]
-pub unsafe extern "C" fn appledrm_rs_crtc_flush(
+unsafe extern "C" fn appledrm_rs_crtc_flush(
     crtc_idx: u32,
     port_id: u32,
     planes: *const KmsPlaneDesc,
@@ -367,7 +346,7 @@ pub unsafe extern "C" fn appledrm_rs_crtc_flush(
         return ENODEV.to_errno() as i64;
     };
 
-    if has_ctm && !ctm9.is_null() && eng.cfg.hdr_caps.supports_ctm {
+    if has_ctm && !ctm9.is_null() && eng.cfg.supports_ctm {
         // SAFETY: `ctm9` points to 9 `u64` DRM CTM entries when `has_ctm` is true.
         let arr: &[u64; 9] = unsafe { &*(ctm9 as *const [u64; 9]) };
         let req = build_ctm_matrix_req(Some(arr));

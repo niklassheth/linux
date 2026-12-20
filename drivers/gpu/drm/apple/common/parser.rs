@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) The Gravity Linux Contributors
 
-//! Zero-trust parsers for DCP property transfers and compact OSObject dicts.
-
-use kernel::prelude::*;
+//! Zero-trust parsers for DCP compact OSObject dicts.
 
 use crate::iface::RefreshIntervals;
-
-/// Upper bound on firmware chunked property transfers (`D127`/`D128`/`D129`).
-/// Prevents a rogue coprocessor from exhausting kernel memory.
-pub const MAX_PROPERTY_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
 /// Parses a firmware `IOMFBDisplayRefresh` compact OSObject dictionary
 /// (`'d'` count followed by `'s'` key + `'n'` u64 entries), matching
 /// `dcp_parse_refresh_intervals()` in `iomfb_v26_6.c` with strict bounds checks.
-pub fn parse_refresh_intervals(data: &[u8]) -> Option<RefreshIntervals> {
+pub(crate) fn parse_refresh_intervals(data: &[u8]) -> Option<RefreshIntervals> {
     if data.len() < 5 || data[0] != b'd' {
         return None;
     }
@@ -69,60 +63,4 @@ pub fn parse_refresh_intervals(data: &[u8]) -> Option<RefreshIntervals> {
         return None;
     }
     Some(result)
-}
-
-/// Bounded accumulator for chunked OSSerialize property blobs (`D127`..`D129`).
-pub struct ChunkAccumulator {
-    buf: Option<KVec<u8>>,
-    expected_len: usize,
-}
-
-impl ChunkAccumulator {
-    /// Creates an idle chunk accumulator.
-    pub const fn new() -> Self {
-        Self {
-            buf: None,
-            expected_len: 0,
-        }
-    }
-
-    /// Starts a new chunked transfer (`prop_start`), rejecting oversized or
-    /// zero-length blobs.
-    pub fn start(&mut self, total_len: u32) -> Result<()> {
-        let len = total_len as usize;
-        if len == 0 || len > MAX_PROPERTY_BLOB_BYTES {
-            self.reset();
-            return Err(EMSGSIZE);
-        }
-        let mut v = KVec::with_capacity(len, GFP_KERNEL)?;
-        v.resize(len, 0, GFP_KERNEL)?;
-        self.buf = Some(v);
-        self.expected_len = len;
-        Ok(())
-    }
-
-    /// Copies one untrusted chunk (`prop_chunk`) into `[offset .. offset + len]`,
-    /// rejecting any out-of-bounds write.
-    pub fn push_chunk(&mut self, offset: u32, payload: &[u8]) -> Result<()> {
-        let buf = self.buf.as_mut().ok_or(EPROTO)?;
-        let start = offset as usize;
-        let end = start.checked_add(payload.len()).ok_or(EMSGSIZE)?;
-        if end > self.expected_len || end > buf.len() {
-            return Err(EMSGSIZE);
-        }
-        buf[start..end].copy_from_slice(payload);
-        Ok(())
-    }
-
-    /// Completes the transfer (`prop_end`), returning the assembled blob.
-    pub fn finish(&mut self) -> Option<KVec<u8>> {
-        self.expected_len = 0;
-        self.buf.take()
-    }
-
-    /// Discards any in-progress transfer.
-    pub fn reset(&mut self) {
-        self.buf = None;
-        self.expected_len = 0;
-    }
 }

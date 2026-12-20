@@ -6,7 +6,7 @@
 /// Physical connector type exposed to DRM.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u32)]
-pub enum ConnectorType {
+pub(crate) enum ConnectorType {
     /// External DisplayPort / USB-C DP alt-mode (`DRM_MODE_CONNECTOR_DisplayPort`).
     DisplayPort = 10,
     /// External HDMI (`DRM_MODE_CONNECTOR_HDMIA`).
@@ -17,64 +17,54 @@ pub enum ConnectorType {
 
 /// Display power transition kind passed to firmware `set_power_state`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum PowerTransition {
+pub(crate) enum PowerTransition {
     /// Normal active/idle transition.
     None,
     /// Display-off transition while engine stays alive.
     DisplayOff,
-    /// Restartable sleep transition.
-    RestartableSleep,
-    /// Full shutdown transition.
-    Shutdown,
 }
 
 /// Firmware `IOMFBDisplayRefresh` timing limits in 24 MHz native ticks.
 #[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
-pub struct RefreshIntervals {
+pub(crate) struct RefreshIntervals {
     /// Minimum refresh interval (highest refresh rate).
-    pub minimum: u64,
+    pub(crate) minimum: u64,
     /// Maximum refresh interval (lowest refresh rate).
-    pub maximum: u64,
+    pub(crate) maximum: u64,
     /// Refresh cadence step / lead time.
-    pub step: u64,
+    pub(crate) step: u64,
 }
 
 impl RefreshIntervals {
     /// Returns `true` if the intervals describe a valid VRR range.
     #[inline]
-    pub const fn is_valid_vrr(&self) -> bool {
+    pub(crate) const fn is_valid_vrr(&self) -> bool {
         self.minimum != 0 && self.maximum > self.minimum && self.step != 0
     }
 }
 
 /// 2D display rectangle in pixels.
 #[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
-pub struct Rect {
+pub(crate) struct Rect {
     /// Left X coordinate.
-    pub x: u32,
+    pub(crate) x: u32,
     /// Top Y coordinate.
-    pub y: u32,
+    pub(crate) y: u32,
     /// Width in pixels.
-    pub w: u32,
+    pub(crate) w: u32,
     /// Height in pixels.
-    pub h: u32,
+    pub(crate) h: u32,
 }
 
 /// Canonical mode selection passed to the IOMFB modeset sequence.
 #[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
-pub struct ModeSelection {
+pub(crate) struct ModeSelection {
     /// Firmware timing mode ID.
-    pub timing_mode_id: u32,
+    pub(crate) timing_mode_id: u32,
     /// Firmware color mode ID.
-    pub color_mode_id: u32,
+    pub(crate) color_mode_id: u32,
     /// Optional bootstrap color mode ID (for 26.6 two-step modeset).
-    pub bootstrap_color_mode_id: Option<u32>,
-    /// Whether this timing mode is VRR-capable.
-    pub mode_vrr: bool,
-    /// Whether userspace requested VRR on this commit.
-    pub vrr_requested: bool,
-    /// Minimum VRR interval / rate metadata.
-    pub min_vrr: u32,
-    /// Maximum VRR interval / rate metadata.
-    pub max_vrr: u32,
+    pub(crate) bootstrap_color_mode_id: Option<u32>,
+    /// Whether this timing mode requires VRR-style presentation timestamps.
+    pub(crate) mode_vrr: bool,
 }

@@ -13,7 +13,6 @@
 //!   headless-safe DRM card registration.
 
 #![recursion_limit = "2048"]
-#![allow(dead_code, unreachable_pub)]
 
 mod common;
 mod config;

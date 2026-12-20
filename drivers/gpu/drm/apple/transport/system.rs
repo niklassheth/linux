@@ -5,37 +5,23 @@
 //! and auxiliary compact endpoints (`dpdev`, `dpavctrl`, `dpsac`,
 //! `remotealloc`, `expert`, `epic25`, `epic2c`).
 
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use kernel::prelude::*;
 
 use crate::transport::afk::{AfkEndpointHandler, AnnouncedService, IncomingEpic};
 
 /// Handler for `SYSTEM_ENDPOINT` (`0x20`): `system` and `powerlog-service`.
-pub struct SystemEndpointHandler {
-    /// Latest actual panel brightness reported by firmware in integer nits (`-1` if unseen).
-    pub actual_nits: AtomicI32,
+pub(crate) struct SystemEndpointHandler {
     /// Announced `system` channel ID (`0` if not yet announced).
-    pub system_channel: AtomicU32,
+    pub(crate) system_channel: AtomicU32,
 }
 
 impl SystemEndpointHandler {
     /// Creates a fresh system endpoint handler.
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
-            actual_nits: AtomicI32::new(-1),
             system_channel: AtomicU32::new(0),
-        }
-    }
-
-    /// Returns the most recently reported firmware actual nits, if available.
-    #[inline]
-    pub fn actual_nits(&self) -> Option<u32> {
-        let v = self.actual_nits.load(Ordering::Acquire);
-        if v >= 0 {
-            Some(v as u32)
-        } else {
-            None
         }
     }
 }
@@ -47,22 +33,17 @@ impl AfkEndpointHandler for SystemEndpointHandler {
         }
         true
     }
-
-    fn on_report(&self, _msg: &IncomingEpic<'_>) -> Result<()> {
-        // Powerlog mNits telemetry parsing hooks directly into `self.actual_nits`.
-        Ok(())
-    }
 }
 
 /// Handler for `DISP0_ENDPOINT` (`0x23`) (`disp0-service` iBoot takeover).
-pub struct IbootEndpointHandler {
+pub(crate) struct IbootEndpointHandler {
     /// Channel ID of `disp0-service` once announced (`0` if absent).
-    pub channel: AtomicU32,
+    pub(crate) channel: AtomicU32,
 }
 
 impl IbootEndpointHandler {
     /// Creates a fresh iBoot endpoint handler.
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             channel: AtomicU32::new(0),
         }
@@ -86,7 +67,7 @@ impl AfkEndpointHandler for IbootEndpointHandler {
 
 /// Generic compact auxiliary endpoint handler for firmware-required endpoints
 /// (`dpdev`, `dpavctrl`, `dpsac`, `remotealloc`, `expert`, `epic25`, `epic2c`).
-pub struct AuxEndpointHandler;
+pub(crate) struct AuxEndpointHandler;
 
 impl AfkEndpointHandler for AuxEndpointHandler {
     fn on_announce(&self, svc: &AnnouncedService) -> bool {

@@ -23,24 +23,22 @@ use kernel::sync::{Arc, CondVar, CondVarTimeoutResult, Mutex};
 use kernel::time::msecs_to_jiffies;
 
 use crate::engine::os_parser::parse_epic_announce;
+use crate::engine::EngineTransportBridge;
 use crate::shim;
 
 /// Maximum coherent AFK ring DMA buffer size accepted from firmware (1 MiB).
-pub const AFK_MAX_RING_BYTES: usize = 1024 * 1024;
-
-/// Maximum logical EPIC channel / interface slots tracked per endpoint.
-pub const AFK_MAX_SERVICES: usize = 32;
+pub(crate) const AFK_MAX_RING_BYTES: usize = 1024 * 1024;
 
 /// Descriptor for a DMA-coherent ring buffer backing one AFK endpoint.
-pub struct AfkRingBuffer {
+pub(crate) struct AfkRingBuffer {
     /// CPU virtual pointer (coherent DMA allocation).
-    pub cpu_ptr: *mut u8,
+    pub(crate) cpu_ptr: *mut u8,
     /// Device IOVA visible to DCP via `dcp_dart`.
-    pub iova: u64,
+    pub(crate) iova: u64,
     /// Allocation size in bytes.
-    pub size: usize,
+    pub(crate) size: usize,
     /// Opaque host release cookie (device pointer for `dma_free_coherent`).
-    pub dev_raw: *mut core::ffi::c_void,
+    pub(crate) dev_raw: *mut core::ffi::c_void,
 }
 
 // SAFETY: `AfkRingBuffer` is only accessed under the endpoint's synchronized
@@ -51,7 +49,7 @@ unsafe impl Sync for AfkRingBuffer {}
 impl AfkRingBuffer {
     /// Reads a volatile `u32` at byte offset `off` inside the ring buffer.
     #[inline]
-    pub fn read_u32(&self, off: usize) -> Result<u32> {
+    pub(crate) fn read_u32(&self, off: usize) -> Result<u32> {
         let end = off.checked_add(4).ok_or(EINVAL)?;
         if end > self.size {
             return Err(EINVAL);
@@ -62,7 +60,7 @@ impl AfkRingBuffer {
 
     /// Writes a volatile `u32` at byte offset `off` inside the ring buffer.
     #[inline]
-    pub fn write_u32(&self, off: usize, val: u32) -> Result<()> {
+    pub(crate) fn write_u32(&self, off: usize, val: u32) -> Result<()> {
         let end = off.checked_add(4).ok_or(EINVAL)?;
         if end > self.size {
             return Err(EINVAL);
@@ -73,7 +71,7 @@ impl AfkRingBuffer {
     }
 
     /// Copies contiguous bytes out of the ring data region starting at `ring_off`.
-    pub fn read_linear(&self, layout: &RingLayout, ring_off: usize, dst: &mut [u8]) -> Result<()> {
+    pub(crate) fn read_linear(&self, layout: &RingLayout, ring_off: usize, dst: &mut [u8]) -> Result<()> {
         let end = ring_off.checked_add(dst.len()).ok_or(EMSGSIZE)?;
         if end > layout.data_size || layout.data_offset + layout.data_size > self.size {
             return Err(EMSGSIZE);
@@ -90,7 +88,7 @@ impl AfkRingBuffer {
     }
 
     /// Copies contiguous bytes into the ring data region starting at `ring_off`.
-    pub fn write_linear(&self, layout: &RingLayout, ring_off: usize, src: &[u8]) -> Result<()> {
+    pub(crate) fn write_linear(&self, layout: &RingLayout, ring_off: usize, src: &[u8]) -> Result<()> {
         let end = ring_off.checked_add(src.len()).ok_or(EMSGSIZE)?;
         if end > layout.data_size || layout.data_offset + layout.data_size > self.size {
             return Err(EMSGSIZE);
@@ -109,47 +107,41 @@ impl AfkRingBuffer {
 
 /// Decoded service announcement metadata received over AFK/EPIC.
 #[derive(Clone, Debug)]
-pub struct AnnouncedService {
+pub(crate) struct AnnouncedService {
     /// Logical EPIC channel (legacy) or compact interface ID.
-    pub channel: u32,
+    pub(crate) channel: u32,
     /// Unit index (e.g. DPTX port 0/1; `-1` if none).
-    pub unit: i64,
+    pub(crate) unit: i64,
     /// Service name bytes (ASCII, NUL-trimmed).
-    pub name: [u8; 64],
+    pub(crate) name: [u8; 64],
     /// Length of valid bytes in `name`.
-    pub name_len: usize,
+    pub(crate) name_len: usize,
     /// Whether this endpoint uses compact EPIC framing.
-    pub compact: bool,
+    pub(crate) compact: bool,
 }
 
 impl AnnouncedService {
     /// Returns the service name as a UTF-8 string slice.
-    pub fn name_str(&self) -> &str {
+    pub(crate) fn name_str(&self) -> &str {
         core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("")
     }
 }
 
 /// Incoming EPIC call or asynchronous report routed to a registered service.
-pub struct IncomingEpic<'a> {
-    /// Logical channel / compact interface ID.
-    pub channel: u32,
-    /// EPIC category (`Report`, `Notify`, `Command`, `Reply`).
-    pub category: u8,
-    /// EPIC subtype (e.g. `EpicSubtype::StdService` = `0xc0`).
-    pub subtype: u16,
+pub(crate) struct IncomingEpic<'a> {
     /// Optional command group & index if wrapped in [`EpicServiceCall`].
-    pub group: u16,
+    pub(crate) group: u16,
     /// Command index within `group`.
-    pub command: u32,
+    pub(crate) command: u32,
     /// Request tag / compact descriptor status echoed back on reply.
-    pub tag: u32,
+    pub(crate) tag: u32,
     /// Payload slice.
-    pub payload: &'a [u8],
+    pub(crate) payload: &'a [u8],
 }
 
 /// Callback trait implemented by each DCP endpoint consumer (`system`, `dptx`,
 /// `av`, `dpavserv`, `iboot`, and generic compact aux endpoints).
-pub trait AfkEndpointHandler: Send + Sync {
+pub(crate) trait AfkEndpointHandler: Send + Sync {
     /// Called when firmware announces a service on this endpoint.
     ///
     /// Return `true` to automatically send compact service start (`0x12`) for
@@ -180,16 +172,6 @@ pub trait AfkEndpointHandler: Send + Sync {
     }
 }
 
-/// Outbound mailbox sink used by [`AfkEndpoint`] to transmit 64-bit RTKit words.
-pub trait RtkitTx: Send + Sync {
-    /// Sends a 64-bit message on RTKit endpoint `ep`.
-    fn send(&self, ep: u8, msg: u64) -> Result<()>;
-    /// Allocates a coherent DMA ring buffer of `size` bytes for an AFK endpoint.
-    fn alloc_ring(&self, size: usize) -> Result<AfkRingBuffer>;
-    /// Frees a previously allocated coherent DMA ring buffer.
-    fn free_ring(&self, buf: AfkRingBuffer);
-}
-
 struct PendingReply {
     channel: u32,
     req_status: u32,
@@ -218,9 +200,9 @@ struct AfkRingState {
 
 /// One RTKit AFK/EPIC application endpoint (e.g. `0x20`, `0x24`, `0x29`, `0x2a`).
 #[pin_data(PinnedDrop)]
-pub struct AfkEndpoint {
+pub(crate) struct AfkEndpoint {
     /// RTKit endpoint number (`0x20..=0x3f`).
-    pub ep: u8,
+    pub(crate) ep: u8,
     /// Whether multi-fragment compact TX packets must wait for ring drain.
     drain_compact_fragments: bool,
     /// Whether endpoint has received `StartAck`.
@@ -230,7 +212,7 @@ pub struct AfkEndpoint {
     /// Cached sequence counter for legacy headers.
     next_seq: AtomicU16,
     /// Transport sink back to owning `DcpEngine`.
-    tx: Arc<dyn RtkitTx>,
+    tx: Arc<EngineTransportBridge>,
     /// Endpoint-specific service handler.
     handler: Arc<dyn AfkEndpointHandler>,
     /// Serializes multi-fragment compact TX messages so fragments never interleave.
@@ -246,10 +228,10 @@ pub struct AfkEndpoint {
 
 impl AfkEndpoint {
     /// Creates a new AFK endpoint bound to `ep`, `tx`, and `handler`.
-    pub fn new(
+    pub(crate) fn new(
         ep: u8,
         drain_compact_fragments: bool,
-        tx: Arc<dyn RtkitTx>,
+        tx: Arc<EngineTransportBridge>,
         handler: Arc<dyn AfkEndpointHandler>,
     ) -> Result<Arc<Self>> {
         let state = AfkRingState {
@@ -284,36 +266,30 @@ impl AfkEndpoint {
 
     /// Returns whether this endpoint has completed RBEP `StartAck`.
     #[inline]
-    pub fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
 
     /// Returns whether this endpoint is speaking compact EPIC framing.
-    pub fn is_compact(&self) -> bool {
+    pub(crate) fn is_compact(&self) -> bool {
         self.state.lock().compact
     }
 
     /// Initiates the RBEP handshake (`RBEP_INIT`) after `rtkit.start_endpoint(ep)`.
-    pub fn start(&self) -> Result<()> {
+    pub(crate) fn start(&self) -> Result<()> {
         self.tx.send(self.ep, RbepOpcode::Init.encode(0))
     }
 
     /// Sends compact service start (`type=0x12, category=0, unk=1`) for `channel`.
-    pub fn start_service(&self, channel: u32) -> Result<()> {
+    pub(crate) fn start_service(&self, channel: u32) -> Result<()> {
         if !self.is_compact() {
             return Ok(());
         }
         self.send_compact(channel as u16, 0x12, 0, &[])
     }
 
-    /// Requests graceful RBEP shutdown (`RBEP_SHUTDOWN`) prior to full teardown.
-    pub fn shutdown(&self) -> Result<()> {
-        self.ready.store(false, Ordering::Release);
-        self.tx.send(self.ep, RbepOpcode::Shutdown.encode(0))
-    }
-
     /// Waits up to `timeout_ms` for `StartAck` after `start()` was sent.
-    pub fn wait_ready(&self, timeout_ms: u32) -> Result<()> {
+    pub(crate) fn wait_ready(&self, timeout_ms: u32) -> Result<()> {
         if self.is_ready() {
             return Ok(());
         }
@@ -403,17 +379,17 @@ impl AfkEndpoint {
 
     /// Quiesces this compact AFK ring for retained engine sleep (`control 2 -> 3`)
     /// without destroying ring allocations or announced service channels.
-    pub fn retained_idle(&self) -> Result<()> {
+    pub(crate) fn retained_idle(&self) -> Result<()> {
         self.retained_control(2, 3)
     }
 
     /// Reconnects this compact AFK ring after retained engine wake (`control 4 -> 5`).
-    pub fn retained_resume(&self) -> Result<()> {
+    pub(crate) fn retained_resume(&self) -> Result<()> {
         self.retained_control(4, 5)
     }
 
     /// Dispatches one 64-bit RTKit message received on `self.ep`.
-    pub fn handle_rtkit_msg(&self, raw: u64) -> Result<()> {
+    pub(crate) fn handle_rtkit_msg(&self, raw: u64) -> Result<()> {
         if (raw >> 48) == (RbepOpcode::InitAck as u64) {
             return Ok(());
         }
@@ -710,9 +686,6 @@ impl AfkEndpoint {
         // Asynchronous compact report / notification (`cat=0`).
         if category == 0 {
             let incoming = IncomingEpic {
-                channel: intf_id as u32,
-                category: EpicCategory::Report as u8,
-                subtype,
                 group: 0,
                 command: 0,
                 tag: 0,
@@ -788,9 +761,6 @@ impl AfkEndpoint {
             .copy_from_slice(&body[size_of::<CompactEpicDesc>()..min_len]);
 
         let incoming = IncomingEpic {
-            channel: intf_id as u32,
-            category: EpicCategory::Command as u8,
-            subtype: EpicSubtype::StdService as u16,
             group: call.group.get(),
             command: call.command.get(),
             tag: req_desc.status.get(),
@@ -864,9 +834,6 @@ impl AfkEndpoint {
         };
 
         let incoming = IncomingEpic {
-            channel,
-            category,
-            subtype,
             group,
             command,
             tag,
@@ -894,7 +861,7 @@ impl AfkEndpoint {
 
     /// Sends a synchronous `EpicServiceCall` with explicit wire padding (matching
     /// `afk_service_call`) and returns the response payload slice after the 64B header.
-    pub fn send_service_call_padded(
+    pub(crate) fn send_service_call_padded(
         &self,
         channel: u32,
         group: u16,
@@ -1014,7 +981,7 @@ impl AfkEndpoint {
     }
 
     /// Sends a standard `EpicServiceCall` command on `channel`.
-    pub fn send_service_call(
+    pub(crate) fn send_service_call(
         &self,
         channel: u32,
         group: u16,

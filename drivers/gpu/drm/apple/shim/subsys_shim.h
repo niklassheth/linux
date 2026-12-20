@@ -31,8 +31,6 @@ void *appledrm_subsys_dma_alloc(struct device *dev, size_t size, u64 *dva_out);
 void appledrm_subsys_dma_free(struct device *dev, size_t size, void *cpu_ptr, u64 dva);
 void *appledrm_subsys_rtkit_map_iova(struct device *dev, u64 iova, size_t size);
 void appledrm_subsys_rtkit_unmap_iova(void *cpu_ptr);
-int appledrm_subsys_dma_map_reg(struct device *dev, u64 paddr, size_t size, u64 *dva_out);
-void appledrm_subsys_dma_unmap_reg(struct device *dev, u64 dva, size_t size);
 int appledrm_subsys_piodma_map(struct device *piodma_dev, struct device *dcp_dev,
 			       void *cpu_ptr, u64 dva, size_t size, u64 *iova_out,
 			       bool *mapped_out);
@@ -57,12 +55,10 @@ bool appledrm_subsys_asc_cpu_is_running(void *base);
 int appledrm_subsys_asc_cpu_run(void *base, bool run);
 void appledrm_subsys_expected_counts(u32 *nr_engines_out, u32 *nr_ports_out);
 const void *appledrm_subsys_dev_of_node(struct device *dev);
-const void *appledrm_subsys_of_parse_phandle(struct device *dev, const char *prop, int index);
 int appledrm_subsys_of_parse_route(struct device *dev, int index,
 				   const void **engine_np_out, u32 *mux_out);
 int appledrm_subsys_of_node_read_u32(const void *np_raw, const char *prop, u32 *out);
 int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *out);
-bool appledrm_subsys_of_has_prop(struct device *dev, const char *prop);
 int appledrm_subsys_of_read_u32_index(struct device *dev, const char *prop, u32 index, u32 *out);
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
 				 u8 *out_buf, size_t max_len);

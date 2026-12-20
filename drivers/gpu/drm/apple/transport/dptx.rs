@@ -20,7 +20,7 @@ use crate::shim;
 use crate::transport::afk::{AfkEndpoint, AfkEndpointHandler, AnnouncedService, IncomingEpic};
 
 /// Hardware PHY callbacks implemented by an attached physical [`OutputPort`].
-pub trait DptxPhyOps: Send + Sync {
+pub(crate) trait DptxPhyOps: Send + Sync {
     /// Target ATC / DPTX PHY index reported to firmware `connect(core, atc, die)`.
     fn dptx_target(&self) -> (u8, u8);
     /// Whether this port is Type-C managed (`true` for DP Alt-Mode, `false` for fixed HDMI).
@@ -64,34 +64,34 @@ pub trait DptxPhyOps: Send + Sync {
 }
 
 /// Outbound Host -> FW `dcpdptx-port-epic` commands.
-pub mod cmd {
-    pub const REQUEST_DISPLAY: u32 = 6;
-    pub const RELEASE_DISPLAY: u32 = 7;
-    pub const SET_HPD: u32 = 8; // group 8
-    pub const HPD_IRQ: u32 = 9; // group 8
-    pub const CONNECT: u32 = 11;
-    pub const VALIDATE_CONNECTION: u32 = 12;
+pub(crate) mod cmd {
+    pub(crate) const REQUEST_DISPLAY: u32 = 6;
+    pub(crate) const RELEASE_DISPLAY: u32 = 7;
+    pub(crate) const SET_HPD: u32 = 8; // group 8
+    pub(crate) const HPD_IRQ: u32 = 9; // group 8
+    pub(crate) const CONNECT: u32 = 11;
+    pub(crate) const VALIDATE_CONNECTION: u32 = 12;
 }
 
 /// Inbound FW -> Host `dcpdptx-port-epic` AP calls (`enum dptx_apcall`).
-pub mod apcall {
-    pub const ACTIVATE: u32 = 0;
-    pub const DEACTIVATE: u32 = 1;
-    pub const GET_MAX_DRIVE_SETTINGS: u32 = 2;
-    pub const SET_DRIVE_SETTINGS: u32 = 3;
-    pub const GET_DRIVE_SETTINGS: u32 = 4;
-    pub const WILL_CHANGE_LINK_CONFIG: u32 = 5;
-    pub const DID_CHANGE_LINK_CONFIG: u32 = 6;
-    pub const GET_MAX_LINK_RATE: u32 = 7;
-    pub const GET_LINK_RATE: u32 = 8;
-    pub const SET_LINK_RATE: u32 = 9;
-    pub const GET_MAX_LANE_COUNT: u32 = 10;
-    pub const GET_ACTIVE_LANE_COUNT: u32 = 11;
-    pub const SET_ACTIVE_LANE_COUNT: u32 = 12;
-    pub const GET_SUPPORTS_DOWN_SPREAD: u32 = 13;
-    pub const GET_DOWN_SPREAD: u32 = 14;
-    pub const SET_DOWN_SPREAD: u32 = 15;
-    pub const GET_SUPPORTS_HPD: u32 = 18;
+pub(crate) mod apcall {
+    pub(crate) const ACTIVATE: u32 = 0;
+    pub(crate) const DEACTIVATE: u32 = 1;
+    pub(crate) const GET_MAX_DRIVE_SETTINGS: u32 = 2;
+    pub(crate) const SET_DRIVE_SETTINGS: u32 = 3;
+    pub(crate) const GET_DRIVE_SETTINGS: u32 = 4;
+    pub(crate) const WILL_CHANGE_LINK_CONFIG: u32 = 5;
+    pub(crate) const DID_CHANGE_LINK_CONFIG: u32 = 6;
+    pub(crate) const GET_MAX_LINK_RATE: u32 = 7;
+    pub(crate) const GET_LINK_RATE: u32 = 8;
+    pub(crate) const SET_LINK_RATE: u32 = 9;
+    pub(crate) const GET_MAX_LANE_COUNT: u32 = 10;
+    pub(crate) const GET_ACTIVE_LANE_COUNT: u32 = 11;
+    pub(crate) const SET_ACTIVE_LANE_COUNT: u32 = 12;
+    pub(crate) const GET_SUPPORTS_DOWN_SPREAD: u32 = 13;
+    pub(crate) const GET_DOWN_SPREAD: u32 = 14;
+    pub(crate) const SET_DOWN_SPREAD: u32 = 15;
+    pub(crate) const GET_SUPPORTS_HPD: u32 = 18;
 }
 
 struct DptxAnnounceState {
@@ -107,7 +107,7 @@ struct DptxAnnounceState {
 
 /// Rust DPTX service handler bound to a single `DcpEngine`.
 #[pin_data]
-pub struct DptxService {
+pub(crate) struct DptxService {
     /// Owning engine index (passed to standalone `dptxphy` `phy_set_mode_ext`).
     engine_idx: u32,
     /// Whether `set_hpd` replies `1` regardless of state (T8132 quirk).
@@ -129,7 +129,7 @@ pub struct DptxService {
 
 impl DptxService {
     /// Creates a new DPTX service handler.
-    pub fn new(engine_idx: u32, hpd_reply_always_one: bool) -> Result<Arc<Self>> {
+    pub(crate) fn new(engine_idx: u32, hpd_reply_always_one: bool) -> Result<Arc<Self>> {
         let inner = DptxAnnounceState {
             port0_ch: 0,
             port1_ch: 0,
@@ -155,12 +155,12 @@ impl DptxService {
     }
 
     /// Binds a physical output port's PHY callbacks to this engine's DPTX service.
-    pub fn attach_phy(&self, phy: Arc<dyn DptxPhyOps>) {
+    pub(crate) fn attach_phy(&self, phy: Arc<dyn DptxPhyOps>) {
         *self.attached_phy.lock() = Some(phy);
     }
 
     /// Detaches any currently bound physical output port.
-    pub fn detach_phy(&self) {
+    pub(crate) fn detach_phy(&self) {
         {
             let mut st = self.inner.lock();
             st.connected = false;
@@ -171,15 +171,9 @@ impl DptxService {
         }
     }
 
-    /// Returns whether `dcpdptx-port-epic` unit 0 has been announced by firmware.
-    #[inline]
-    pub fn is_announced(&self) -> bool {
-        self.port0_ready.load(Ordering::Acquire)
-    }
-
     /// Waits for `expected_ports` DPTX services to announce on `ep`, then starts
     /// deferred compact port 0 (`0x12`) just like `dptxep_init`.
-    pub fn wait_and_start_port0(
+    pub(crate) fn wait_and_start_port0(
         &self,
         ep: &AfkEndpoint,
         expected_ports: u8,
@@ -231,7 +225,7 @@ impl DptxService {
 
     /// Connects port 0 to `(core, atc, die)`, requests display ownership, and waits
     /// for firmware link configuration (`SET_ACTIVE_LANE_COUNT`).
-    pub fn connect_port(
+    pub(crate) fn connect_port(
         &self,
         ep: &AfkEndpoint,
         core: u8,
@@ -311,7 +305,7 @@ impl DptxService {
     }
 
     /// Releases display ownership and deasserts HPD on the DPTX port.
-    pub fn disconnect_port(&self, ep: &AfkEndpoint) -> Result<()> {
+    pub(crate) fn disconnect_port(&self, ep: &AfkEndpoint) -> Result<()> {
         let ch = {
             let mut st = self.inner.lock();
             if st.port0_ch == 0 || !st.connected {
@@ -327,7 +321,7 @@ impl DptxService {
     }
 
     /// Updates HPD state on port 0 (`group=8, cmd=8`, 20B struct + 12B pad).
-    pub fn set_hpd(&self, ep: &AfkEndpoint, asserted: bool) -> Result<()> {
+    pub(crate) fn set_hpd(&self, ep: &AfkEndpoint, asserted: bool) -> Result<()> {
         let ch = self.inner.lock().port0_ch;
         if ch == 0 {
             return Err(ENODEV);
@@ -350,7 +344,7 @@ impl DptxService {
     }
 
     /// Signals a short HPD IRQ pulse to firmware (`group=8, cmd=9`).
-    pub fn hpd_irq(&self, ep: &AfkEndpoint) -> Result<()> {
+    pub(crate) fn hpd_irq(&self, ep: &AfkEndpoint) -> Result<()> {
         let ch = self.inner.lock().port0_ch;
         if ch == 0 {
             return Err(ENODEV);

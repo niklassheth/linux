@@ -3,9 +3,9 @@
 
 //! Shared chip-agnostic DCP helpers used by all `hw/*` backends.
 
-pub mod av;
-pub mod dptx;
-pub mod mem;
-pub mod modes;
-pub mod parser;
-pub mod swap;
+pub(crate) mod av;
+pub(crate) mod dptx;
+pub(crate) mod mem;
+pub(crate) mod modes;
+pub(crate) mod parser;
+pub(crate) mod swap;

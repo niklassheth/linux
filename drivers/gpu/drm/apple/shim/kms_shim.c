@@ -335,8 +335,7 @@ static void appledrm_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic
 	ac->last_reported_vblank_ts = 0;
 	spin_unlock_irqrestore(&ac->event_lock, flags);
 
-	appledrm_rs_crtc_enable(ac->idx, ac->active_port_id, m->hdisplay, m->vdisplay, vrefresh,
-				cstate->vrr_enabled, false);
+	appledrm_rs_crtc_enable(ac->idx, ac->active_port_id, m->hdisplay, m->vdisplay, vrefresh);
 	drm_crtc_vblank_on(crtc);
 }
 
@@ -910,7 +909,7 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 	kms->drm.mode_config.max_height = 4320;
 	kms->drm.mode_config.funcs = &appledrm_mode_config_funcs;
 	kms->drm.mode_config.helper_private = &appledrm_mode_config_helper_funcs;
-	kms->drm.mode_config.async_page_flip = true;
+	kms->drm.mode_config.async_page_flip = false;
 
 	for (i = 0; i < topo->nr_crtcs; i++) {
 		struct appledrm_crtc *ac = &kms->crtcs[i];
@@ -978,8 +977,6 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 		drm_connector_helper_add(&ac->base, &appledrm_conn_helper_funcs);
 		ac->base.polled = DRM_CONNECTOR_POLL_HPD;
 		drm_connector_attach_encoder(&ac->base, &ac->encoder);
-		drm_connector_attach_vrr_capable_property(&ac->base);
-		drm_connector_attach_hdr_output_metadata_property(&ac->base);
 	}
 
 	ret = drm_vblank_init(&kms->drm, topo->nr_crtcs);

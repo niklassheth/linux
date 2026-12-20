@@ -41,7 +41,7 @@ static NEXT_ENGINE_ID: AtomicU32 = AtomicU32::new(0);
 static NEXT_PORT_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Reserves a deterministic DT `apple,dcp-index` [`EngineId`] (`0=dcp, 1=dcpext0, 2=dcpext1`).
-pub fn reserve_engine_id(idx: u32) -> EngineId {
+pub(crate) fn reserve_engine_id(idx: u32) -> EngineId {
     let next = idx.saturating_add(1);
     let mut cur = NEXT_ENGINE_ID.load(Ordering::Relaxed);
     while cur < next {
@@ -59,12 +59,12 @@ pub fn reserve_engine_id(idx: u32) -> EngineId {
 }
 
 /// Allocates the next monotonic [`EngineId`] (maps 1:1 to DRM CRTC index).
-pub fn alloc_engine_id() -> EngineId {
+pub(crate) fn alloc_engine_id() -> EngineId {
     EngineId(NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Allocates the next monotonic [`PortId`] (maps 1:1 to DRM connector index).
-pub fn alloc_port_id() -> PortId {
+pub(crate) fn alloc_port_id() -> PortId {
     PortId(NEXT_PORT_ID.fetch_add(1, Ordering::Relaxed))
 }
 
@@ -114,7 +114,7 @@ unsafe impl Send for FabricState {}
 
 /// Singleton coordinator handle initialized at module load.
 #[pin_data]
-pub struct DisplayFabric {
+pub(crate) struct DisplayFabric {
     #[pin]
     state: Mutex<FabricState>,
     /// Serializes everything that changes or relies on the engine <-> port
@@ -126,16 +126,16 @@ pub struct DisplayFabric {
 }
 
 /// Proof that the fabric's routing is held stable.
-pub struct RouteGuard<'a> {
+pub(crate) struct RouteGuard<'a> {
     _guard: kernel::sync::MutexGuard<'a, ()>,
 }
 
 /// The fabric together with its routing lock, for the KMS paths.
-pub struct RoutedFabric(Arc<DisplayFabric>);
+pub(crate) struct RoutedFabric(Arc<DisplayFabric>);
 
 impl RoutedFabric {
     /// Blocks routing changes until the guard is dropped.
-    pub fn lock(&self) -> RouteGuard<'_> {
+    pub(crate) fn lock(&self) -> RouteGuard<'_> {
         RouteGuard {
             _guard: self.0.route_lock.lock(),
         }
@@ -143,7 +143,7 @@ impl RoutedFabric {
 }
 
 /// Returns the handle used to hold the routing stable across a KMS operation.
-pub fn routed_fabric() -> Option<RoutedFabric> {
+pub(crate) fn routed_fabric() -> Option<RoutedFabric> {
     fabric().map(RoutedFabric)
 }
 
@@ -153,7 +153,7 @@ kernel::sync::global_lock! {
 }
 
 /// Initializes the global [`DisplayFabric`] singleton during `appledrm` module init.
-pub fn init_fabric() -> Result<()> {
+pub(crate) fn init_fabric() -> Result<()> {
     // SAFETY: Called exactly once in `AppleDrmModule::init` before any driver registers.
     unsafe { GLOBAL_FABRIC.init() };
     let xbar = DisplayXbar::new()?;
@@ -180,7 +180,7 @@ pub fn init_fabric() -> Result<()> {
 }
 
 /// Tears down the global [`DisplayFabric`] singleton during module exit.
-pub fn exit_fabric() {
+pub(crate) fn exit_fabric() {
     let fabric = GLOBAL_FABRIC.lock().take();
     if let Some(fabric) = fabric {
         let (debugfs_dir, kms_handle, engines, ports) = {
@@ -211,7 +211,7 @@ fn fabric() -> Option<Arc<DisplayFabric>> {
 }
 
 /// Registers a Layer-1 [`DcpEngine`] with the global fabric.
-pub fn register_engine(engine: Arc<DcpEngine>) -> Result<()> {
+pub(crate) fn register_engine(engine: Arc<DcpEngine>) -> Result<()> {
     let Some(f) = fabric() else {
         return Err(ENODEV);
     };
@@ -239,7 +239,7 @@ pub fn register_engine(engine: Arc<DcpEngine>) -> Result<()> {
 ///
 /// Returns once no routing or KMS operation uses the engine any more; its
 /// route, if any, is given up.
-pub fn unregister_engine(id: EngineId) {
+pub(crate) fn unregister_engine(id: EngineId) {
     if let Some(f) = fabric() {
         let _route = f.route_lock.lock();
         let mut st = f.state.lock();
@@ -255,7 +255,7 @@ pub fn unregister_engine(id: EngineId) {
 }
 
 /// Registers a Layer-2 physical [`OutputPort`] with the global fabric.
-pub fn register_port(
+pub(crate) fn register_port(
     port: Arc<dyn OutputPort>,
     phy: Option<Arc<dyn DptxPhyOps>>,
     targets: KVec<(*const c_void, u32)>,
@@ -291,7 +291,7 @@ pub fn register_port(
 ///
 /// An engine still routed to the port is disconnected from it and retired
 /// before the port goes away.
-pub fn unregister_port(id: PortId) {
+pub(crate) fn unregister_port(id: PortId) {
     if let Some(f) = fabric() {
         let removed = {
             let _route = f.route_lock.lock();
@@ -313,14 +313,14 @@ pub fn unregister_port(id: PortId) {
 }
 
 /// Looks up a registered [`DcpEngine`] by its CRTC index / [`EngineId`].
-pub fn get_engine(id: EngineId) -> Option<Arc<DcpEngine>> {
+pub(crate) fn get_engine(id: EngineId) -> Option<Arc<DcpEngine>> {
     let f = fabric()?;
     let st = f.state.lock();
     st.engines.iter().find(|e| e.id == id).cloned()
 }
 
 /// Looks up a registered [`OutputPort`] by its [`PortId`].
-pub fn get_port(id: PortId) -> Option<Arc<dyn OutputPort>> {
+pub(crate) fn get_port(id: PortId) -> Option<Arc<dyn OutputPort>> {
     let f = fabric()?;
     let st = f.state.lock();
     st.ports
@@ -330,7 +330,7 @@ pub fn get_port(id: PortId) -> Option<Arc<dyn OutputPort>> {
 }
 
 /// Looks up the engine currently routed to `port_id`, if any.
-pub fn engine_for_port(port_id: PortId) -> Option<Arc<DcpEngine>> {
+pub(crate) fn engine_for_port(port_id: PortId) -> Option<Arc<DcpEngine>> {
     let f = fabric()?;
     let st = f.state.lock();
     let eid = st.xbar.as_ref()?.engine_for_port(port_id)?;
@@ -338,7 +338,7 @@ pub fn engine_for_port(port_id: PortId) -> Option<Arc<DcpEngine>> {
 }
 
 /// Handles a live hotplug or HPD-IRQ event reported by a Layer-2 physical port.
-pub fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_mode: u32) {
+pub(crate) fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_mode: u32) {
     let Some(f) = fabric() else {
         return;
     };
@@ -538,7 +538,7 @@ fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, d
 /// (backlight worker): commits the routed CRTC once, so that the value rides
 /// on a swap of the planes' current framebuffers. With the output off it
 /// stays staged for the next enable.
-pub fn flush_port_brightness(port_id: PortId) {
+pub(crate) fn flush_port_brightness(port_id: PortId) {
     let Some(f) = fabric() else {
         return;
     };
@@ -566,7 +566,7 @@ pub fn flush_port_brightness(port_id: PortId) {
 }
 
 /// Handles a firmware-side hotplug notification (`D575`) from a [`DcpEngine`].
-pub fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
+pub(crate) fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
     pr_info!(
         "appledrm: engine {} IOMFB hotplug connected={}\n",
         engine_id.0,
@@ -594,7 +594,7 @@ pub fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
 /// Handles a hardware swap completion (`D590`/`D594`) carrying a 24 MHz `CNTVCT`
 /// timestamp, converting it directly to `ktime_ns` and delivering DRM vblank +
 /// page-flip completion with zero software vblank grid.
-pub fn notify_engine_swap_complete(engine_id: EngineId, swap_id: u32, hw_ts_ticks: u64) {
+pub(crate) fn notify_engine_swap_complete(engine_id: EngineId, swap_id: u32, hw_ts_ticks: u64) {
     let Some(f) = fabric() else {
         return;
     };
@@ -692,7 +692,7 @@ fn try_bind_kms() {
 /// follows the captured headless retirement: external engines by index, the
 /// primary engine last ([`crate::config::ChipConfig::boot_retire_rank`]).
 #[no_mangle]
-pub extern "C" fn appledrm_rs_retire_idle_engines() {
+extern "C" fn appledrm_rs_retire_idle_engines() {
     let Some(f) = fabric() else {
         return;
     };
@@ -760,7 +760,7 @@ fn parse_port_targets(dev_raw: *mut c_void) -> Result<KVec<(*const c_void, u32)>
 }
 
 /// Platform driver probing decoupled Layer-2 physical output port DT nodes.
-pub struct DisplayPortDriver {
+pub(crate) struct DisplayPortDriver {
     port_id: PortId,
 }
 
@@ -819,7 +819,7 @@ impl platform::Driver for DisplayPortDriver {
                 let phy: Arc<dyn DptxPhyOps> = p.clone();
                 (p, Some(phy))
             }
-            PortKind::EdpPanel | PortKind::Usb4DpIn => {
+            PortKind::EdpPanel => {
                 (EdpPanelPort::from_device(port_id, dev_raw, targets.as_slice(), is_oled)?, None)
             }
         };
@@ -861,7 +861,7 @@ kernel::of_device_table!(
 );
 
 /// Top-level DRM card driver binding the [`DisplayFabric`] to DRM KMS.
-pub struct DisplayFabricDriver;
+pub(crate) struct DisplayFabricDriver;
 
 unsafe impl Send for DisplayFabricDriver {}
 
@@ -990,7 +990,7 @@ impl<'a> core::fmt::Write for BufWriter<'a> {
 
 /// Formats fabric engine/port/crossbar status for `/sys/kernel/debug/appledrm/status`.
 #[no_mangle]
-pub unsafe extern "C" fn appledrm_rs_debug_status(buf: *mut u8, max_len: usize) -> usize {
+unsafe extern "C" fn appledrm_rs_debug_status(buf: *mut u8, max_len: usize) -> usize {
     use core::fmt::Write;
     if buf.is_null() || max_len == 0 {
         return 0;
@@ -1053,7 +1053,7 @@ pub unsafe extern "C" fn appledrm_rs_debug_status(buf: *mut u8, max_len: usize) 
 /// Software hotplug trigger (`/sys/kernel/debug/appledrm/port_hpd`: `<port_id> <0|1>`)
 /// for exercising full engine retire -> retained wake cycles without physical cable pulls.
 #[no_mangle]
-pub extern "C" fn appledrm_rs_debug_port_hpd(port_id: u32, hpd: bool) -> core::ffi::c_int {
+extern "C" fn appledrm_rs_debug_port_hpd(port_id: u32, hpd: bool) -> core::ffi::c_int {
     let pid = PortId(port_id);
     let Some(port) = get_port(pid) else {
         return -19; // -ENODEV

@@ -7,6 +7,6 @@
 //! supported. All wire structs live in `wire_common`, `m4`, and `m5` with
 //! compile-time `size_of!` and `offset_of!` layout assertions.
 
-pub mod m4;
-pub mod m5;
-pub mod wire_common;
+pub(crate) mod m4;
+pub(crate) mod m5;
+pub(crate) mod wire_common;

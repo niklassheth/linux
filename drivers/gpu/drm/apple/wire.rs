@@ -11,7 +11,7 @@
 use core::mem::size_of;
 use core::ptr;
 use kernel::prelude::*;
-pub use kernel::soc::apple::afk::{Le16, Le32, Le64};
+pub(crate) use kernel::soc::apple::afk::{Le16, Le32, Le64};
 
 /// Marker trait for packed/byte-aligned wire types safe to copy from untrusted
 /// firmware memory (any bit pattern is valid, no padding UB, no interior
@@ -20,7 +20,7 @@ pub use kernel::soc::apple::afk::{Le16, Le32, Le64};
 /// # Safety
 /// Every possible byte sequence of length `size_of::<Self>()` must represent a
 /// valid value of `Self`, and `Self` must be `Copy`.
-pub unsafe trait WireRead: Copy + Sized {
+pub(crate) unsafe trait WireRead: Copy + Sized {
     /// Copies `Self` out of a byte slice in a single pass.
     ///
     /// Returns `Err(EPROTO)` if `bytes.len() != size_of::<Self>()`.
@@ -48,7 +48,7 @@ pub unsafe trait WireRead: Copy + Sized {
 /// # Safety
 /// Every byte within `size_of::<Self>()` must be initialized (no uninitialized
 /// padding bytes).
-pub unsafe trait WireWrite: Copy + Sized {
+pub(crate) unsafe trait WireWrite: Copy + Sized {
     /// Copies `self` into `dst`. Returns `Err(EPROTO)` if lengths do not match.
     #[inline]
     fn write_to_slice(&self, dst: &mut [u8]) -> Result<()> {
@@ -82,7 +82,7 @@ unsafe impl<const N: usize> WireRead for [u8; N] {}
 unsafe impl<const N: usize> WireWrite for [u8; N] {}
 
 /// Typed outbound IOMFB RPC method (`Axxx`) with human-readable C++ name.
-pub trait IomfbMethod {
+pub(crate) trait IomfbMethod {
     /// Four-byte ASCII tag in human order (e.g. `*b"A407"`).
     const TAG: [u8; 4];
     /// Human-readable C++ method name for call-stack tracing.
@@ -120,14 +120,14 @@ macro_rules! iomfb_method {
 
 /// Reverses a 4-byte ASCII tag to/from DCP wire fourcc byte order.
 #[inline]
-pub const fn reverse_tag(tag: [u8; 4]) -> [u8; 4] {
+pub(crate) const fn reverse_tag(tag: [u8; 4]) -> [u8; 4] {
     [tag[3], tag[2], tag[1], tag[0]]
 }
 
 /// Parses a wire-order IOMFB callback tag (e.g. `b"254D"` for `"D452"`) into
 /// its numeric index `0..=999`. Returns `None` if malformed.
 #[inline]
-pub fn parse_cb_tag(wire_tag: [u8; 4]) -> Option<u16> {
+pub(crate) fn parse_cb_tag(wire_tag: [u8; 4]) -> Option<u16> {
     if wire_tag[3] != b'D' {
         return None;
     }
@@ -138,23 +138,4 @@ pub fn parse_cb_tag(wire_tag: [u8; 4]) -> Option<u16> {
         return None;
     }
     Some((d2 as u16) * 100 + (d1 as u16) * 10 + (d0 as u16))
-}
-
-/// Opaque client identity token sent to firmware in 26.6+ `swap_start` and
-/// `abort_swaps` calls without exposing real kernel virtual addresses.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct ClientToken(u64);
-
-impl ClientToken {
-    /// Constructs a deterministic non-zero opaque token for DCP instance `index`.
-    #[inline]
-    pub const fn for_instance(index: u32) -> Self {
-        Self(0x0000_0001_0000_0001u64.wrapping_add(index as u64))
-    }
-
-    /// Returns the raw token value for wire serialization.
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
 }

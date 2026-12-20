@@ -19,11 +19,11 @@ use kernel::sync::Arc;
 
 use crate::coordinator;
 use crate::iface::ConnectorType;
-use crate::port::{OutputPort, PanelController, PortId, PortKind, PortLinkState};
+use crate::port::{OutputPort, PortId, PortKind, PortLinkState};
 use crate::shim;
 
 /// Internal built-in display panel port + non-blocking backlight controller.
-pub struct EdpPanelPort {
+pub(crate) struct EdpPanelPort {
     id: PortId,
     phy: *mut c_void,
     phy_powered: AtomicBool,
@@ -77,7 +77,7 @@ unsafe extern "C" fn bl_flush_cb(ctx: *mut c_void) {
 impl EdpPanelPort {
     /// Parses DT geometry, notch height, max brightness, and optional `dptxphy`
     /// for an internal eDP / mini-LED / OLED panel port.
-    pub fn from_device(
+    pub(crate) fn from_device(
         id: PortId,
         dev_raw: *mut c_void,
         targets: &[(*const c_void, u32)],
@@ -193,7 +193,7 @@ impl EdpPanelPort {
     }
 
     /// Creates an internal panel port and registers its non-blocking backlight device.
-    pub fn new_with_phy(
+    pub(crate) fn new_with_phy(
         id: PortId,
         dev_raw: *mut c_void,
         phy: *mut c_void,
@@ -243,7 +243,7 @@ impl EdpPanelPort {
     }
 
     /// Consumes any staged brightness update to embed into the next swap record.
-    pub fn take_pending_nits_inner(&self) -> Option<u32> {
+    pub(crate) fn take_pending_nits_inner(&self) -> Option<u32> {
         if self.brightness_dirty.swap(false, Ordering::AcqRel) {
             let nits = self.target_nits.load(Ordering::Acquire);
             self.applied_nits.store(nits, Ordering::Release);
@@ -262,43 +262,6 @@ impl Drop for EdpPanelPort {
             unsafe { shim::appledrm_subsys_backlight_unregister(bd) };
         }
         let _ = self.sleep_phy();
-    }
-}
-
-impl PanelController for EdpPanelPort {
-    fn size_mm(&self) -> Option<(u32, u32)> {
-        if self.width_mm > 0 && self.height_mm > 0 {
-            Some((self.width_mm, self.height_mm))
-        } else {
-            None
-        }
-    }
-
-    fn notch_height(&self) -> u32 {
-        self.notch_height
-    }
-
-    fn max_nits(&self) -> u32 {
-        self.max_nits
-    }
-
-    fn set_target_nits(&self, nits: u32) -> Result<()> {
-        self.target_nits
-            .store(nits.min(self.max_nits), Ordering::Release);
-        self.brightness_dirty.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    fn current_nits(&self) -> u32 {
-        self.target_nits.load(Ordering::Acquire)
-    }
-
-    fn on_panel_prepare(&self) -> Result<()> {
-        Ok(())
-    }
-
-    fn on_panel_unprepare(&self) -> Result<()> {
-        Ok(())
     }
 }
 
@@ -331,10 +294,6 @@ impl OutputPort for EdpPanelPort {
         }
     }
 
-    fn xbar_mux_index(&self, _engine_ufp: u32) -> Option<u32> {
-        None
-    }
-
     fn wake_phy(&self) -> Result<()> {
         if !self.phy.is_null() && !self.phy_powered.swap(true, Ordering::AcqRel) {
             // SAFETY: `self.phy` is a valid devm-managed `struct phy *` (`dptxphy`).
@@ -344,16 +303,15 @@ impl OutputPort for EdpPanelPort {
                 return Err(Error::from_errno(ret));
             }
         }
-        self.on_panel_prepare()
+        Ok(())
     }
 
     fn sleep_phy(&self) -> Result<()> {
-        let res = self.on_panel_unprepare();
         if !self.phy.is_null() && self.phy_powered.swap(false, Ordering::AcqRel) {
             // SAFETY: powers down `dptxphy` cleanly when panel port sleeps.
             let _ = unsafe { shim::appledrm_subsys_phy_power(self.phy, false) };
         }
-        res
+        Ok(())
     }
 
     fn take_pending_nits(&self) -> Option<u32> {
@@ -373,7 +331,11 @@ impl OutputPort for EdpPanelPort {
     }
 
     fn panel_size_mm(&self) -> Option<(u32, u32)> {
-        self.size_mm()
+        if self.width_mm > 0 && self.height_mm > 0 {
+            Some((self.width_mm, self.height_mm))
+        } else {
+            None
+        }
     }
 
     fn panel_notch_height(&self) -> u32 {

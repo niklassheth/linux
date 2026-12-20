@@ -301,6 +301,7 @@ impl IomfbCore {
     pub fn set_offline(&self) {
         let _txn = self.txn.lock();
         self.state.lock().offline = true;
+        self.ack_wq.notify_all();
     }
 
     /// Accepts calls again after the coprocessor has (re)started.
@@ -367,7 +368,11 @@ impl IomfbCore {
     pub fn wait_sink(&self, timeout_ms: u32) -> bool {
         let mut st = self.state.lock();
         let mut remaining = msecs_to_jiffies(timeout_ms);
-        while !st.cb.connected && !st.offline && remaining != 0 {
+        while !st.cb.connected
+            && !st.offline
+            && !self.crashed.load(Ordering::Acquire)
+            && remaining != 0
+        {
             remaining = self.ack_wq.wait_timeout(&mut st, remaining);
         }
         st.cb.connected
@@ -1223,8 +1228,15 @@ fn cb_passthrough_dict_v26(
     raw_in: &[u8],
     raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
-    let n = raw_in.len().min(raw_out.len());
-    raw_out[..n].copy_from_slice(&raw_in[..n]);
+    // Wire layout: DictPassthroughReqV26 (0x1044: key[0x40], value[0x1000], value_null, pad[3])
+    //           -> DictPassthroughRespV26 (0x1004: value[0x1000], ret, pad[3]).
+    // Operate directly on the slices to avoid placing two 4 KiB structs on the kernel stack.
+    if raw_in.len() >= 0x1044 && raw_out.len() >= 0x1004 {
+        raw_out[..0x1004].fill(0);
+        if raw_in[0x1040] == 0 {
+            raw_out[..0x1000].copy_from_slice(&raw_in[0x40..0x1040]);
+        }
+    }
     Ok(CallbackAction::AckNow)
 }
 
@@ -1650,8 +1662,14 @@ fn cb_set_property_dict(
     raw_in: &[u8],
     raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
-    if let Some(intervals) = parse_refresh_intervals(raw_in) {
-        host.st.refresh_intervals = intervals;
+    if raw_in.len() >= 0x1044 && raw_in[0x1040] == 0 {
+        let key = &raw_in[..0x40];
+        let key_nul = key.iter().position(|&b| b == 0).unwrap_or(key.len());
+        if &key[..key_nul] == b"IOMFBDisplayRefresh" {
+            if let Some(intervals) = parse_refresh_intervals(&raw_in[0x40..0x1040]) {
+                host.st.refresh_intervals = intervals;
+            }
+        }
     }
     if let Some(first) = raw_out.first_mut() {
         *first = 1;

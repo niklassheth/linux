@@ -791,6 +791,9 @@ impl DcpEngine {
         if self.lifecycle.lock().state() == EngineState::Running {
             let _ = self.park_locked(false);
         }
+        let _ = self.power_cpu(false);
+        let _ = self.dev_rpm_power(false);
+        let _ = self.power_fe(false);
         self.iomfb.set_offline();
         self.bridge.set_rtkit(ptr::null());
         // Callbacks still queued are flushed by the client's destructor; they

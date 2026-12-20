@@ -946,8 +946,11 @@ retry:
 		ret = PTR_ERR(cstate);
 	else if (!cstate->active)
 		ret = -ENOLINK;
-	else
-		ret = drm_atomic_commit(state);
+	else {
+		ret = drm_atomic_add_affected_planes(state, &kms->crtcs[crtc_idx].base);
+		if (!ret)
+			ret = drm_atomic_commit(state);
+	}
 	if (ret == -EDEADLK) {
 		drm_atomic_commit_clear(state);
 		drm_modeset_backoff(&ctx);

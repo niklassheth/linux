@@ -49,25 +49,14 @@ int appledrm_subsys_dart_retained_streams(struct device *dcp_dev, struct device 
 					  bool enable);
 int appledrm_subsys_dev_rpm_power(struct device *dev, bool on);
 
-/* Device Tree & Clock helpers */
-void *appledrm_subsys_ioremap_res0(struct device *dev);
-bool appledrm_subsys_asc_cpu_is_running(void *base);
-int appledrm_subsys_asc_cpu_run(void *base, bool run);
+/* Device Tree & ARM64 counter helpers */
 void appledrm_subsys_expected_counts(u32 *nr_engines_out, u32 *nr_ports_out);
-const void *appledrm_subsys_dev_of_node(struct device *dev);
-int appledrm_subsys_of_parse_route(struct device *dev, int index,
-				   const void **engine_np_out, u32 *mux_out);
-int appledrm_subsys_of_node_read_u32(const void *np_raw, const char *prop, u32 *out);
 int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *out);
-int appledrm_subsys_of_read_u32_index(struct device *dev, const char *prop, u32 index, u32 *out);
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
 				 u8 *out_buf, size_t max_len);
 int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *res_start_out, u64 *res_size_out,
 				      u32 *disp_idx_out, u32 *offset_out);
-u64 appledrm_subsys_clk_get_rate(struct device *dev);
 u64 appledrm_subsys_cntvct(void);
-u64 appledrm_subsys_ktime_get_ns(void);
-void appledrm_subsys_msleep(u32 msecs);
 
 /* PHY / Mux / GPIO helpers (Layer-2 physical output ports) */
 struct phy *appledrm_subsys_phy_get(struct device *dev, const char *name);
@@ -112,10 +101,5 @@ struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 							    appledrm_bl_flush_cb_t flush_cb,
 							    void *ctx);
 void appledrm_subsys_backlight_unregister(struct backlight_device *bd);
-
-/* Diagnostic debugfs (`/sys/kernel/debug/appledrm/{status,port_hpd}`) & boot retire work */
-void *appledrm_subsys_debugfs_init(void);
-void appledrm_subsys_debugfs_fini(void *dir);
-void appledrm_subsys_schedule_boot_retire(void);
 
 #endif /* _APPLEDRM_SUBSYS_SHIM_H_ */

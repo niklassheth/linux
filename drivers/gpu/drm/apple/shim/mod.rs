@@ -151,31 +151,10 @@ extern "C" {
     ) -> c_int;
     pub(crate) fn appledrm_subsys_dev_rpm_power(dev: *mut c_void, on: bool) -> c_int;
 
-    pub(crate) fn appledrm_subsys_ioremap_res0(dev: *mut c_void) -> *mut c_void;
-    pub(crate) fn appledrm_subsys_asc_cpu_is_running(base: *mut c_void) -> bool;
-    pub(crate) fn appledrm_subsys_asc_cpu_run(base: *mut c_void, run: bool) -> c_int;
     pub(crate) fn appledrm_subsys_expected_counts(nr_engines_out: *mut u32, nr_ports_out: *mut u32);
-    pub(crate) fn appledrm_subsys_dev_of_node(dev: *mut c_void) -> *const c_void;
-    pub(crate) fn appledrm_subsys_of_parse_route(
-        dev: *mut c_void,
-        index: c_int,
-        engine_np_out: *mut *const c_void,
-        mux_out: *mut u32,
-    ) -> c_int;
-    pub(crate) fn appledrm_subsys_of_node_read_u32(
-        np_raw: *const c_void,
-        prop: *const c_char,
-        out: *mut u32,
-    ) -> c_int;
     pub(crate) fn appledrm_subsys_of_alias_read_u32(
         alias: *const c_char,
         prop: *const c_char,
-        out: *mut u32,
-    ) -> c_int;
-    pub(crate) fn appledrm_subsys_of_read_u32_index(
-        dev: *mut c_void,
-        prop: *const c_char,
-        index: u32,
         out: *mut u32,
     ) -> c_int;
     pub(crate) fn appledrm_subsys_of_read_prop(
@@ -191,10 +170,7 @@ extern "C" {
         disp_idx_out: *mut u32,
         offset_out: *mut u32,
     ) -> c_int;
-    pub(crate) fn appledrm_subsys_clk_get_rate(dev: *mut c_void) -> u64;
     pub(crate) fn appledrm_subsys_cntvct() -> u64;
-    pub(crate) fn appledrm_subsys_ktime_get_ns() -> u64;
-    pub(crate) fn appledrm_subsys_msleep(msecs: u32);
 
     pub(crate) fn appledrm_subsys_phy_get(dev: *mut c_void, name: *const c_char) -> *mut c_void;
     pub(crate) fn appledrm_subsys_phy_get_required(
@@ -259,9 +235,6 @@ extern "C" {
         ctx: *mut c_void,
     ) -> *mut c_void;
     pub(crate) fn appledrm_subsys_backlight_unregister(bd: *mut c_void);
-    pub(crate) fn appledrm_subsys_debugfs_init() -> *mut c_void;
-    pub(crate) fn appledrm_subsys_debugfs_fini(dir: *mut c_void);
-    pub(crate) fn appledrm_subsys_schedule_boot_retire();
 
     pub(crate) fn appledrm_kms_register(
         parent: *mut c_void,

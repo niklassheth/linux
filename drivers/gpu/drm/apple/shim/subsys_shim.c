@@ -10,16 +10,11 @@
 
 #include <linux/backlight.h>
 #include <linux/bitops.h>
-#include <linux/clk.h>
-#include <linux/debugfs.h>
-#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
-#include <linux/io.h>
 #include <linux/iommu.h>
-#include <linux/ktime.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mutex.h>
 #include <linux/mux/consumer.h>
@@ -34,12 +29,10 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/scatterlist.h>
-#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/pmp-report.h>
-#include <linux/uaccess.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/workqueue.h>
@@ -200,8 +193,6 @@ void appledrm_subsys_piodma_unmap(struct device *piodma_dev, struct device *dcp_
 #define APPLEDRM_SHARED_ENGINES	GENMASK(2, 0)
 
 static DEFINE_MUTEX(appledrm_shared_pmgr_lock);
-static struct regmap *appledrm_debug_shared_pmgr;
-static u32 appledrm_debug_shared_base;
 
 int appledrm_subsys_mapping_context_init(struct device *dev)
 {
@@ -366,8 +357,6 @@ static int appledrm_parse_shared_pmgr(struct device *dev,
 	out->shared_mask_bit = args.args[1];
 	out->shared_pwr_bit = args.args[2];
 	out->has_shared_pmgr = true;
-	WRITE_ONCE(appledrm_debug_shared_base, args.args[0]);
-	WRITE_ONCE(appledrm_debug_shared_pmgr, map);
 	return 0;
 }
 
@@ -600,52 +589,6 @@ int appledrm_subsys_dart_retained_streams(struct device *dcp_dev,
 	return 0;
 }
 
-void *appledrm_subsys_ioremap_res0(struct device *dev)
-{
-	struct platform_device *pdev;
-	void __iomem *base;
-
-	if (!dev)
-		return NULL;
-
-	pdev = to_platform_device(dev);
-	base = devm_platform_ioremap_resource(pdev, 0);
-	return IS_ERR(base) ? NULL : (__force void *)base;
-}
-
-/* Coprocessor CPU control: one word, RUN is the only bit software sets. */
-#define APPLEDRM_ASC_CPU_CONTROL	0x44
-#define APPLEDRM_ASC_CPU_CONTROL_RUN	BIT(4)
-
-bool appledrm_subsys_asc_cpu_is_running(void *base)
-{
-	void __iomem *asc = (void __iomem *)base;
-
-	return asc && (readl(asc + APPLEDRM_ASC_CPU_CONTROL) & APPLEDRM_ASC_CPU_CONTROL_RUN);
-}
-
-/*
- * Whole-word writes as captured: RUN alone to start, zero written twice to
- * stop. The read-back confirms the CPU took the request before the caller
- * goes on to change its power votes.
- */
-int appledrm_subsys_asc_cpu_run(void *base, bool run)
-{
-	void __iomem *asc = (void __iomem *)base;
-
-	if (!asc)
-		return -ENXIO;
-	if (run) {
-		writel(APPLEDRM_ASC_CPU_CONTROL_RUN, asc + APPLEDRM_ASC_CPU_CONTROL);
-	} else {
-		writel(0, asc + APPLEDRM_ASC_CPU_CONTROL);
-		writel(0, asc + APPLEDRM_ASC_CPU_CONTROL);
-	}
-	if (appledrm_subsys_asc_cpu_is_running(base) != run)
-		return -EIO;
-	return 0;
-}
-
 static const struct of_device_id appledrm_count_engines[] = {
 	{ .compatible = "apple,t8132-dcp" },
 	{ .compatible = "apple,t8132-dcpext" },
@@ -687,41 +630,6 @@ void appledrm_subsys_expected_counts(u32 *nr_engines_out, u32 *nr_ports_out)
 		*nr_ports_out = np_cnt;
 }
 
-const void *appledrm_subsys_dev_of_node(struct device *dev)
-{
-	return dev ? dev->of_node : NULL;
-}
-
-int appledrm_subsys_of_parse_route(struct device *dev, int index,
-				   const void **engine_np_out, u32 *mux_out)
-{
-	struct of_phandle_args args = {};
-	int ret;
-
-	if (!dev || !dev->of_node || !engine_np_out || !mux_out)
-		return -EINVAL;
-
-	ret = of_parse_phandle_with_fixed_args(dev->of_node,
-					       "apple,display-routes",
-					       1, index, &args);
-	if (ret)
-		return ret;
-
-	*engine_np_out = args.np;
-	*mux_out = args.args[0];
-	of_node_put(args.np);
-	return 0;
-}
-
-int appledrm_subsys_of_node_read_u32(const void *np_raw, const char *prop, u32 *out)
-{
-	const struct device_node *np = np_raw;
-
-	if (!np || !prop || !out)
-		return -EINVAL;
-	return of_property_read_u32(np, prop, out);
-}
-
 int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *out)
 {
 	struct device_node *np;
@@ -736,13 +644,6 @@ int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *
 	ret = of_property_read_u32(np, prop, out);
 	of_node_put(np);
 	return ret;
-}
-
-int appledrm_subsys_of_read_u32_index(struct device *dev, const char *prop, u32 index, u32 *out)
-{
-	if (!dev || !dev->of_node || !prop || !out)
-		return -EINVAL;
-	return of_property_read_u32_index(dev->of_node, prop, index, out);
 }
 
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
@@ -801,35 +702,9 @@ int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *res_start_out, u6
 	return -ENOENT;
 }
 
-u64 appledrm_subsys_clk_get_rate(struct device *dev)
-{
-	struct clk *clk;
-	unsigned long rate;
-
-	if (!dev)
-		return 24000000ULL;
-
-	clk = devm_clk_get_optional(dev, NULL);
-	if (IS_ERR_OR_NULL(clk))
-		return 24000000ULL;
-
-	rate = clk_get_rate(clk);
-	return rate ? (u64)rate : 24000000ULL;
-}
-
 u64 appledrm_subsys_cntvct(void)
 {
 	return __arch_counter_get_cntvct();
-}
-
-u64 appledrm_subsys_ktime_get_ns(void)
-{
-	return ktime_get_ns();
-}
-
-void appledrm_subsys_msleep(u32 msecs)
-{
-	msleep(msecs);
 }
 
 struct phy *appledrm_subsys_phy_get(struct device *dev, const char *name)
@@ -1266,93 +1141,4 @@ void appledrm_subsys_backlight_unregister(struct backlight_device *bd)
 	backlight_device_unregister(bd);
 	if (bl)
 		cancel_work_sync(&bl->flush_work);
-}
-
-/* Rust diagnostic & lifecycle callbacks exported by `coordinator/mod.rs` */
-extern size_t appledrm_rs_debug_status(char *buf, size_t max_len);
-extern int appledrm_rs_debug_port_hpd(u32 port_id, bool hpd);
-extern void appledrm_rs_retire_idle_engines(void);
-
-static void appledrm_boot_retire_work_fn(struct work_struct *work)
-{
-	appledrm_rs_retire_idle_engines();
-}
-
-static DECLARE_DELAYED_WORK(appledrm_boot_retire_dwork, appledrm_boot_retire_work_fn);
-
-void appledrm_subsys_schedule_boot_retire(void)
-{
-	mod_delayed_work(system_unbound_wq, &appledrm_boot_retire_dwork,
-			 msecs_to_jiffies(1500));
-}
-
-static int appledrm_dbg_status_show(struct seq_file *m, void *unused)
-{
-	struct regmap *shared_map;
-	char *buf;
-	size_t n;
-
-	buf = kzalloc(4096, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-	n = appledrm_rs_debug_status(buf, 4095);
-	seq_write(m, buf, min_t(size_t, n, 4095));
-	kfree(buf);
-
-	shared_map = READ_ONCE(appledrm_debug_shared_pmgr);
-	if (shared_map) {
-		unsigned int c028 = 0, r4000 = 0, r9c14 = 0, c020 = 0;
-		u32 base = READ_ONCE(appledrm_debug_shared_base);
-
-		regmap_read(shared_map, base + APPLEDRM_SHARED_ENABLE, &c028);
-		regmap_read(shared_map, base + APPLEDRM_SHARED_REQUEST, &r4000);
-		regmap_read(shared_map, base + APPLEDRM_SHARED_COUNT, &r9c14);
-		regmap_read(shared_map, base + APPLEDRM_SHARED_POWER, &c020);
-		seq_printf(m, "pmgr_disp_shared: c028=%#x 4000=%#x 9c14=%#x c020=%#x\n",
-			   c028, r4000, r9c14, c020);
-	}
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(appledrm_dbg_status);
-
-static ssize_t appledrm_dbg_port_hpd_write(struct file *file,
-					   const char __user *ubuf,
-					   size_t count, loff_t *ppos)
-{
-	char kbuf[32];
-	unsigned int port_id = 0, hpd_val = 0;
-	size_t n = min_t(size_t, count, sizeof(kbuf) - 1);
-	int ret;
-
-	if (copy_from_user(kbuf, ubuf, n))
-		return -EFAULT;
-	kbuf[n] = '\0';
-	if (sscanf(kbuf, "%u %u", &port_id, &hpd_val) != 2)
-		return -EINVAL;
-	ret = appledrm_rs_debug_port_hpd(port_id, hpd_val != 0);
-	return ret < 0 ? ret : (ssize_t)count;
-}
-
-static const struct file_operations appledrm_dbg_port_hpd_fops = {
-	.owner = THIS_MODULE,
-	.write = appledrm_dbg_port_hpd_write,
-	.llseek = noop_llseek,
-};
-
-void *appledrm_subsys_debugfs_init(void)
-{
-	struct dentry *dir = debugfs_create_dir("appledrm", NULL);
-
-	if (IS_ERR_OR_NULL(dir))
-		return NULL;
-	debugfs_create_file("status", 0444, dir, NULL, &appledrm_dbg_status_fops);
-	debugfs_create_file("port_hpd", 0200, dir, NULL, &appledrm_dbg_port_hpd_fops);
-	return dir;
-}
-
-void appledrm_subsys_debugfs_fini(void *dir)
-{
-	cancel_delayed_work_sync(&appledrm_boot_retire_dwork);
-	if (dir)
-		debugfs_remove_recursive(dir);
 }

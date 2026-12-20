@@ -24,7 +24,6 @@ use kernel::time::msecs_to_jiffies;
 
 use crate::engine::os_parser::parse_epic_announce;
 use crate::engine::EngineTransportBridge;
-use crate::shim;
 
 /// Maximum coherent AFK ring DMA buffer size accepted from firmware (1 MiB).
 pub(crate) const AFK_MAX_RING_BYTES: usize = 1024 * 1024;
@@ -332,8 +331,7 @@ impl AfkEndpoint {
                     Ok(()) => break,
                     Err(e) if e == EAGAIN && attempts < 200 => {
                         attempts += 1;
-                        // SAFETY: brief sleep while DCP drains TX ring.
-                        unsafe { shim::appledrm_subsys_msleep(2) };
+                        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(2));
                     }
                     Err(e) => return Err(e),
                 }
@@ -1018,8 +1016,7 @@ impl AfkEndpoint {
                     Ok(()) => break,
                     Err(e) if e == EAGAIN && attempts < 200 => {
                         attempts += 1;
-                        // SAFETY: sleep briefly while DCP drains TX ring.
-                        unsafe { shim::appledrm_subsys_msleep(2) };
+                        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(2));
                     }
                     Err(e) => return Err(e),
                 }
@@ -1031,8 +1028,7 @@ impl AfkEndpoint {
                     if self.tx_ring_drained() {
                         break;
                     }
-                    // SAFETY: sleep briefly for DCP to consume fragment.
-                    unsafe { shim::appledrm_subsys_msleep(1) };
+                    kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
                 }
             }
         }

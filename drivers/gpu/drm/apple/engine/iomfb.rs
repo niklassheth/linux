@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use kernel::prelude::*;
 use kernel::sync::{Arc, CondVar, Mutex};
-use kernel::time::msecs_to_jiffies;
+use kernel::time::{delay::fsleep, msecs_to_jiffies, Delta};
 
 use crate::common::mem::{MemEntryKind, MemTable, PhysRange, IOMMU_PAGE_SIZE};
 use crate::common::parser::parse_refresh_intervals;
@@ -939,8 +939,8 @@ impl IomfbCore {
             if was_powered {
                 let _ = self.set_power_state_locked(txn, false, PowerTransition::DisplayOff);
             }
-            // SAFETY: brief settle between display-off and `A500` retained sleep.
-            unsafe { crate::shim::appledrm_subsys_msleep(50) };
+            // Brief settle between display-off and `A500` retained sleep.
+            fsleep(Delta::from_millis(50));
         }
         let req = [0u8, 0, 0xaa, 0xaa];
         self.call::<m4::methods::RetainedDcpPower>(txn, false, &req)

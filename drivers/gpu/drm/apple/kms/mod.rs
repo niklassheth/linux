@@ -11,6 +11,7 @@ pub(crate) mod plane;
 use core::ffi::c_int;
 
 use kernel::prelude::*;
+use kernel::time::{ClockSource, Monotonic};
 
 use crate::coordinator;
 use crate::engine::iomfb::SwapSubmission;
@@ -30,13 +31,9 @@ const APPLE_CNTVCT_HZ: u64 = 24_000_000;
 ///
 /// Replaces the entire legacy `vblank.c` software phase-grid estimator!
 pub(crate) fn cntvct_to_ktime_ns(hw_ts_ticks: u64) -> u64 {
-    // SAFETY: reads ARM64 `CNTVCT_EL0` and kernel `ktime_get_ns()`.
-    let (now_ticks, now_ns) = unsafe {
-        (
-            shim::appledrm_subsys_cntvct(),
-            shim::appledrm_subsys_ktime_get_ns(),
-        )
-    };
+    // SAFETY: reads ARM64 `CNTVCT_EL0`.
+    let now_ticks = unsafe { shim::appledrm_subsys_cntvct() };
+    let now_ns = Monotonic::ktime_get() as u64;
     if hw_ts_ticks == 0 || hw_ts_ticks > now_ticks {
         return now_ns;
     }

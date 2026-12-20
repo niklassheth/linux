@@ -14,8 +14,7 @@
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
-use kernel::prelude::*;
-use kernel::sync::Arc;
+use kernel::{device::Core, of, platform, prelude::*, sync::Arc};
 
 use crate::coordinator;
 use crate::iface::ConnectorType;
@@ -79,73 +78,47 @@ impl EdpPanelPort {
     /// for an internal eDP / mini-LED / OLED panel port.
     pub(crate) fn from_device(
         id: PortId,
-        dev_raw: *mut c_void,
-        targets: &[(*const c_void, u32)],
+        pdev: &platform::Device<Core<'_>>,
+        targets: &[(u32, u32)],
         is_oled: bool,
     ) -> Result<Arc<Self>> {
+        let dev_raw = pdev.as_ref().as_raw().cast::<c_void>();
         let mut width_mm = 0u32;
         let mut height_mm = 0u32;
         let mut adj_height_mm = 0u32;
         let mut max_nits = 500u32;
         let mut notch_height = 0u32;
 
-        if !dev_raw.is_null() {
-            // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
-            unsafe {
-                let _ = shim::appledrm_subsys_of_read_u32_index(
-                    dev_raw,
-                    c"width-mm".as_char_ptr(),
-                    0,
-                    &mut width_mm,
-                );
-                let _ = shim::appledrm_subsys_of_read_u32_index(
-                    dev_raw,
-                    c"height-mm".as_char_ptr(),
-                    0,
-                    &mut height_mm,
-                );
-                let _ = shim::appledrm_subsys_of_read_u32_index(
-                    dev_raw,
-                    c"adj-height-mm".as_char_ptr(),
-                    0,
-                    &mut adj_height_mm,
-                );
-                let _ = shim::appledrm_subsys_of_read_u32_index(
-                    dev_raw,
-                    c"apple,max-brightness".as_char_ptr(),
-                    0,
-                    &mut max_nits,
-                );
+        if let Some(np) = pdev.as_ref().of_node() {
+            width_mm = np.get_property::<u32>(c"width-mm").unwrap_or(0);
+            height_mm = np.get_property::<u32>(c"height-mm").unwrap_or(0);
+            adj_height_mm = np.get_property::<u32>(c"adj-height-mm").unwrap_or(0);
+            max_nits = np.get_property::<u32>(c"apple,max-brightness").unwrap_or(500);
 
-                // `gravity-bootloader` appends `apple,notch-height` onto `/aliases/dcp`;
-                // check port node first, then routed engine DT node, then `dcp` alias.
-                if shim::appledrm_subsys_of_read_u32_index(
-                    dev_raw,
-                    c"apple,notch-height".as_char_ptr(),
-                    0,
-                    &mut notch_height,
-                ) != 0
-                {
-                    let mut found = false;
-                    for &(eng_np, _) in targets.iter() {
-                        if !eng_np.is_null()
-                            && shim::appledrm_subsys_of_node_read_u32(
-                                eng_np,
-                                c"apple,notch-height".as_char_ptr(),
-                                &mut notch_height,
-                            ) == 0
-                        {
+            // `gravity-bootloader` appends `apple,notch-height` onto `/aliases/dcp`;
+            // check port node first, then routed engine DT node, then `dcp` alias.
+            if let Ok(nh) = np.get_property::<u32>(c"apple,notch-height") {
+                notch_height = nh;
+            } else {
+                let mut found = false;
+                for &(eng_phandle, _) in targets.iter() {
+                    if let Some(eng_np) = of::find_node_by_phandle(eng_phandle) {
+                        if let Ok(nh) = eng_np.get_property::<u32>(c"apple,notch-height") {
+                            notch_height = nh;
                             found = true;
                             break;
                         }
                     }
-                    if !found {
-                        let _ = shim::appledrm_subsys_of_alias_read_u32(
+                }
+                if !found {
+                    // SAFETY: reads optional `apple,notch-height` from `/aliases/dcp`.
+                    let _ = unsafe {
+                        shim::appledrm_subsys_of_alias_read_u32(
                             c"dcp".as_char_ptr(),
                             c"apple,notch-height".as_char_ptr(),
                             &mut notch_height,
-                        );
-                    }
+                        )
+                    };
                 }
             }
         }

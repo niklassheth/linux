@@ -16,7 +16,6 @@ use kernel::sync::{Arc, CondVar, CondVarTimeoutResult, Mutex};
 use kernel::time::msecs_to_jiffies;
 
 use crate::common::dptx::{parse_neo_drive_request, LinkRate, NeoDriveSettings};
-use crate::shim;
 use crate::transport::afk::{AfkEndpoint, AfkEndpointHandler, AnnouncedService, IncomingEpic};
 
 /// Hardware PHY callbacks implemented by an attached physical [`OutputPort`].
@@ -499,8 +498,8 @@ impl AfkEndpointHandler for DptxService {
             }
             apcall::WILL_CHANGE_LINK_CONFIG => Ok(reply_out.len()),
             apcall::DID_CHANGE_LINK_CONFIG => {
-                // SAFETY: wait 10ms for PHY link config to settle (`dptxep.c:410`).
-                unsafe { shim::appledrm_subsys_msleep(10) };
+                // Wait 10ms for PHY link config to settle (`dptxep.c:410`).
+                kernel::time::delay::fsleep(kernel::time::Delta::from_millis(10));
                 Ok(reply_out.len())
             }
             apcall::GET_MAX_LINK_RATE => {

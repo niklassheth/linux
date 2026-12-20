@@ -21,11 +21,15 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use kernel::{
     c_str,
+    debugfs,
     device::Core,
     of,
     platform,
     prelude::*,
     sync::{Arc, Mutex},
+    time::msecs_to_jiffies,
+    uaccess::UserSliceReader,
+    workqueue::{self, impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem},
 };
 
 use crate::engine::DcpEngine;
@@ -71,23 +75,19 @@ pub(crate) fn alloc_port_id() -> PortId {
 struct RegisteredPort {
     port: Arc<dyn OutputPort>,
     phy: Option<Arc<dyn DptxPhyOps>>,
-    /// Optional explicit DT routing edges: `(engine_of_node, ufp_mux_index)`.
-    targets: KVec<(*const c_void, u32)>,
+    /// Optional explicit DT routing edges: `(engine_of_phandle, ufp_mux_index)`.
+    targets: KVec<(u32, u32)>,
     /// Last active Type-C DP lane/mode count reported to the routed engine.
     active_dp_mode: u32,
 }
 
-// SAFETY: DT `struct device_node *` keys are immutable for kernel lifetime and
-// synchronized under `FABRIC_LOCK`.
-unsafe impl Send for RegisteredPort {}
-
 fn edge_for(engine: &DcpEngine, rp: &RegisteredPort) -> Option<XbarEdge> {
-    let eng_np = engine.of_node();
-    if eng_np.is_null() {
+    let eng_phandle = engine.of_phandle();
+    if eng_phandle == 0 {
         return None;
     }
-    for &(target_np, mux_idx) in rp.targets.iter() {
-        if target_np == eng_np {
+    for &(target_phandle, mux_idx) in rp.targets.iter() {
+        if target_phandle == eng_phandle {
             return Some(XbarEdge {
                 engine: engine.id,
                 port: rp.port.id(),
@@ -98,6 +98,13 @@ fn edge_for(engine: &DcpEngine, rp: &RegisteredPort) -> Option<XbarEdge> {
     None
 }
 
+/// Owned `/sys/kernel/debug/appledrm/{status,port_hpd}` handles.
+struct FabricDebugfs {
+    _status: Pin<KBox<debugfs::File<()>>>,
+    _port_hpd: Pin<KBox<debugfs::File<()>>>,
+    _dir: debugfs::Dir,
+}
+
 /// Global display fabric state protected by [`FABRIC_LOCK`].
 struct FabricState {
     engines: KVec<Arc<DcpEngine>>,
@@ -106,7 +113,7 @@ struct FabricState {
     xbar: Option<Arc<DisplayXbar>>,
     kms_handle: *mut c_void,
     parent_dev: *mut c_void,
-    debugfs_dir: *mut c_void,
+    debugfs: Option<FabricDebugfs>,
 }
 
 // SAFETY: `kms_handle` and `parent_dev` are synchronized under `FABRIC`.
@@ -123,6 +130,25 @@ pub(crate) struct DisplayFabric {
     /// before any engine lock; DRM modeset locks are taken before it.
     #[pin]
     route_lock: Mutex<()>,
+    /// Post-boot delayed work item retiring any unrouted idle engines.
+    #[pin]
+    boot_retire_work: DelayedWork<DisplayFabric>,
+}
+
+impl_has_delayed_work! {
+    impl HasDelayedWork<Self> for DisplayFabric { self.boot_retire_work }
+}
+
+impl WorkItem for DisplayFabric {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        // Skip if module exit already cleared the global fabric.
+        if fabric().is_none() {
+            return;
+        }
+        retire_idle_engines(&this);
+    }
 }
 
 /// Proof that the fabric's routing is held stable.
@@ -167,11 +193,12 @@ pub(crate) fn init_fabric() -> Result<()> {
                     xbar: Some(xbar),
                     kms_handle: core::ptr::null_mut(),
                     parent_dev: core::ptr::null_mut(),
-                    debugfs_dir: core::ptr::null_mut(),
+                    debugfs: None,
                 },
                 "dcp_fabric"
             ),
             route_lock <- kernel::new_mutex!((), "dcp_fabric_route"),
+            boot_retire_work <- new_delayed_work!("dcp_boot_retire"),
         }),
         GFP_KERNEL,
     )?;
@@ -183,18 +210,15 @@ pub(crate) fn init_fabric() -> Result<()> {
 pub(crate) fn exit_fabric() {
     let fabric = GLOBAL_FABRIC.lock().take();
     if let Some(fabric) = fabric {
-        let (debugfs_dir, kms_handle, engines, ports) = {
+        let (debugfs, kms_handle, engines, ports) = {
             let mut st = fabric.state.lock();
-            let dbg = core::mem::replace(&mut st.debugfs_dir, core::ptr::null_mut());
+            let dbg = st.debugfs.take();
             let kms = core::mem::replace(&mut st.kms_handle, core::ptr::null_mut());
             let engs = core::mem::take(&mut st.engines);
             let prts = core::mem::take(&mut st.ports);
             (dbg, kms, engs, prts)
         };
-        if !debugfs_dir.is_null() {
-            // SAFETY: removes our debugfs directory once outside `fabric.state` lock.
-            unsafe { shim::appledrm_subsys_debugfs_fini(debugfs_dir) };
-        }
+        drop(debugfs);
         if !kms_handle.is_null() {
             // SAFETY: unregisters our DRM KMS card once outside `fabric.state` lock.
             unsafe { shim::appledrm_kms_unregister(kms_handle) };
@@ -258,7 +282,7 @@ pub(crate) fn unregister_engine(id: EngineId) {
 pub(crate) fn register_port(
     port: Arc<dyn OutputPort>,
     phy: Option<Arc<dyn DptxPhyOps>>,
-    targets: KVec<(*const c_void, u32)>,
+    targets: KVec<(u32, u32)>,
 ) -> Result<()> {
     let Some(f) = fabric() else {
         return Err(ENODEV);
@@ -873,12 +897,11 @@ fn try_bind_kms() {
     let handle = unsafe { shim::appledrm_kms_register(parent_dev, &topo) };
     // Linux `IS_ERR_OR_NULL`: error pointers occupy `[usize::MAX - 4095, usize::MAX]`.
     if !handle.is_null() && (handle as usize) < (usize::MAX - 4095) {
-        // SAFETY: creates `/sys/kernel/debug/appledrm/{status,port_hpd}` once.
-        let dbg_dir = unsafe { shim::appledrm_subsys_debugfs_init() };
+        let dbg = create_debugfs().ok();
         {
             let mut st = f.state.lock();
             st.kms_handle = handle;
-            st.debugfs_dir = dbg_dir;
+            st.debugfs = dbg;
         }
         pr_info!(
             "appledrm: registered Rust DCP DRM card ({} CRTCs, {} ports, headless-ready)\n",
@@ -895,19 +918,14 @@ fn try_bind_kms() {
 
     // Schedule asynchronous post-boot retirement of any unrouted engines once
     // initial Type-C PD / HPD notifications settle (never blocks `do_initcalls()`).
-    // SAFETY: schedules global delayed work safely.
-    unsafe { shim::appledrm_subsys_schedule_boot_retire() };
+    let _ = workqueue::system_dfl().enqueue_delayed(f, msecs_to_jiffies(1500));
 }
 
 /// Retires the engines left unrouted once the initial hotplug state has
 /// settled, so that their power domains and votes are dropped. The order
 /// follows the captured headless retirement: external engines by index, the
 /// primary engine last ([`crate::config::ChipConfig::boot_retire_rank`]).
-#[no_mangle]
-extern "C" fn appledrm_rs_retire_idle_engines() {
-    let Some(f) = fabric() else {
-        return;
-    };
+fn retire_idle_engines(f: &DisplayFabric) {
     let _route = f.route_lock.lock();
     let mut idle_engines = {
         let st = f.state.lock();
@@ -950,24 +968,25 @@ kernel::of_device_table!(
     ]
 );
 
-/// Reads explicit 3-layer DT engine targets `(engine_of_node, mux_index)`
+/// Reads explicit 3-layer DT engine targets `(engine_of_phandle, mux_index)`
 /// from `apple,display-routes = <&engine ufp_mux_id>, ...;`.
-fn parse_port_targets(dev_raw: *mut c_void) -> Result<KVec<(*const c_void, u32)>> {
+fn parse_port_targets(pdev: &platform::Device<Core<'_>>) -> Result<KVec<(u32, u32)>> {
     let mut targets = KVec::new();
-
-    for i in 0..8i32 {
-        let mut eng_np: *const c_void = core::ptr::null();
-        let mut mux_idx = 0u32;
-        // SAFETY: `dev_raw` is a valid bound platform `struct device *`.
-        let rc = unsafe {
-            shim::appledrm_subsys_of_parse_route(dev_raw, i, &mut eng_np, &mut mux_idx)
-        };
-        if rc != 0 || eng_np.is_null() {
-            break;
+    let Some(np) = pdev.as_ref().of_node() else {
+        return Ok(targets);
+    };
+    let Ok(cells) = np.get_property::<KVec<u32>>(c"apple,display-routes") else {
+        return Ok(targets);
+    };
+    let mut i = 0usize;
+    while i + 1 < cells.len() && targets.len() < 8 {
+        let phandle = cells[i];
+        let mux_idx = cells[i + 1];
+        if phandle != 0 {
+            targets.push((phandle, mux_idx), GFP_KERNEL)?;
         }
-        targets.push((eng_np, mux_idx), GFP_KERNEL)?;
+        i += 2;
     }
-
     Ok(targets)
 }
 
@@ -992,33 +1011,23 @@ impl platform::Driver for DisplayPortDriver {
         let dev_raw = pdev.as_ref().as_raw().cast::<c_void>();
         let port_id = alloc_port_id();
 
-        let mut dptx_atc_val = 0u32;
-        let primary_prop = if kind == PortKind::TypecDp {
-            c"apple,atc-index".as_char_ptr()
+        let (primary_prop, fallback_prop) = if kind == PortKind::TypecDp {
+            (c"apple,atc-index", c"apple,dptx-phy")
         } else {
-            c"apple,dptx-phy".as_char_ptr()
+            (c"apple,dptx-phy", c"apple,atc-index")
         };
-        let fallback_prop = if kind == PortKind::TypecDp {
-            c"apple,dptx-phy".as_char_ptr()
-        } else {
-            c"apple,atc-index".as_char_ptr()
-        };
-        // SAFETY: reads optional ATC/DPTX PHY index from port DT node.
-        let dptx_atc = if unsafe {
-            shim::appledrm_subsys_of_read_u32_index(dev_raw, primary_prop, 0, &mut dptx_atc_val)
-        } == 0
-        {
-            dptx_atc_val as u8
-        } else if unsafe {
-            shim::appledrm_subsys_of_read_u32_index(dev_raw, fallback_prop, 0, &mut dptx_atc_val)
-        } == 0
-        {
-            dptx_atc_val as u8
-        } else {
-            port_id.0 as u8
-        };
+        let dptx_atc = pdev
+            .as_ref()
+            .of_node()
+            .and_then(|np| {
+                np.get_property::<u32>(primary_prop)
+                    .ok()
+                    .or_else(|| np.get_property::<u32>(fallback_prop).ok())
+            })
+            .map(|v| v as u8)
+            .unwrap_or(port_id.0 as u8);
 
-        let targets = parse_port_targets(dev_raw)?;
+        let targets = parse_port_targets(pdev)?;
 
         let (port, phy): (Arc<dyn OutputPort>, Option<Arc<dyn DptxPhyOps>>) = match kind {
             PortKind::FixedHdmi => {
@@ -1032,7 +1041,7 @@ impl platform::Driver for DisplayPortDriver {
                 (p, Some(phy))
             }
             PortKind::EdpPanel => {
-                (EdpPanelPort::from_device(port_id, dev_raw, targets.as_slice(), is_oled)?, None)
+                (EdpPanelPort::from_device(port_id, pdev, targets.as_slice(), is_oled)?, None)
             }
         };
 
@@ -1137,23 +1146,17 @@ impl platform::Driver for DisplayFabricDriver {
         // apple-dart does not pin retired display DARTs active on driver bind.
         let _ = unsafe { shim::appledrm_subsys_mapping_context_init(dev_raw) };
 
-        let mut max_active = 0u32;
-        // SAFETY: reads optional `apple,max-active-displays` cap from `display-subsystem`.
-        let has_max = unsafe {
-            shim::appledrm_subsys_of_read_u32_index(
-                dev_raw,
-                c"apple,max-active-displays".as_char_ptr(),
-                0,
-                &mut max_active,
-            )
-        } == 0;
+        let max_active = pdev
+            .as_ref()
+            .of_node()
+            .and_then(|np| np.get_property::<u32>(c"apple,max-active-displays").ok());
 
         if let Some(f) = fabric() {
             let mut st = f.state.lock();
             st.parent_dev = dev_raw;
-            if has_max {
+            if let Some(cap) = max_active {
                 if let Some(xbar) = st.xbar.as_ref() {
-                    xbar.set_max_active_displays(max_active);
+                    xbar.set_max_active_displays(cap);
                 }
             }
         }
@@ -1165,17 +1168,14 @@ impl platform::Driver for DisplayFabricDriver {
 impl Drop for DisplayFabricDriver {
     fn drop(&mut self) {
         if let Some(f) = fabric() {
-            let (debugfs_dir, kms_handle) = {
+            let (debugfs, kms_handle) = {
                 let mut st = f.state.lock();
-                let dbg = core::mem::replace(&mut st.debugfs_dir, core::ptr::null_mut());
+                let dbg = st.debugfs.take();
                 let kms = core::mem::replace(&mut st.kms_handle, core::ptr::null_mut());
                 st.parent_dev = core::ptr::null_mut();
                 (dbg, kms)
             };
-            if !debugfs_dir.is_null() {
-                // SAFETY: removes `/sys/kernel/debug/appledrm` outside `f.state` lock.
-                unsafe { shim::appledrm_subsys_debugfs_fini(debugfs_dir) };
-            }
+            drop(debugfs);
             if !kms_handle.is_null() {
                 // SAFETY: unregisters the DRM card outside `f.state` lock.
                 unsafe { shim::appledrm_kms_unregister(kms_handle) };
@@ -1184,49 +1184,42 @@ impl Drop for DisplayFabricDriver {
     }
 }
 
-struct BufWriter<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
+fn create_debugfs() -> Result<FabricDebugfs> {
+    let dir = debugfs::Dir::new(c"appledrm");
+    let status = KBox::pin_init(
+        dir.read_callback_file(c"status", (), &|_, f| format_debug_status(f)),
+        GFP_KERNEL,
+    )?;
+    let port_hpd = KBox::pin_init(
+        dir.write_callback_file(c"port_hpd", (), &|_, reader| handle_debug_port_hpd(reader)),
+        GFP_KERNEL,
+    )?;
+    Ok(FabricDebugfs {
+        _status: status,
+        _port_hpd: port_hpd,
+        _dir: dir,
+    })
 }
 
-impl<'a> core::fmt::Write for BufWriter<'a> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
-        let avail = self.buf.len().saturating_sub(self.pos);
-        let n = bytes.len().min(avail);
-        self.buf[self.pos..self.pos + n].copy_from_slice(&bytes[..n]);
-        self.pos += n;
-        Ok(())
-    }
-}
-
-/// Formats fabric engine/port/crossbar status for `/sys/kernel/debug/appledrm/status`.
-#[no_mangle]
-unsafe extern "C" fn appledrm_rs_debug_status(buf: *mut u8, max_len: usize) -> usize {
-    use core::fmt::Write;
-    if buf.is_null() || max_len == 0 {
-        return 0;
-    }
-    // SAFETY: caller provides a valid writable `max_len`-byte buffer.
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf, max_len) };
-    let mut w = BufWriter { buf: slice, pos: 0 };
+/// Formats fabric engine/port/crossbar status directly into `seq_file` for
+/// `/sys/kernel/debug/appledrm/status`.
+fn format_debug_status(w: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let Some(f) = fabric() else {
-        let _ = writeln!(w, "fabric: uninitialized");
-        return w.pos;
+        return writeln!(w, "fabric: uninitialized");
     };
     let st = f.state.lock();
     let xbar = st.xbar.as_ref();
-    let _ = writeln!(
+    writeln!(
         w,
         "engines={} ports={} pending_hpd={}",
         st.engines.len(),
         st.ports.len(),
         st.pending_hpd.len()
-    );
+    )?;
     for e in st.engines.iter() {
         let (fe, cpu, pmp, sh, dart_off) = e.pm_summary();
         let routed_port = xbar.and_then(|x| x.port_for_engine(e.id));
-        let _ = writeln!(
+        writeln!(
             w,
             "engine[{}] ({}): state={:?} connected={} powered={} fe={} cpu={} pmp={} shared_pmgr={} dart_off={} port={:?}",
             e.id.0,
@@ -1240,14 +1233,14 @@ unsafe extern "C" fn appledrm_rs_debug_status(buf: *mut u8, max_len: usize) -> u
             u8::from(sh),
             u8::from(dart_off),
             routed_port.map(|p| p.0)
-        );
+        )?;
     }
     for rp in st.ports.iter() {
         let p = &rp.port;
         let ls = p.link_state();
         let mask = xbar.map(|x| x.possible_engines_mask(p.id())).unwrap_or(0);
         let routed_eng = xbar.and_then(|x| x.engine_for_port(p.id()));
-        let _ = writeln!(
+        writeln!(
             w,
             "port[{}] ({}, {:?}): hpd={} dp_mode={} possible_crtcs={:#x} engine={:?}",
             p.id().0,
@@ -1257,19 +1250,25 @@ unsafe extern "C" fn appledrm_rs_debug_status(buf: *mut u8, max_len: usize) -> u
             ls.dp_mode,
             mask,
             routed_eng.map(|e| e.0)
-        );
+        )?;
     }
-    w.pos
+    Ok(())
 }
 
 /// Software hotplug trigger (`/sys/kernel/debug/appledrm/port_hpd`: `<port_id> <0|1>`)
 /// for exercising full engine retire -> retained wake cycles without physical cable pulls.
-#[no_mangle]
-extern "C" fn appledrm_rs_debug_port_hpd(port_id: u32, hpd: bool) -> core::ffi::c_int {
+fn handle_debug_port_hpd(reader: &mut UserSliceReader) -> Result {
+    let mut kbuf = [0u8; 32];
+    let n = reader.len().min(kbuf.len());
+    reader.read_slice(&mut kbuf[..n])?;
+    let s = core::str::from_utf8(&kbuf[..n]).map_err(|_| EINVAL)?;
+    let mut parts = s.split_whitespace();
+    let port_id: u32 = parts.next().ok_or(EINVAL)?.parse().map_err(|_| EINVAL)?;
+    let hpd_val: u32 = parts.next().ok_or(EINVAL)?.parse().map_err(|_| EINVAL)?;
+    let hpd = hpd_val != 0;
+
     let pid = PortId(port_id);
-    let Some(port) = get_port(pid) else {
-        return -19; // -ENODEV
-    };
+    let port = get_port(pid).ok_or(ENODEV)?;
     let dp_mode = if hpd {
         let ls = port.link_state();
         if ls.dp_mode != 0 {
@@ -1281,5 +1280,5 @@ extern "C" fn appledrm_rs_debug_port_hpd(port_id: u32, hpd: bool) -> core::ffi::
         0
     };
     notify_port_event(pid, hpd, false, dp_mode);
-    0
+    Ok(())
 }

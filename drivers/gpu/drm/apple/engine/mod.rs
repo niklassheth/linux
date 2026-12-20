@@ -23,14 +23,16 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use kernel::{
     c_str,
+    clk::OptionalClk,
     device::Core,
     dma::{Device as DmaDevice, DmaMask},
-    io::{IoSysMap, Region, SysMem},
+    io::{mem::DevresExclusiveIoMem, Io, IoSysMap, Region, SysMem},
     of,
     platform,
     prelude::*,
     soc::apple::rtkit,
     sync::{Arc, ArcBorrow, Mutex, SpinLock},
+    time::{delay::fsleep, Delta},
 };
 
 use crate::common::mem::PhysRange;
@@ -313,6 +315,11 @@ impl EngineTransportBridge {
     }
 }
 
+/// Coprocessor ASC CPU control register offset (`RUN` = bit 4).
+const ASC_CPU_CONTROL: usize = 0x44;
+const ASC_CPU_CONTROL_RUN: u32 = 1 << 4;
+const ASC_MMIO_SIZE: usize = 0x48;
+
 /// Complete Layer-1 DCP display coprocessor engine instance.
 #[pin_data(PinnedDrop)]
 pub(crate) struct DcpEngine {
@@ -320,6 +327,8 @@ pub(crate) struct DcpEngine {
     pub(crate) id: EngineId,
     /// Declarative per-SoC / per-engine hardware configuration.
     pub(crate) cfg: &'static ChipConfig,
+    /// DT phandle of this engine node (`0` if absent), used for `apple,display-routes`.
+    of_phandle: u32,
     /// Bound `struct device *` for DMA/OF/PM shims.
     dev_raw: *mut c_void,
     /// Power domain & PMP report handles.
@@ -334,8 +343,8 @@ pub(crate) struct DcpEngine {
     /// Serializes full cold-boot, retained-wake, and retirement transitions on this engine.
     #[pin]
     power_lock: Mutex<()>,
-    /// Coprocessor ASC MMIO base pointer (`ASC_CPU_CONTROL` at `+0x44`).
-    asc_mmio_raw: *mut c_void,
+    /// Coprocessor ASC MMIO mapping (`ASC_CPU_CONTROL` at `+0x44`), devm-revoked on unbind.
+    asc_mmio: DevresExclusiveIoMem<ASC_MMIO_SIZE>,
     /// Shared transport bridge used by `AfkEndpoint`s and `IomfbCore`.
     bridge: Arc<EngineTransportBridge>,
     /// IOMFB protocol core (`0x37`).
@@ -368,10 +377,18 @@ unsafe impl Send for DcpEngine {}
 unsafe impl Sync for DcpEngine {}
 
 impl DcpEngine {
+    /// Returns the DT `phandle` identity for this engine (`0` if absent).
+    pub(crate) fn of_phandle(&self) -> u32 {
+        self.of_phandle
+    }
+
     /// Returns the opaque DT `struct device_node *` identity for this engine.
     pub(crate) fn of_node(&self) -> *const c_void {
-        // SAFETY: `self.dev_raw` is valid for the lifetime of `DcpEngine`.
-        unsafe { shim::appledrm_subsys_dev_of_node(self.dev_raw) }
+        if self.dev_raw.is_null() {
+            return core::ptr::null();
+        }
+        // SAFETY: `self.dev_raw` is a valid bound `struct device *` for the lifetime of `DcpEngine`.
+        unsafe { (*self.dev_raw.cast::<kernel::bindings::device>()).of_node.cast::<c_void>() }
     }
 
     /// Returns whether this engine was already lit by iBoot at kernel probe.
@@ -721,8 +738,7 @@ impl DcpEngine {
             );
             self.wake_and_boot_locked(None)?;
             // Let the initial AFK service announcements drain before parking.
-            // SAFETY: plain sleep.
-            unsafe { shim::appledrm_subsys_msleep(100) };
+            fsleep(Delta::from_millis(100));
         }
 
         let cur_state = self.lifecycle.lock().state();
@@ -994,20 +1010,27 @@ impl DcpEngine {
     }
 
     /// Starts or stops the coprocessor CPU through `CPU_CONTROL`.
+    /// Whole-word writes as captured: RUN alone to start, zero written twice to stop.
     fn set_asc_cpu_run(&self, run: bool) -> Result<()> {
-        // SAFETY: `asc_mmio_raw` is the mapped `coproc` register block (probe
-        // fails without it).
-        let ret = unsafe { shim::appledrm_subsys_asc_cpu_run(self.asc_mmio_raw, run) };
-        if ret < 0 {
-            Err(Error::from_errno(ret))
+        let guard = self.asc_mmio.try_access().ok_or(ENXIO)?;
+        if run {
+            guard.write32(ASC_CPU_CONTROL_RUN, ASC_CPU_CONTROL);
+        } else {
+            guard.write32(0, ASC_CPU_CONTROL);
+            guard.write32(0, ASC_CPU_CONTROL);
+        }
+        let running = (guard.read32(ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN) != 0;
+        if running != run {
+            Err(EIO)
         } else {
             Ok(())
         }
     }
 
     fn is_asc_running(&self) -> bool {
-        // SAFETY: `asc_mmio_raw` is the mapped `coproc` register block.
-        unsafe { shim::appledrm_subsys_asc_cpu_is_running(self.asc_mmio_raw) }
+        self.asc_mmio
+            .try_access()
+            .is_some_and(|g| (g.read32(ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN) != 0)
     }
 }
 
@@ -1101,8 +1124,11 @@ impl platform::Driver for DcpEngineDriver {
         } else {
             (None, None)
         };
-        // SAFETY: reads optional display clock rate.
-        let clk_hz = unsafe { shim::appledrm_subsys_clk_get_rate(dev_raw) };
+        let clk_hz = OptionalClk::get(pdev.as_ref(), None)
+            .ok()
+            .map(|c| c.rate().0 as u64)
+            .filter(|&r| r != 0)
+            .unwrap_or(24_000_000);
 
         // Collect all DT display MMIO windows (`reg` index 1..N) plus optional
         // `apple,bw-scratch` window at its explicit `disp_idx` slot.
@@ -1132,26 +1158,23 @@ impl platform::Driver for DcpEngineDriver {
 
         // Map `coproc` (reg 0) to inspect whether iBoot left ASC running and
         // to control `ASC_CPU_CONTROL` during cold-boot / retirement.
-        // SAFETY: `dev_raw` is a valid platform device during probe.
-        let asc_mmio_raw = unsafe { shim::appledrm_subsys_ioremap_res0(dev_raw) };
-        if asc_mmio_raw.is_null() {
-            // Without it the coprocessor CPU can be neither started nor stopped.
+        let asc_req = pdev.io_request_by_index(0).ok_or_else(|| {
             pr_err!("appledrm: {} has no usable coproc register block\n", cfg.name);
-            return Err(ENXIO);
-        }
-        // SAFETY: `asc_mmio_raw` is the mapped `coproc` register block.
-        let iboot_active = unsafe { shim::appledrm_subsys_asc_cpu_is_running(asc_mmio_raw) };
+            ENXIO
+        })?;
+        let asc_mmio = asc_req.iomap_exclusive_sized::<ASC_MMIO_SIZE>()?.into_devres()?;
+        let iboot_active = asc_mmio
+            .try_access()
+            .is_some_and(|g| (g.read32(ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN) != 0);
 
-        let mut dt_dcp_index = 0u32;
-        // SAFETY: reads optional deterministic `apple,dcp-index` (`0=dcp, 1=dcpext0, 2=dcpext1`).
-        let engine_id = if unsafe {
-            shim::appledrm_subsys_of_read_u32_index(
-                dev_raw,
-                c"apple,dcp-index".as_char_ptr(),
-                0,
-                &mut dt_dcp_index,
-            )
-        } == 0
+        let dev_of_node = pdev.as_ref().of_node();
+        let of_phandle = dev_of_node
+            .as_ref()
+            .and_then(|np| np.get_property::<u32>(c"phandle").ok())
+            .unwrap_or(0);
+        let engine_id = if let Some(dt_dcp_index) = dev_of_node
+            .as_ref()
+            .and_then(|np| np.get_property::<u32>(c"apple,dcp-index").ok())
         {
             coordinator::reserve_engine_id(dt_dcp_index)
         } else {
@@ -1297,6 +1320,7 @@ impl platform::Driver for DcpEngineDriver {
             try_pin_init!(DcpEngine {
                 id: engine_id,
                 cfg,
+                of_phandle,
                 dev_raw,
                 pm,
                 fe_pm_held: AtomicBool::new(fe_held),
@@ -1306,7 +1330,7 @@ impl platform::Driver for DcpEngineDriver {
                 shared_pmgr_held: AtomicBool::new(shared_held),
                 dart_streams_disabled: AtomicBool::new(false),
                 power_lock <- kernel::new_mutex!((), "dcp_pwr"),
-                asc_mmio_raw,
+                asc_mmio,
                 bridge,
                 iomfb,
                 dptx,

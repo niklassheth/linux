@@ -404,6 +404,54 @@ impl DcpEngine {
         self.dpavserv.copy_edid(ep)
     }
 
+    pub(crate) fn audio_open(&self) -> Result<()> {
+        let av = self.av.as_ref().ok_or(ENODEV)?;
+        let ep = self.afk_endpoint(AV_ENDPOINT).ok_or(ENODEV)?;
+        av.open(ep)
+    }
+
+    pub(crate) fn audio_close(&self) -> Result<()> {
+        let av = self.av.as_ref().ok_or(ENODEV)?;
+        let ep = self.afk_endpoint(AV_ENDPOINT).ok_or(ENODEV)?;
+        av.close(ep)
+    }
+
+    pub(crate) fn audio_prepare(&self, cookie: &[u8; 24]) -> Result<()> {
+        let av = self.av.as_ref().ok_or(ENODEV)?;
+        let ep = self.afk_endpoint(AV_ENDPOINT).ok_or(ENODEV)?;
+        av.prepare(ep, cookie)
+    }
+
+    pub(crate) fn audio_start_link(&self, cookie: &[u8; 24]) -> Result<()> {
+        let av = self.av.as_ref().ok_or(ENODEV)?;
+        let ep = self.afk_endpoint(AV_ENDPOINT).ok_or(ENODEV)?;
+        av.start_link(ep, cookie)
+    }
+
+    pub(crate) fn audio_stop_link(&self) -> Result<()> {
+        let av = self.av.as_ref().ok_or(ENODEV)?;
+        let ep = self.afk_endpoint(AV_ENDPOINT).ok_or(ENODEV)?;
+        av.stop_link(ep)
+    }
+
+    pub(crate) fn audio_unprepare(&self) -> Result<()> {
+        let av = self.av.as_ref().ok_or(ENODEV)?;
+        let ep = self.afk_endpoint(AV_ENDPOINT).ok_or(ENODEV)?;
+        av.unprepare(ep)
+    }
+
+    pub(crate) fn audio_get_elements(&self, max_size: usize) -> Result<KVec<u8>> {
+        let av = self.av.as_ref().ok_or(ENODEV)?;
+        let ep = self.afk_endpoint(AV_ENDPOINT).ok_or(ENODEV)?;
+        av.get_elements(ep, max_size)
+    }
+
+    pub(crate) fn audio_get_product_attrs(&self, max_size: usize) -> Result<KVec<u8>> {
+        let av = self.av.as_ref().ok_or(ENODEV)?;
+        let ep = self.afk_endpoint(AV_ENDPOINT).ok_or(ENODEV)?;
+        av.get_product_attrs(ep, max_size)
+    }
+
     /// Finds the AFK endpoint registered for `ep`.
     pub(crate) fn afk_endpoint(&self, ep: u8) -> Option<&Arc<AfkEndpoint>> {
         self.afk_eps.iter().find(|(num, _)| *num == ep).map(|(_, e)| e)
@@ -1132,7 +1180,7 @@ impl platform::Driver for DcpEngineDriver {
         };
         let av = cfg
             .audio_cmds
-            .map(|cmds| Arc::new(AvServiceHandler::new(cmds), GFP_KERNEL))
+            .map(|cmds| Arc::new(AvServiceHandler::new(engine_id, cmds), GFP_KERNEL))
             .transpose()?;
 
         let mut afk_eps = KVec::new();

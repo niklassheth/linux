@@ -50,6 +50,7 @@ pub(crate) struct ParseTag {
 }
 
 /// Zero-copy cursor over an immutable firmware serialized byte slice.
+#[derive(Copy, Clone)]
 pub(crate) struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -133,6 +134,12 @@ impl<'a> Cursor<'a> {
     pub(crate) fn read_bool(&mut self) -> Result<bool> {
         let tag = self.read_tag_of(TagType::Bool)?;
         Ok(tag.size != 0)
+    }
+
+    /// Reads a raw byte blob.
+    pub(crate) fn read_blob(&mut self) -> Result<&'a [u8]> {
+        let tag = self.read_tag_of(TagType::Blob)?;
+        self.read_bytes(tag.size)
     }
 
     /// Skips one arbitrary serialized object (bounded by [`MAX_PARSE_DEPTH`]).
@@ -414,4 +421,223 @@ pub(crate) fn parse_epic_announce(blob: &[u8]) -> Result<ParsedEpicAnnounce> {
         return Err(ENOENT);
     }
     Ok(out)
+}
+
+/// Bitmask of supported audio sample rates, formats, and channel counts.
+///
+/// Format bits: bit 0 = S16, bit 1 = S20, bit 2 = S24, bit 3 = S32.
+/// Rate bits: matches `SNDRV_PCM_RATE_*` bit positions (0=5512 .. 12=192000).
+/// Channel bits: `1 << nchans` (`nchans` in `1..=16`).
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub(crate) struct SoundFormatMask {
+    pub(crate) formats: u32,
+    pub(crate) rates: u32,
+    pub(crate) nchans: u32,
+}
+
+/// Selected ALSA channel map (`SNDRV_CHMAP_*` constants) parsed from audio elements.
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub(crate) struct SoundChmap {
+    pub(crate) channels: u8,
+    pub(crate) map: [u8; 16],
+}
+
+fn rate_hz_to_bit(rate: i64) -> u32 {
+    match rate {
+        5512 => 1 << 0,
+        8000 => 1 << 1,
+        11025 => 1 << 2,
+        16000 => 1 << 3,
+        22050 => 1 << 4,
+        32000 => 1 << 5,
+        44100 => 1 << 6,
+        48000 => 1 << 7,
+        64000 => 1 << 8,
+        88200 => 1 << 9,
+        96000 => 1 << 10,
+        176400 => 1 << 11,
+        192000 => 1 << 12,
+        _ => 0,
+    }
+}
+
+fn sample_bits_to_mask(bits: i64) -> u32 {
+    match bits {
+        16 => 1 << 0,
+        20 => 1 << 1,
+        24 => 1 << 2,
+        32 => 1 << 3,
+        _ => 0,
+    }
+}
+
+fn chmap_label_to_alsa(label: &str) -> u8 {
+    // Matches `SNDRV_CHMAP_*` enum values in `<sound/pcm.h>`.
+    match label {
+        "Front Left" => 3,            // SNDRV_CHMAP_FL
+        "Front Right" => 4,           // SNDRV_CHMAP_FR
+        "Rear Left" => 5,             // SNDRV_CHMAP_RL
+        "Rear Right" => 6,            // SNDRV_CHMAP_RR
+        "Front Center" => 7,          // SNDRV_CHMAP_FC
+        "Low Frequency Effects" => 8, // SNDRV_CHMAP_LFE
+        "Rear Center" => 11,          // SNDRV_CHMAP_RC
+        "Front Left Center" => 12,    // SNDRV_CHMAP_FLC
+        "Front Right Center" => 13,   // SNDRV_CHMAP_FRC
+        "Rear Left Center" => 14,     // SNDRV_CHMAP_RLC
+        "Rear Right Center" => 15,    // SNDRV_CHMAP_RRC
+        "Front Left Wide" => 16,      // SNDRV_CHMAP_FLW
+        "Front Right Wide" => 17,     // SNDRV_CHMAP_FRW
+        "Front Left High" => 18,      // SNDRV_CHMAP_FLH
+        "Front Center High" => 19,    // SNDRV_CHMAP_FCH
+        "Front Right High" => 20,     // SNDRV_CHMAP_FRH
+        "Top Center" => 21,           // SNDRV_CHMAP_TC
+        _ => 0,                       // SNDRV_CHMAP_UNKNOWN
+    }
+}
+
+fn parse_chan_layout_element(
+    c: &mut Cursor<'_>,
+    mut chmap: Option<&mut SoundChmap>,
+) -> Result<u32> {
+    let dict = c.read_tag_of(TagType::Dictionary)?;
+    let mut nchans = 0u32;
+    for _ in 0..dict.size {
+        let key = c.read_string()?;
+        match key {
+            "ActiveChannelCount" => {
+                let v = c.read_i64()?;
+                if v > 0 && v <= 16 {
+                    nchans = v as u32;
+                }
+            }
+            "ChannelLayout" => {
+                if let Some(ref mut cm) = chmap {
+                    let arr = c.read_tag_of(TagType::Array)?;
+                    cm.channels = 0;
+                    for _ in 0..arr.size {
+                        let ty = match c.read_string() {
+                            Ok(s) => chmap_label_to_alsa(s),
+                            Err(_) => {
+                                c.skip()?;
+                                0
+                            }
+                        };
+                        if (cm.channels as usize) < cm.map.len() {
+                            cm.map[cm.channels as usize] = ty;
+                            cm.channels += 1;
+                        }
+                    }
+                } else {
+                    c.skip()?;
+                }
+            }
+            _ => c.skip()?,
+        }
+    }
+    Ok(nchans)
+}
+
+fn parse_avep_element(
+    c: &mut Cursor<'_>,
+    sieve: &SoundFormatMask,
+    hits: Option<&mut SoundFormatMask>,
+) -> Result<bool> {
+    let dict = c.read_tag_of(TagType::Dictionary)?;
+    let mut mask = SoundFormatMask::default();
+    for _ in 0..dict.size {
+        let key = c.read_string()?;
+        match key {
+            "StreamSampleRate" => mask.rates |= rate_hz_to_bit(c.read_i64()?),
+            "SampleSize" => mask.formats |= sample_bits_to_mask(c.read_i64()?),
+            "AudioChannelLayoutElements" => {
+                let arr = c.read_tag_of(TagType::Array)?;
+                for _ in 0..arr.size {
+                    let nc = parse_chan_layout_element(c, None)?;
+                    if nc > 0 && nc <= 16 {
+                        mask.nchans |= 1u32 << nc;
+                    }
+                }
+            }
+            _ => c.skip()?,
+        }
+    }
+    if (mask.rates & sieve.rates) == 0
+        || (mask.formats & sieve.formats) == 0
+        || (mask.nchans & sieve.nchans) == 0
+    {
+        return Ok(false);
+    }
+    if let Some(h) = hits {
+        h.rates |= mask.rates;
+        h.formats |= mask.formats;
+        h.nchans |= mask.nchans;
+    }
+    Ok(true)
+}
+
+/// Evaluates audio HW constraints against the firmware `0xd3` elements array.
+pub(crate) fn parse_sound_constraints(
+    blob: &[u8],
+    sieve: &SoundFormatMask,
+) -> Result<SoundFormatMask> {
+    let mut c = Cursor::new(blob)?;
+    let arr = c.read_tag_of(TagType::Array)?;
+    let mut hits = SoundFormatMask::default();
+    for _ in 0..arr.size {
+        let _ = parse_avep_element(&mut c, sieve, Some(&mut hits))?;
+    }
+    Ok(hits)
+}
+
+/// Selects the first matching firmware audio element and extracts its 24-byte
+/// sound cookie and ALSA channel map.
+pub(crate) fn parse_sound_mode(
+    blob: &[u8],
+    sieve: &SoundFormatMask,
+) -> Result<Option<(SoundChmap, [u8; 24])>> {
+    let mut c = Cursor::new(blob)?;
+    let arr = c.read_tag_of(TagType::Array)?;
+    let target_chans = sieve.nchans.trailing_zeros();
+
+    for _ in 0..arr.size {
+        let saved = c;
+        if !parse_avep_element(&mut c, sieve, None)? {
+            continue;
+        }
+        let mut elem = saved;
+        let dict = elem.read_tag_of(TagType::Dictionary)?;
+        let mut chmap = SoundChmap::default();
+        let mut cookie = [0u8; 24];
+        let mut has_cookie = false;
+        for _ in 0..dict.size {
+            let key = elem.read_string()?;
+            match key {
+                "AudioChannelLayoutElements" => {
+                    let lay_arr = elem.read_tag_of(TagType::Array)?;
+                    for _ in 0..lay_arr.size {
+                        let lay_saved = elem;
+                        let nc = parse_chan_layout_element(&mut elem, None)?;
+                        if nc == target_chans {
+                            let mut reread = lay_saved;
+                            let _ = parse_chan_layout_element(&mut reread, Some(&mut chmap))?;
+                        }
+                    }
+                }
+                "ElementData" => {
+                    let data = elem.read_blob()?;
+                    if data.len() == cookie.len() {
+                        cookie.copy_from_slice(data);
+                        has_cookie = true;
+                    }
+                }
+                _ => elem.skip()?,
+            }
+        }
+        if has_cookie {
+            return Ok(Some((chmap, cookie)));
+        }
+    }
+    Ok(None)
 }

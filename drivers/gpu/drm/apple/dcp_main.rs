@@ -48,9 +48,17 @@ pub struct AppleDrmModule {
 impl kernel::InPlaceModule for AppleDrmModule {
     fn init(module: &'static ThisModule) -> impl PinInit<Self, Error> {
         let init_res = coordinator::init_fabric();
+        #[cfg(CONFIG_DRM_APPLE_AUDIO)]
+        let audio_res = {
+            // SAFETY: registers the `apple,dpaudio` platform driver once during module init.
+            let rc = unsafe { shim::appledrm_audio_register() };
+            kernel::error::to_result(rc)
+        };
         try_pin_init!(Self {
             engine_drv <- {
                 init_res?;
+                #[cfg(CONFIG_DRM_APPLE_AUDIO)]
+                audio_res?;
                 driver::Registration::new(c_str!("apple-dcp-engine"), module)
             },
             port_drv <- driver::Registration::new(c_str!("apple-display-port"), module),
@@ -62,6 +70,11 @@ impl kernel::InPlaceModule for AppleDrmModule {
 #[pinned_drop]
 impl PinnedDrop for AppleDrmModule {
     fn drop(self: Pin<&mut Self>) {
+        #[cfg(CONFIG_DRM_APPLE_AUDIO)]
+        // SAFETY: unregisters the `apple,dpaudio` platform driver on module exit.
+        unsafe {
+            shim::appledrm_audio_unregister();
+        }
         coordinator::exit_fabric();
     }
 }

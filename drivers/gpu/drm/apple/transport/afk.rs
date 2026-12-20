@@ -980,18 +980,6 @@ impl AfkEndpoint {
         Ok(KVec::new())
     }
 
-    /// Sends a standard `EpicServiceCall` command on `channel`.
-    pub(crate) fn send_service_call(
-        &self,
-        channel: u32,
-        group: u16,
-        command: u32,
-        payload: &[u8],
-    ) -> Result<u32> {
-        let _ = self.send_service_call_padded(channel, group, command, payload, 0, 0, 0)?;
-        Ok(0)
-    }
-
     /// Sends a framed compact EPIC logical message (automatically fragmenting into
     /// `COMPACT_FRAGMENT_SIZE`-byte chunks with optional TX ring drain pacing).
     fn send_compact(&self, intf_id: u16, ty: u8, category: u8, payload: &[u8]) -> Result<()> {

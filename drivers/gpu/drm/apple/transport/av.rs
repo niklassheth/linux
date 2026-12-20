@@ -4,15 +4,14 @@
 //! Rust `dcpav-audio-interface-epic` (`0x29`) and `dcpav-service-epic` (`0x24`)
 //! handlers for DisplayPort / HDMI audio, EDID retrieval, and future CEC.
 
-// Temporary until EDID and Audio commits wire up these handlers.
-#![allow(dead_code)]
-
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use kernel::prelude::*;
 
 use crate::common::av::AudioCmdTable;
-use crate::transport::afk::{AfkEndpoint, AfkEndpointHandler, AnnouncedService};
+use crate::coordinator;
+use crate::transport::afk::{AfkEndpoint, AfkEndpointHandler, AnnouncedService, IncomingEpic};
+use crate::xbar::EngineId;
 
 /// Handler for `DPAVSERV_ENDPOINT` (`0x28`): sink EDID retrieval.
 pub(crate) struct DpavServHandler {
@@ -117,16 +116,20 @@ impl AfkEndpointHandler for DpavServHandler {
 
 /// Handler for `AV_ENDPOINT` (`0x29`): DisplayPort / HDMI audio + CEC hook.
 pub(crate) struct AvServiceHandler {
+    engine_id: EngineId,
     cmds: AudioCmdTable,
     audio_channel: AtomicU32,
     cec_channel: AtomicU32,
     opened: AtomicBool,
 }
 
+const AV_OSOBJECT_HDR_SIZE: usize = 48;
+
 impl AvServiceHandler {
-    /// Creates a new AV service handler using `cmds`.
-    pub(crate) const fn new(cmds: AudioCmdTable) -> Self {
+    /// Creates a new AV service handler for `engine_id` using `cmds`.
+    pub(crate) const fn new(engine_id: EngineId, cmds: AudioCmdTable) -> Self {
         Self {
+            engine_id,
             cmds,
             audio_channel: AtomicU32::new(0),
             cec_channel: AtomicU32::new(0),
@@ -134,24 +137,27 @@ impl AvServiceHandler {
         }
     }
 
-    /// Opens the AV audio service after DPTX link connect.
+    /// Opens the AV audio service after DPTX link connect or DPA power-up.
     pub(crate) fn open(&self, ep: &AfkEndpoint) -> Result<()> {
         let ch = self.audio_channel.load(Ordering::Acquire);
         if ch == 0 {
             return Err(ENODEV);
         }
-        ep.send_service_call(ch, 0, self.cmds.open, &[])?;
+        if self.opened.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        ep.send_service_call_padded(ch, 0, self.cmds.open, &[], 32, 0, 32)?;
         self.opened.store(true, Ordering::Release);
         Ok(())
     }
 
-    /// Closes the AV audio service before disconnect / power-down.
+    /// Closes the AV audio service before DPA power transition or disconnect.
     pub(crate) fn close(&self, ep: &AfkEndpoint) -> Result<()> {
         let ch = self.audio_channel.load(Ordering::Acquire);
         if ch == 0 || !self.opened.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        ep.send_service_call(ch, 0, self.cmds.close, &[])?;
+        ep.send_service_call_padded(ch, 0, self.cmds.close, &[], 16, 0, 16)?;
         Ok(())
     }
 
@@ -161,7 +167,7 @@ impl AvServiceHandler {
         if ch == 0 {
             return Err(ENODEV);
         }
-        ep.send_service_call(ch, 0, self.cmds.prepare, cookie)?;
+        ep.send_service_call_padded(ch, 0, self.cmds.prepare, cookie, 64 - cookie.len(), 0, 64)?;
         Ok(())
     }
 
@@ -171,7 +177,15 @@ impl AvServiceHandler {
         if ch == 0 {
             return Err(ENODEV);
         }
-        ep.send_service_call(ch, 0, self.cmds.start_link, cookie)?;
+        ep.send_service_call_padded(
+            ch,
+            0,
+            self.cmds.start_link,
+            cookie,
+            64 - cookie.len(),
+            0,
+            64,
+        )?;
         Ok(())
     }
 
@@ -181,7 +195,7 @@ impl AvServiceHandler {
         if ch == 0 {
             return Ok(());
         }
-        ep.send_service_call(ch, 0, self.cmds.stop_link, &[])?;
+        ep.send_service_call_padded(ch, 0, self.cmds.stop_link, &[], 64, 0, 64)?;
         Ok(())
     }
 
@@ -191,23 +205,70 @@ impl AvServiceHandler {
         if ch == 0 {
             return Ok(());
         }
-        ep.send_service_call(ch, 0, self.cmds.unprepare, &[])?;
+        ep.send_service_call_padded(ch, 0, self.cmds.unprepare, &[], 64, 0, 64)?;
         Ok(())
+    }
+
+    fn osobject_call(&self, ep: &AfkEndpoint, cmd: u32, max_size: usize) -> Result<KVec<u8>> {
+        let ch = self.audio_channel.load(Ordering::Acquire);
+        if ch == 0 {
+            return Err(ENODEV);
+        }
+        let mut hdr = [0u8; AV_OSOBJECT_HDR_SIZE];
+        hdr[0..8].copy_from_slice(&(max_size as u64).to_le_bytes());
+
+        let resp = ep.send_service_call_padded(
+            ch,
+            1,
+            cmd,
+            &hdr,
+            max_size,
+            AV_OSOBJECT_HDR_SIZE + max_size,
+            0,
+        )?;
+        if resp.len() < AV_OSOBJECT_HDR_SIZE + 4 {
+            return Err(EMSGSIZE);
+        }
+        let used = u64::from_le_bytes([
+            resp[32], resp[33], resp[34], resp[35], resp[36], resp[37], resp[38], resp[39],
+        ]) as usize;
+        if used < 4 || used > max_size || AV_OSOBJECT_HDR_SIZE + used > resp.len() {
+            return Err(EMSGSIZE);
+        }
+        let mut out = KVec::with_capacity(used, GFP_KERNEL)?;
+        out.extend_from_slice(&resp[AV_OSOBJECT_HDR_SIZE..AV_OSOBJECT_HDR_SIZE + used], GFP_KERNEL)?;
+        Ok(out)
+    }
+
+    /// Fetches the serialized `0xd3` audio elements (SADs / formats / cookies).
+    pub(crate) fn get_elements(&self, ep: &AfkEndpoint, max_size: usize) -> Result<KVec<u8>> {
+        self.osobject_call(ep, self.cmds.get_elements, max_size)
+    }
+
+    /// Fetches the serialized `0xd3` audio product attributes.
+    pub(crate) fn get_product_attrs(&self, ep: &AfkEndpoint, max_size: usize) -> Result<KVec<u8>> {
+        self.osobject_call(ep, self.cmds.get_product_attrs, max_size)
     }
 }
 
 impl AfkEndpointHandler for AvServiceHandler {
     fn on_announce(&self, svc: &AnnouncedService) -> bool {
-        match svc.name_str() {
-            "dcpav-audio-interface-epic" => {
-                self.audio_channel.store(svc.channel, Ordering::Release);
-            }
-            "dcpav-cec-interface-epic" => {
-                self.cec_channel.store(svc.channel, Ordering::Release);
-            }
-            _ => {}
+        let name = svc.name_str();
+        if name == "DCPAVAudioInterface" || name.starts_with("dcpav-audio-interface-") {
+            self.audio_channel.store(svc.channel, Ordering::Release);
+            coordinator::notify_engine_audio_plug(self.engine_id, true);
+        } else if name.starts_with("dcpav-cec-interface-") {
+            self.cec_channel.store(svc.channel, Ordering::Release);
         }
         true
+    }
+
+    fn on_call(&self, msg: &IncomingEpic<'_>, reply_out: &mut [u8]) -> Result<usize> {
+        if msg.group != 0 {
+            return Err(ENOSYS);
+        }
+        reply_out.fill(0);
+        Ok(reply_out.len())
     }
 
     fn on_teardown(&self, channel: u32) {
@@ -217,6 +278,7 @@ impl AfkEndpointHandler for AvServiceHandler {
             .is_ok()
         {
             self.opened.store(false, Ordering::Release);
+            coordinator::notify_engine_audio_plug(self.engine_id, false);
         }
         let _ = self
             .cec_channel

@@ -3,5 +3,6 @@
 appledrm-y := dcp_main.o
 appledrm-y += shim/subsys_shim.o
 appledrm-y += shim/kms_shim.o
+appledrm-$(CONFIG_DRM_APPLE_AUDIO) += shim/audio_shim.o
 
 obj-$(CONFIG_DRM_APPLE) += appledrm.o

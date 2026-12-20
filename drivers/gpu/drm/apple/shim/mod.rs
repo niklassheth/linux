@@ -278,4 +278,11 @@ extern "C" {
     pub(crate) fn appledrm_kms_commit_crtc(kms: *mut c_void, crtc_idx: u32) -> c_int;
     pub(crate) fn appledrm_kms_suspend(kms: *mut c_void) -> c_int;
     pub(crate) fn appledrm_kms_resume(kms: *mut c_void) -> c_int;
+
+    #[cfg(CONFIG_DRM_APPLE_AUDIO)]
+    pub(crate) fn appledrm_audio_register() -> c_int;
+    #[cfg(CONFIG_DRM_APPLE_AUDIO)]
+    pub(crate) fn appledrm_audio_unregister();
+    #[cfg(CONFIG_DRM_APPLE_AUDIO)]
+    pub(crate) fn appledrm_audio_notify_plug(dcp_of_node: *const c_void, connected: bool);
 }

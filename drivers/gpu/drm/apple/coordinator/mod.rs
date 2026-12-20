@@ -565,6 +565,218 @@ pub(crate) fn flush_port_brightness(port_id: PortId) {
     }
 }
 
+/// Handles an AV audio service announce/teardown event from a [`DcpEngine`].
+pub(crate) fn notify_engine_audio_plug(engine_id: EngineId, connected: bool) {
+    #[cfg(CONFIG_DRM_APPLE_AUDIO)]
+    if let Some(eng) = get_engine(engine_id) {
+        let np = eng.of_node();
+        if !np.is_null() {
+            // SAFETY: notifies `audio_shim.c` asynchronously via workqueue.
+            unsafe { shim::appledrm_audio_notify_plug(np, connected) };
+        }
+    }
+    #[cfg(not(CONFIG_DRM_APPLE_AUDIO))]
+    let _ = (engine_id, connected);
+}
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+fn engine_by_of_node(dcp_of_node: *const c_void) -> Option<Arc<DcpEngine>> {
+    if dcp_of_node.is_null() {
+        return None;
+    }
+    let f = fabric()?;
+    let st = f.state.lock();
+    st.engines.iter().find(|e| e.of_node() == dcp_of_node).cloned()
+}
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+#[no_mangle]
+unsafe extern "C" fn appledrm_rs_audio_open(dcp_of_node: *const c_void) -> core::ffi::c_int {
+    let Some(eng) = engine_by_of_node(dcp_of_node) else {
+        return ENODEV.to_errno();
+    };
+    match eng.audio_open() {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+#[no_mangle]
+unsafe extern "C" fn appledrm_rs_audio_close(dcp_of_node: *const c_void) -> core::ffi::c_int {
+    let Some(eng) = engine_by_of_node(dcp_of_node) else {
+        return ENODEV.to_errno();
+    };
+    match eng.audio_close() {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+#[no_mangle]
+unsafe extern "C" fn appledrm_rs_audio_prepare(
+    dcp_of_node: *const c_void,
+    cookie24: *const u8,
+) -> core::ffi::c_int {
+    if cookie24.is_null() {
+        return EINVAL.to_errno();
+    }
+    let Some(eng) = engine_by_of_node(dcp_of_node) else {
+        return ENODEV.to_errno();
+    };
+    // SAFETY: caller passes a 24-byte sound cookie.
+    let cookie: &[u8; 24] = unsafe { &*(cookie24 as *const [u8; 24]) };
+    match eng.audio_prepare(cookie) {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+#[no_mangle]
+unsafe extern "C" fn appledrm_rs_audio_start_link(
+    dcp_of_node: *const c_void,
+    cookie24: *const u8,
+) -> core::ffi::c_int {
+    if cookie24.is_null() {
+        return EINVAL.to_errno();
+    }
+    let Some(eng) = engine_by_of_node(dcp_of_node) else {
+        return ENODEV.to_errno();
+    };
+    // SAFETY: caller passes a 24-byte sound cookie.
+    let cookie: &[u8; 24] = unsafe { &*(cookie24 as *const [u8; 24]) };
+    match eng.audio_start_link(cookie) {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+#[no_mangle]
+unsafe extern "C" fn appledrm_rs_audio_stop_link(dcp_of_node: *const c_void) -> core::ffi::c_int {
+    let Some(eng) = engine_by_of_node(dcp_of_node) else {
+        return ENODEV.to_errno();
+    };
+    match eng.audio_stop_link() {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+#[no_mangle]
+unsafe extern "C" fn appledrm_rs_audio_unprepare(dcp_of_node: *const c_void) -> core::ffi::c_int {
+    let Some(eng) = engine_by_of_node(dcp_of_node) else {
+        return ENODEV.to_errno();
+    };
+    match eng.audio_unprepare() {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+#[no_mangle]
+unsafe extern "C" fn appledrm_rs_audio_get_elements(
+    dcp_of_node: *const c_void,
+    out_buf: *mut u8,
+    max_len: usize,
+) -> core::ffi::c_int {
+    if out_buf.is_null() || max_len == 0 {
+        return EINVAL.to_errno();
+    }
+    let Some(eng) = engine_by_of_node(dcp_of_node) else {
+        return ENODEV.to_errno();
+    };
+    let blob = match eng.audio_get_elements(max_len) {
+        Ok(b) => b,
+        Err(e) => return e.to_errno(),
+    };
+    // SAFETY: `out_buf` is writable for `max_len >= blob.len()` bytes.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out_buf, blob.len()) };
+    dst.copy_from_slice(&blob);
+    blob.len() as core::ffi::c_int
+}
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+#[no_mangle]
+unsafe extern "C" fn appledrm_rs_audio_get_product_attrs(
+    dcp_of_node: *const c_void,
+    out_buf: *mut u8,
+    max_len: usize,
+) -> core::ffi::c_int {
+    if out_buf.is_null() || max_len == 0 {
+        return EINVAL.to_errno();
+    }
+    let Some(eng) = engine_by_of_node(dcp_of_node) else {
+        return ENODEV.to_errno();
+    };
+    let blob = match eng.audio_get_product_attrs(max_len) {
+        Ok(b) => b,
+        Err(e) => return e.to_errno(),
+    };
+    // SAFETY: `out_buf` is writable for `max_len >= blob.len()` bytes.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out_buf, blob.len()) };
+    dst.copy_from_slice(&blob);
+    blob.len() as core::ffi::c_int
+}
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+#[no_mangle]
+unsafe extern "C" fn appledrm_rs_audio_consult_elements(
+    blob: *const u8,
+    len: usize,
+    sieve: *const crate::engine::os_parser::SoundFormatMask,
+    hits: *mut crate::engine::os_parser::SoundFormatMask,
+) -> core::ffi::c_int {
+    if blob.is_null() || sieve.is_null() || hits.is_null() || len < 4 {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: caller provides a valid `len`-byte buffer and pointers.
+    let slice = unsafe { core::slice::from_raw_parts(blob, len) };
+    let sieve_ref = unsafe { &*sieve };
+    match crate::engine::os_parser::parse_sound_constraints(slice, sieve_ref) {
+        Ok(res) => {
+            // SAFETY: `hits` is a valid writable pointer.
+            unsafe { *hits = res };
+            0
+        }
+        Err(e) => e.to_errno(),
+    }
+}
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+#[no_mangle]
+unsafe extern "C" fn appledrm_rs_audio_select_cookie(
+    blob: *const u8,
+    len: usize,
+    sieve: *const crate::engine::os_parser::SoundFormatMask,
+    chmap_out: *mut crate::engine::os_parser::SoundChmap,
+    cookie24_out: *mut u8,
+) -> core::ffi::c_int {
+    if blob.is_null() || sieve.is_null() || chmap_out.is_null() || cookie24_out.is_null() || len < 4
+    {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: caller provides valid slices and output pointers.
+    let slice = unsafe { core::slice::from_raw_parts(blob, len) };
+    let sieve_ref = unsafe { &*sieve };
+    match crate::engine::os_parser::parse_sound_mode(slice, sieve_ref) {
+        Ok(Some((chmap, cookie))) => {
+            // SAFETY: `chmap_out` and `cookie24_out` are valid writable pointers.
+            unsafe {
+                *chmap_out = chmap;
+                core::ptr::copy_nonoverlapping(cookie.as_ptr(), cookie24_out, 24);
+            }
+            1
+        }
+        Ok(None) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
 /// Handles a firmware-side hotplug notification (`D575`) from a [`DcpEngine`].
 pub(crate) fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
     pr_info!(

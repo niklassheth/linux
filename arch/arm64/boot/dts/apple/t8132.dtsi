@@ -917,6 +917,11 @@
 			reg = <0x3 0x80725000 0 0x1000>;
 		};
 
+		pmgr_dcp_controls: syscon@38079c000 {
+			compatible = "syscon";
+			reg = <0x3 0x8079c000 0 0x1000>;
+		};
+
 		aic: interrupt-controller@381180000 {
 			compatible = "apple,t8132-aic3", "apple,t8122-aic3";
 			#interrupt-cells = <3>;

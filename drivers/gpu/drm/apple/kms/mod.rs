@@ -335,11 +335,11 @@ extern "C" fn appledrm_rs_crtc_disable(crtc_idx: u32, port_id: u32) {
     };
     eng.disable_output();
     if let Some(port) = coordinator::get_port(PortId(port_id)) {
-        if port.has_fixed_sink() {
-            let _ = port.sleep_phy();
+        if port.has_fixed_sink() && eng.cfg.park_on_blank {
             if let Err(e) = eng.park() {
                 pr_warn!("appledrm: engine {} park failed: {:?}\n", crtc_idx, e);
             }
+            let _ = port.sleep_phy();
         }
     }
 }

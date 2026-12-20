@@ -77,7 +77,8 @@ pub(crate) mod wire {
         pub(crate) bl_limit_nits_alt: Le64,
         pub(crate) bl_limit_nits: Le64,
         pub(crate) bl_scale: Le64,
-        pub(crate) unk_386: [u8; 0xb],
+        pub(crate) bl_scale_alt: Le64,
+        pub(crate) unk_3ee_pad: [u8; 3],
         pub(crate) unk_391: [u8; 0x55],
         pub(crate) bl_scale_inverse: Le64,
         pub(crate) unk_3ee: [u8; 0xea],
@@ -101,6 +102,7 @@ pub(crate) mod wire {
     const _: () = assert!(offset_of!(SwapRecord, bl_limit_nits_alt) == 0x3ce);
     const _: () = assert!(offset_of!(SwapRecord, bl_limit_nits) == 0x3d6);
     const _: () = assert!(offset_of!(SwapRecord, bl_scale) == 0x3de);
+    const _: () = assert!(offset_of!(SwapRecord, bl_scale_alt) == 0x3e6);
     const _: () = assert!(offset_of!(SwapRecord, bl_scale_inverse) == 0x446);
     const _: () = assert!(offset_of!(SwapRecord, presents_surface) == 0x58e);
     const _: () = assert!(offset_of!(SwapRecord, has_completion) == 0x811);
@@ -156,6 +158,7 @@ pub(crate) mod wire {
                     self.bl_limit_nits = Le64::new(nits_to_binary64(maximum));
                 }
                 self.bl_scale = Le64::new(BINARY64_ONE);
+                self.bl_scale_alt = Le64::new(BINARY64_ONE);
                 self.bl_scale_inverse = Le64::new(BINARY64_ONE);
             } else if limit_changed && maximum != 0 {
                 let lim = Le64::new(nits_to_binary64(maximum));
@@ -210,6 +213,7 @@ pub(crate) mod methods {
     iomfb_method!(pub(crate) struct SetDisplayRefreshProperties, tag = b"A526", name = "IOMFB::set_display_refresh_properties", req = (), resp = Le32 [4]);
     iomfb_method!(pub(crate) struct FlushSupportsPower, tag = b"A529", name = "IOMFB::flush_supports_power", req = wire::BoolArgM5 [4], resp = ());
     iomfb_method!(pub(crate) struct SetPowerState, tag = b"A535", name = "IOMFB::set_power_state", req = SetPowerStateReqV26 [0x10], resp = SetPowerStateResp [8]);
+    iomfb_method!(pub(crate) struct RetainedDcpPower, tag = b"A550", name = "IOMFB::retained_dcp_power", req = [u8; 4] [4], resp = ());
 }
 
 /// Builds an M5 27.3 zero-padded `set_power_state` request.

@@ -896,6 +896,9 @@ impl IomfbCore {
         power_on: bool,
         transition: PowerTransition,
     ) -> Result<()> {
+        if power_on && self.cfg.keep_link_on_blank && self.state.lock().power_state != 0 {
+            return Ok(());
+        }
         let state_val = if power_on { 1u64 } else { 0u64 };
         match self.cfg.iomfb_abi {
             IomfbAbi::V26_6M4 => {
@@ -904,7 +907,8 @@ impl IomfbCore {
             }
             IomfbAbi::V27_3M5 => {
                 let req = m5::build_power_state_req(state_val, transition);
-                let _ = self.call::<m5::methods::SetPowerState>(txn, false, &req)?;
+                let oob = power_on && self.cfg.power_on_oob;
+                let _ = self.call::<m5::methods::SetPowerState>(txn, oob, &req)?;
             }
         }
         let mut st = self.state.lock();
@@ -929,9 +933,6 @@ impl IomfbCore {
     }
 
     fn prepare_retained_sleep_locked(&self, txn: &TxnGuard<'_>) -> Result<()> {
-        if self.cfg.iomfb_abi != IomfbAbi::V26_6M4 {
-            return Ok(());
-        }
         let (ever_used, was_powered) = {
             let mut st = self.state.lock();
             let used = st.ever_powered_on;
@@ -943,20 +944,28 @@ impl IomfbCore {
             (used, pwr)
         };
         if ever_used {
-            let _ = self.call::<m4::methods::SetDisplayDevice>(txn, false, &Le32::new(1));
+            if self.cfg.iomfb_abi == IomfbAbi::V26_6M4 {
+                let _ = self.call::<m4::methods::SetDisplayDevice>(txn, false, &Le32::new(1));
+            }
             if was_powered {
                 let _ = self.set_power_state_locked(txn, false, PowerTransition::DisplayOff);
             }
-            // Brief settle between display-off and `A500` retained sleep.
+            // Brief settle between display-off and retained sleep RPC.
             fsleep(Delta::from_millis(50));
         }
         let req = [0u8, 0, 0xaa, 0xaa];
-        self.call::<m4::methods::RetainedDcpPower>(txn, false, &req)
+        match self.cfg.iomfb_abi {
+            IomfbAbi::V26_6M4 => self.call::<m4::methods::RetainedDcpPower>(txn, false, &req),
+            IomfbAbi::V27_3M5 => self.call::<m5::methods::RetainedDcpPower>(txn, false, &req),
+        }
     }
 
     /// Programs a timing + color mode via `set_digital_out_mode`.
     pub(crate) fn set_mode(&self, sel: ModeSelection) -> Result<()> {
         let txn = self.txn.lock();
+        if self.cfg.restore_mode_on_power_on && self.state.lock().active_mode == Some(sel) {
+            return Ok(());
+        }
         if let Some(boot_color) = sel.bootstrap_color_mode_id {
             let boot_req = SetDigitalOutModeReq {
                 color_mode_id: Le32::new(boot_color),
@@ -1177,9 +1186,17 @@ impl IomfbCore {
             &mut txn,
             &SwapSubmission {
                 clear: true,
+                brightness_nits: if self.cfg.keep_link_on_blank {
+                    Some(0)
+                } else {
+                    None
+                },
                 ..Default::default()
             },
         );
+        if self.cfg.keep_link_on_blank {
+            return;
+        }
         if self.cfg.iomfb_abi == IomfbAbi::V26_6M4 {
             let req = AbortSwapsReqV26::default();
             let _ = self.call::<m4::methods::AbortSwaps>(&txn, false, &req);

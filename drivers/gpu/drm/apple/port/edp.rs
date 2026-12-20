@@ -176,7 +176,11 @@ impl EdpPanelPort {
         max_nits: u32,
         is_oled: bool,
     ) -> Result<Arc<Self>> {
-        let initial = max_nits / 2;
+        let initial = if is_oled {
+            max_nits.min(50)
+        } else {
+            max_nits / 2
+        };
         let port = Arc::new(
             Self {
                 id,

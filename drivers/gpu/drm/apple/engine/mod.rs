@@ -872,9 +872,18 @@ impl DcpEngine {
         {
             let mut rtk_guard = self.rtkit.lock();
             let rtk = (*rtk_guard).as_mut().ok_or(ENODEV)?;
-            rtk.as_mut().idle_ap()?;
-            rtk.as_mut().idle_iop()?;
-            rtk.as_mut().park()?;
+            if let Err(e) = rtk.as_mut().idle_ap() {
+                pr_warn!("appledrm: engine {} rtkit idle_ap failed: {:?}\n", self.id.0, e);
+                return Err(e);
+            }
+            if let Err(e) = rtk.as_mut().idle_iop() {
+                pr_warn!("appledrm: engine {} rtkit idle_iop failed: {:?}\n", self.id.0, e);
+                return Err(e);
+            }
+            if let Err(e) = rtk.as_mut().park() {
+                pr_warn!("appledrm: engine {} rtkit park failed: {:?}\n", self.id.0, e);
+                return Err(e);
+            }
         }
 
         self.set_asc_cpu_run(false)?;

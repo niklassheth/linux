@@ -433,6 +433,15 @@ fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, d
                         e
                     );
                 }
+                // Select `dpxbar` UFP source before waking engine & starting DPTX link training.
+                if let Err(e) = port.select_xbar_mux(route.ufp_index) {
+                    pr_err!(
+                        "appledrm: port {} select_xbar_mux({}) failed: {:?}\n",
+                        port_id.0,
+                        route.ufp_index,
+                        e
+                    );
+                }
                 if let Some(eng) = get_engine(route.engine) {
                     if let Err(e) = eng.wake_and_boot_with_phy(phy) {
                         pr_err!(
@@ -444,15 +453,6 @@ fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, d
                         let _ = port.sleep_phy();
                         return;
                     }
-                    // Select `dpxbar` UFP source AFTER engine wake & AFK/DPTX bring-up (HV step 8).
-                    if let Err(e) = port.select_xbar_mux(route.ufp_index) {
-                        pr_err!(
-                            "appledrm: port {} select_xbar_mux({}) failed: {:?}\n",
-                            port_id.0,
-                            route.ufp_index,
-                            e
-                        );
-                    }
                     if irq {
                         if let (Some(dptx), Some(ep)) = (
                             eng.dptx.as_ref(),
@@ -460,6 +460,13 @@ fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, d
                         ) {
                             let _ = dptx.hpd_irq(ep);
                         }
+                    }
+                    // Internal eDP/OLED panels can emit `D575` connected=true before
+                    // `TimingElements` finishes during `run_startup`; fire a hotplug
+                    // event once startup completes so DRM/fbdev sees the published modes.
+                    if !kms_handle.is_null() && eng.iomfb.is_connected() {
+                        // SAFETY: notifies DRM userspace that startup modes are ready.
+                        unsafe { shim::appledrm_kms_hotplug_event(kms_handle, port_id.0) };
                     }
                 } else {
                     let _ = xbar.release_route(port_id);

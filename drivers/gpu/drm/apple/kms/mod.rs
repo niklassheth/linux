@@ -26,25 +26,26 @@ use crate::xbar::EngineId;
 const APPLE_FW_CLOCK_HZ: u64 = 24_000_000;
 
 /// Converts a 24 MHz DCP firmware hardware presentation timestamp (`D590`/`D594`
-/// `timestamps[2]`) into `(present_ktime_ns, from_hw_ts)` on `CLOCK_MONOTONIC`
-/// using an IRQ-disabled paired `(ktime_get_ns, S3_4_C15_C10_6)` snapshot,
-/// falling back cleanly to `(now_ns, false)` when unavailable or stale (`>= 1 s`).
-pub(crate) fn fw_ts_to_ktime_ns(hw_ts_ticks: u64) -> (u64, bool) {
+/// `timestamps[2]`) into `(present_ktime_ns, from_hw_ts, counter_ticks)` on
+/// `CLOCK_MONOTONIC` using an IRQ-disabled paired `(ktime_get_ns, S3_4_C15_C10_6)`
+/// snapshot, falling back cleanly to `(now_ns, false, now_ticks)` when unavailable
+/// or stale (`>= 1 s`).
+pub(crate) fn fw_ts_to_ktime_ns(hw_ts_ticks: u64) -> (u64, bool, u64) {
     let mut now_ns = 0u64;
     let mut now_ticks = 0u64;
     // SAFETY: reads paired `(ktime_get_ns(), S3_4_C15_C10_6)` with IRQs disabled.
     unsafe { shim::appledrm_subsys_fw_clock_snapshot(&mut now_ns, &mut now_ticks) };
 
     if hw_ts_ticks == 0 || hw_ts_ticks > now_ticks {
-        return (now_ns, false);
+        return (now_ns, false, now_ticks);
     }
     let delta_ticks = now_ticks - hw_ts_ticks;
     if delta_ticks >= APPLE_FW_CLOCK_HZ {
-        return (now_ns, false);
+        return (now_ns, false, now_ticks);
     }
     // `delta_ticks < 24_000_000`, so `delta_ticks * 1_000_000_000 < 2.4e16 << u64::MAX`.
     let age_ns = (delta_ticks * 1_000_000_000) / APPLE_FW_CLOCK_HZ;
-    (now_ns.saturating_sub(age_ns), true)
+    (now_ns.saturating_sub(age_ns), true, now_ticks)
 }
 
 fn convert_plane_desc(raw: &KmsPlaneDesc) -> PlaneFrameDesc {
@@ -313,6 +314,11 @@ extern "C" fn appledrm_rs_crtc_enable(
     };
     if let Err(e) = eng.enable_output(sel) {
         pr_warn!("appledrm: engine {} enable_output failed: {:?}\n", crtc_idx, e);
+    } else {
+        let (lead_nclks, period_nclks) = eng.iomfb.timing_params();
+        if lead_nclks != 0 || period_nclks != 0 {
+            coordinator::notify_engine_timing_params(eng.id, lead_nclks, period_nclks);
+        }
     }
 }
 

@@ -56,6 +56,9 @@
 
 #include "kms_shim.h"
 
+#define CREATE_TRACE_POINTS
+#include "trace.h"
+
 static const u32 appledrm_plane_formats[] = {
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_ARGB8888,
@@ -94,16 +97,17 @@ struct appledrm_crtc {
 	bool completed_swap_valid;
 	bool swap_in_flight;
 
-	/* Phase-locked vblank grid modelled from hardware swap completions. */
+	/* Direct hardware-anchored vblank grid driven by D590/D594 + M3TimingParameters. */
 	spinlock_t vblank_lock;
 	struct hrtimer vblank_timer;
 	bool vblank_enabled;
 	bool vblank_synced;
-	bool vblank_period_locked;
 	ktime_t vblank_base;
 	u64 vblank_period;
-	ktime_t vblank_ref;
-	u64 vblank_ref_frames;
+	u64 fw_lead_nclks;
+	u64 fw_period_nclks;
+	u64 fw_lead_ns;
+	u64 fw_period_ns;
 	s64 vblank_offset;
 	ktime_t vblank_last_ts;
 };
@@ -229,29 +233,32 @@ static u32 collect_planes(struct drm_crtc *crtc, struct drm_atomic_commit *state
 }
 
 /*
- * Phase-locked vblank timing for DCP.
+ * Hardware-anchored vblank timing for DCP.
  *
- * DCP raises no AP-visible vblank interrupt, but completes each swap on the
- * frame boundary and (with A035/A033 presentation notifications enabled)
- * reports its 24 MHz hardware presentation timestamp in D590/D594
- * timestamps[2]. The frame grid is modelled from those completions and an
- * absolute hrtimer delivers vblanks between swaps. Reported timestamps are
- * offset so drm_crtc_next_vblank_start() lands on or before DCP's ~2.4 ms
- * swap submission deadline for the next frame.
+ * DCP raises no AP-visible vblank interrupt when idle, but every swap
+ * completion (`D590`/`D594`) carries the exact 24 MHz hardware VBI timestamp
+ * in `timestamps[2]`, and `"M3TimingParameters"` (`D413`/`D561`) publishes the
+ * exact per-mode `display-lead-time-nclks` and `subframe-duration-nclks` on
+ * the same 24 MHz SoC crystal. Each hardware completion anchors `vblank_base`
+ * directly with no software PLL, and an absolute hrtimer projects idle ticks
+ * on `vblank_base + N * vblank_period`.
  */
 
-/* How long before presentation a swap must reach DCP to make the frame. */
-#define DCP_SWAP_LEAD_NS (2400 * NSEC_PER_USEC)
+#define APPLE_FW_CLOCK_HZ		24000000ULL
 
-/* Completions at most this far off the grid adjust it; larger jumps resync. */
-#define DCP_SYNC_WINDOW(period) ((period) / 4)
+/* Fallback swap lead time when firmware has not published M3TimingParameters. */
+#define DCP_FALLBACK_SWAP_LEAD_NS	(2400 * NSEC_PER_USEC)
 
-/* Initial and steady-state windows (in frames) for measuring frame period. */
-#define DCP_PERIOD_FAST_FRAMES 60
-#define DCP_PERIOD_FRAMES 600
+/* AP commit + RTKit IPC margin added on top of firmware display-lead-time-nclks. */
+#define DCP_IPC_MARGIN_NS		(350 * NSEC_PER_USEC)
 
-/* Off by more than 0.5% from the mode's nominal period, reject measurement. */
-#define DCP_PERIOD_TOLERANCE(period) ((period) / 200)
+/* Re-arm the idle timer immediately if a completion jumps by more than this. */
+#define DCP_RESYNC_WINDOW(period)	((period) / 4)
+
+static u64 nclks_to_ns(u64 nclks)
+{
+	return mul_u64_u32_div(nclks, NSEC_PER_SEC, APPLE_FW_CLOCK_HZ);
+}
 
 static s64 irq_snap_margin(u64 period)
 {
@@ -263,25 +270,32 @@ static u64 mode_period(struct appledrm_crtc *ac)
 	return drm_crtc_vblank_crtc(&ac->base)->framedur_ns;
 }
 
+static u64 effective_period(struct appledrm_crtc *ac)
+{
+	return ac->fw_period_ns ? ac->fw_period_ns : mode_period(ac);
+}
+
 /* Presentation timestamp minus the reported vblank timestamp of its frame. */
 static s64 completion_offset(struct appledrm_crtc *ac)
 {
 	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(&ac->base);
 	const struct drm_display_mode *mode = &vblank->hwmode;
+	u64 period = effective_period(ac);
+	u64 lead_ns = ac->fw_lead_ns ? (ac->fw_lead_ns + DCP_IPC_MARGIN_NS)
+				     : DCP_FALLBACK_SWAP_LEAD_NS;
 	s64 max_offset;
 	u64 blank;
 
-	if (!vblank->framedur_ns)
+	if (!period)
 		return 0;
 
-	max_offset = vblank->framedur_ns / 3;
+	max_offset = period / 3;
 	if (!mode->crtc_vtotal)
-		return min_t(s64, DCP_SWAP_LEAD_NS, max_offset);
+		return min_t(s64, lead_ns, max_offset);
 
-	blank = div_u64((u64)vblank->framedur_ns *
-				(mode->crtc_vtotal - mode->crtc_vblank_start),
+	blank = div_u64(period * (mode->crtc_vtotal - mode->crtc_vblank_start),
 			mode->crtc_vtotal);
-	return clamp_t(s64, (s64)DCP_SWAP_LEAD_NS - (s64)blank, 0, max_offset);
+	return clamp_t(s64, (s64)lead_ns - (s64)blank, 0, max_offset);
 }
 
 /* Largest grid point at or before @t. */
@@ -300,14 +314,6 @@ static ktime_t grid_floor(struct appledrm_crtc *ac, ktime_t t)
 static ktime_t grid_nearest(struct appledrm_crtc *ac, ktime_t t)
 {
 	return grid_floor(ac, ktime_add_ns(t, ac->vblank_period / 2));
-}
-
-static void reset_grid(struct appledrm_crtc *ac, ktime_t base)
-{
-	ac->vblank_base = base;
-	ac->vblank_ref = base;
-	ac->vblank_ref_frames = 0;
-	ac->vblank_period_locked = false;
 }
 
 static enum hrtimer_restart appledrm_vblank_timer_fn(struct hrtimer *timer)
@@ -338,9 +344,9 @@ static void appledrm_vblank_reset(struct appledrm_crtc *ac)
 	spin_lock_irqsave(&ac->vblank_lock, flags);
 	ac->vblank_synced = false;
 	ac->vblank_last_ts = 0;
-	ac->vblank_period = mode_period(ac);
+	ac->vblank_period = effective_period(ac);
 	ac->vblank_offset = completion_offset(ac);
-	reset_grid(ac, ktime_get());
+	ac->vblank_base = ktime_get();
 	if (ac->vblank_enabled && ac->vblank_period) {
 		ktime_t next = ktime_add_ns(grid_floor(ac, ktime_get()),
 					    ac->vblank_period);
@@ -357,10 +363,10 @@ static int appledrm_crtc_enable_vblank(struct drm_crtc *crtc)
 
 	spin_lock_irqsave(&ac->vblank_lock, flags);
 	if (!ac->vblank_period) {
-		ac->vblank_period = mode_period(ac);
+		ac->vblank_period = effective_period(ac);
 		ac->vblank_offset = completion_offset(ac);
 		ac->vblank_last_ts = 0;
-		reset_grid(ac, ktime_get());
+		ac->vblank_base = ktime_get();
 	}
 	if (!ac->vblank_period) {
 		spin_unlock_irqrestore(&ac->vblank_lock, flags);
@@ -422,14 +428,14 @@ static bool appledrm_get_vblank_timestamp(struct drm_crtc *crtc, int *max_error,
 	return ok;
 }
 
-/* Fit the grid to a swap completion with presentation time @present. */
+/* Anchor the grid to a swap completion with presentation time @present. */
 static void appledrm_vblank_completion(struct appledrm_crtc *ac, ktime_t present,
 				       bool from_hw_ts)
 {
 	ktime_t seen, expected;
 	unsigned long flags;
-	s64 error, frames;
-	u64 period, window;
+	s64 error;
+	u64 period;
 
 	spin_lock_irqsave(&ac->vblank_lock, flags);
 	period = ac->vblank_period;
@@ -442,9 +448,9 @@ static void appledrm_vblank_completion(struct appledrm_crtc *ac, ktime_t present
 	expected = grid_nearest(ac, seen);
 	error = ktime_to_ns(ktime_sub(seen, expected));
 
-	if (!ac->vblank_synced || abs(error) > (s64)DCP_SYNC_WINDOW(period)) {
+	if (!ac->vblank_synced || abs(error) > (s64)DCP_RESYNC_WINDOW(period)) {
 		ac->vblank_synced = true;
-		reset_grid(ac, seen);
+		ac->vblank_base = seen;
 		if (ac->vblank_enabled) {
 			ktime_t next = ktime_add_ns(grid_floor(ac, ktime_get()),
 						    ac->vblank_period);
@@ -453,15 +459,12 @@ static void appledrm_vblank_completion(struct appledrm_crtc *ac, ktime_t present
 		goto out;
 	}
 
-	frames = div64_s64(ktime_to_ns(ktime_sub(expected, ac->vblank_base)) +
-				   (s64)(period / 2),
-			   period);
 	if (from_hw_ts) {
 		/*
-		 * Hardware presentation timestamps have sub-microsecond jitter
-		 * and no asymmetric late RTKit delivery tail.
+		 * Hardware VBI timestamps (`timestamps[2]`) have ~42-83 ns
+		 * jitter on the shared 24 MHz crystal: anchor directly.
 		 */
-		ac->vblank_base = ktime_add_ns(expected, error / 4);
+		ac->vblank_base = seen;
 	} else {
 		/*
 		 * AP arrival timestamps can be late but never early, so trust
@@ -469,29 +472,6 @@ static void appledrm_vblank_completion(struct appledrm_crtc *ac, ktime_t present
 		 */
 		ac->vblank_base = ktime_add_ns(expected,
 					       error < 0 ? error : error / 16);
-	}
-
-	if (frames > 0)
-		ac->vblank_ref_frames += frames;
-
-	window = (from_hw_ts && !ac->vblank_period_locked) ?
-		 DCP_PERIOD_FAST_FRAMES : DCP_PERIOD_FRAMES;
-	if (ac->vblank_ref_frames >= window) {
-		s64 elapsed = ktime_to_ns(ktime_sub(ac->vblank_base,
-						    ac->vblank_ref));
-		u64 nominal = mode_period(ac);
-
-		if (elapsed > 0 && nominal) {
-			u64 measured = div64_u64(elapsed, ac->vblank_ref_frames);
-
-			if (abs((s64)measured - (s64)nominal) <=
-			    (s64)DCP_PERIOD_TOLERANCE(nominal)) {
-				ac->vblank_period = measured;
-				ac->vblank_period_locked = true;
-			}
-		}
-		ac->vblank_ref = ac->vblank_base;
-		ac->vblank_ref_frames = 0;
 	}
 out:
 	spin_unlock_irqrestore(&ac->vblank_lock, flags);
@@ -1363,18 +1343,60 @@ void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms, u32 port_id)
 	schedule_work(&kms->hpd_work);
 }
 
-void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, u32 swap_id,
-				 u64 present_ktime_ns, bool from_hw_ts)
+void appledrm_kms_update_timing(struct appledrm_kms_handle *kms, u32 crtc_idx,
+				u64 lead_nclks, u64 period_nclks)
 {
 	struct appledrm_crtc *ac;
-	struct drm_pending_vblank_event *ev = NULL;
-	bool ev_ref = false;
 	unsigned long flags;
 
 	if (!kms || crtc_idx >= kms->nr_crtcs)
 		return;
 
 	ac = &kms->crtcs[crtc_idx];
+	spin_lock_irqsave(&ac->vblank_lock, flags);
+	ac->fw_lead_nclks = lead_nclks;
+	ac->fw_period_nclks = period_nclks;
+	ac->fw_lead_ns = lead_nclks ? nclks_to_ns(lead_nclks) : 0;
+	ac->fw_period_ns = period_nclks ? nclks_to_ns(period_nclks) : 0;
+	if (ac->vblank_period || ac->fw_period_ns) {
+		ac->vblank_period = effective_period(ac);
+		ac->vblank_offset = completion_offset(ac);
+	}
+	spin_unlock_irqrestore(&ac->vblank_lock, flags);
+}
+
+void appledrm_kms_trace_swap_submit(struct appledrm_kms_handle *kms, u32 crtc_idx,
+				    u32 swap_id, u64 start_ticks,
+				    u64 submit_ticks, u64 ack_ticks)
+{
+	if (!kms || crtc_idx >= kms->nr_crtcs)
+		return;
+
+	trace_appledrm_swap_submit(crtc_idx, swap_id, start_ticks, submit_ticks, ack_ticks);
+}
+
+void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, u32 swap_id,
+				 u64 present_ktime_ns, bool from_hw_ts,
+				 u64 counter_ticks, u64 clock0_ticks, u64 clock2_ticks)
+{
+	struct appledrm_crtc *ac;
+	struct drm_pending_vblank_event *ev = NULL;
+	bool ev_ref = false;
+	unsigned long flags;
+	u64 fw_lead_nclks, fw_period_nclks;
+
+	if (!kms || crtc_idx >= kms->nr_crtcs)
+		return;
+
+	ac = &kms->crtcs[crtc_idx];
+	spin_lock_irqsave(&ac->vblank_lock, flags);
+	fw_lead_nclks = ac->fw_lead_nclks;
+	fw_period_nclks = ac->fw_period_nclks;
+	spin_unlock_irqrestore(&ac->vblank_lock, flags);
+
+	trace_appledrm_swap_timing(crtc_idx, swap_id, counter_ticks, clock0_ticks,
+				   clock2_ticks, fw_lead_nclks, fw_period_nclks);
+
 	appledrm_vblank_completion(ac, ns_to_ktime(present_ktime_ns), from_hw_ts);
 	drm_crtc_handle_vblank(&ac->base);
 

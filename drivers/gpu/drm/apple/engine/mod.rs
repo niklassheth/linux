@@ -311,8 +311,33 @@ impl EngineTransportBridge {
         coordinator::notify_engine_hotplug(self.engine_id, connected);
     }
 
-    pub(crate) fn on_swap_complete(&self, swap_id: u32, hw_ts_ticks: u64) {
-        coordinator::notify_engine_swap_complete(self.engine_id, swap_id, hw_ts_ticks);
+    pub(crate) fn on_timing_params(&self, lead_nclks: u64, period_nclks: u64) {
+        coordinator::notify_engine_timing_params(self.engine_id, lead_nclks, period_nclks);
+    }
+
+    pub(crate) fn on_swap_submitted(
+        &self,
+        swap_id: u32,
+        start_ticks: u64,
+        submit_ticks: u64,
+        ack_ticks: u64,
+    ) {
+        coordinator::notify_engine_swap_submitted(
+            self.engine_id,
+            swap_id,
+            start_ticks,
+            submit_ticks,
+            ack_ticks,
+        );
+    }
+
+    pub(crate) fn on_swap_complete(&self, swap_id: u32, clock0_ticks: u64, clock2_ticks: u64) {
+        coordinator::notify_engine_swap_complete(
+            self.engine_id,
+            swap_id,
+            clock0_ticks,
+            clock2_ticks,
+        );
     }
 }
 

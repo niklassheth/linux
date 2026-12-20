@@ -827,10 +827,13 @@ pub(crate) fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
     }
 }
 
-/// Handles a hardware swap completion (`D590`/`D594`) carrying a 24 MHz DCP
-/// firmware presentation timestamp, converting it via an IRQ-disabled paired
-/// clock snapshot and feeding the CRTC's phase-locked vblank grid.
-pub(crate) fn notify_engine_swap_complete(engine_id: EngineId, swap_id: u32, hw_ts_ticks: u64) {
+/// Pushes firmware `M3TimingParameters` (`display-lead-time-nclks`,
+/// `subframe-duration-nclks`) to the CRTC vblank grid.
+pub(crate) fn notify_engine_timing_params(
+    engine_id: EngineId,
+    lead_nclks: u64,
+    period_nclks: u64,
+) {
     let Some(f) = fabric() else {
         return;
     };
@@ -838,8 +841,60 @@ pub(crate) fn notify_engine_swap_complete(engine_id: EngineId, swap_id: u32, hw_
     if kms_handle.is_null() {
         return;
     }
-    let (present_ns, from_hw_ts) = kms::fw_ts_to_ktime_ns(hw_ts_ticks);
-    // SAFETY: updates CRTC vblank grid and delivers vblank + pending flip event.
+    // SAFETY: updates the CRTC's firmware lead time and frame period.
+    unsafe {
+        shim::appledrm_kms_update_timing(kms_handle, engine_id.0, lead_nclks, period_nclks);
+    }
+}
+
+/// Emits the `appledrm_swap_submit` tracepoint with 24 MHz hardware ticks around
+/// `swap_start` and `swap_submit`.
+pub(crate) fn notify_engine_swap_submitted(
+    engine_id: EngineId,
+    swap_id: u32,
+    start_ticks: u64,
+    submit_ticks: u64,
+    ack_ticks: u64,
+) {
+    let Some(f) = fabric() else {
+        return;
+    };
+    let kms_handle = f.state.lock().kms_handle;
+    if kms_handle.is_null() {
+        return;
+    }
+    // SAFETY: records tracepoint data on the registered DRM card.
+    unsafe {
+        shim::appledrm_kms_trace_swap_submit(
+            kms_handle,
+            engine_id.0,
+            swap_id,
+            start_ticks,
+            submit_ticks,
+            ack_ticks,
+        );
+    }
+}
+
+/// Handles a hardware swap completion (`D590`/`D594`) carrying 24 MHz DCP
+/// firmware receipt (`clock0`) and VBI presentation (`clock2`) timestamps,
+/// converting `clock2` via an IRQ-disabled paired clock snapshot and anchoring
+/// the CRTC's vblank grid directly.
+pub(crate) fn notify_engine_swap_complete(
+    engine_id: EngineId,
+    swap_id: u32,
+    clock0_ticks: u64,
+    clock2_ticks: u64,
+) {
+    let Some(f) = fabric() else {
+        return;
+    };
+    let kms_handle = f.state.lock().kms_handle;
+    if kms_handle.is_null() {
+        return;
+    }
+    let (present_ns, from_hw_ts, counter_ticks) = kms::fw_ts_to_ktime_ns(clock2_ticks);
+    // SAFETY: anchors the CRTC vblank grid and delivers vblank + pending flip event.
     unsafe {
         shim::appledrm_kms_deliver_vblank(
             kms_handle,
@@ -847,6 +902,9 @@ pub(crate) fn notify_engine_swap_complete(engine_id: EngineId, swap_id: u32, hw_
             swap_id,
             present_ns,
             from_hw_ts,
+            counter_ticks,
+            clock0_ticks,
+            clock2_ticks,
         );
     }
 }

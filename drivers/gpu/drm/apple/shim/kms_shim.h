@@ -81,9 +81,15 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 						  const struct appledrm_kms_topology *topo);
 void appledrm_kms_unregister(struct appledrm_kms_handle *kms);
 void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms, u32 port_id);
+void appledrm_kms_update_timing(struct appledrm_kms_handle *kms, u32 crtc_idx,
+				u64 lead_nclks, u64 period_nclks);
+void appledrm_kms_trace_swap_submit(struct appledrm_kms_handle *kms, u32 crtc_idx,
+				    u32 swap_id, u64 start_ticks,
+				    u64 submit_ticks, u64 ack_ticks);
 void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx,
 				 u32 swap_id, u64 present_ktime_ns,
-				 bool from_hw_ts);
+				 bool from_hw_ts, u64 counter_ticks,
+				 u64 clock0_ticks, u64 clock2_ticks);
 void appledrm_kms_crtc_crashed(struct appledrm_kms_handle *kms, u32 crtc_idx);
 int appledrm_kms_commit_crtc(struct appledrm_kms_handle *kms, u32 crtc_idx);
 int appledrm_kms_suspend(struct appledrm_kms_handle *kms);

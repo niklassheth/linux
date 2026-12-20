@@ -3,12 +3,11 @@
 
 //! Zero-trust parsers for DCP compact OSObject dicts.
 
-use crate::iface::RefreshIntervals;
+use crate::iface::{M3TimingParams, RefreshIntervals};
 
-/// Parses a firmware `IOMFBDisplayRefresh` compact OSObject dictionary
-/// (`'d'` count followed by `'s'` key + `'n'` u64 entries), matching
-/// `dcp_parse_refresh_intervals()` in `iomfb_v26_6.c` with strict bounds checks.
-pub(crate) fn parse_refresh_intervals(data: &[u8]) -> Option<RefreshIntervals> {
+/// Walks a compact OSObject dictionary (`'d'` count followed by `'s'` key +
+/// `'n'` little-endian u64 entries) with strict bounds checks.
+fn visit_compact_u64_dict(data: &[u8], mut f: impl FnMut(&[u8], u64)) -> Option<()> {
     if data.len() < 5 || data[0] != b'd' {
         return None;
     }
@@ -18,8 +17,6 @@ pub(crate) fn parse_refresh_intervals(data: &[u8]) -> Option<RefreshIntervals> {
     }
 
     let mut pos = 5usize;
-    let mut result = RefreshIntervals::default();
-
     for _ in 0..count {
         if data.len() - pos < 5 || data[pos] != b's' {
             return None;
@@ -51,15 +48,36 @@ pub(crate) fn parse_refresh_intervals(data: &[u8]) -> Option<RefreshIntervals> {
         ]);
         pos += 8;
 
-        match key {
-            b"displayMinRefreshIntervalMachTime" => result.minimum = val,
-            b"displayMaxRefreshIntervalMachTime" => result.maximum = val,
-            b"displayRefreshStepMachTime" => result.step = val,
-            _ => {}
-        }
+        f(key, val);
     }
+    Some(())
+}
 
+/// Parses a firmware `IOMFBDisplayRefresh` compact OSObject dictionary.
+pub(crate) fn parse_refresh_intervals(data: &[u8]) -> Option<RefreshIntervals> {
+    let mut result = RefreshIntervals::default();
+    visit_compact_u64_dict(data, |key, val| match key {
+        b"displayMinRefreshIntervalMachTime" => result.minimum = val,
+        b"displayMaxRefreshIntervalMachTime" => result.maximum = val,
+        b"displayRefreshStepMachTime" => result.step = val,
+        _ => {}
+    })?;
     if !result.is_valid_vrr() {
+        return None;
+    }
+    Some(result)
+}
+
+/// Parses a firmware `M3TimingParameters` compact OSObject dictionary
+/// (`D413`/`D561`) into 24 MHz TSQ lead-time and subframe-duration ticks.
+pub(crate) fn parse_m3_timing_params(data: &[u8]) -> Option<M3TimingParams> {
+    let mut result = M3TimingParams::default();
+    visit_compact_u64_dict(data, |key, val| match key {
+        b"display-lead-time-nclks" => result.lead_time_nclks = val,
+        b"subframe-duration-nclks" => result.subframe_duration_nclks = val,
+        _ => {}
+    })?;
+    if result.lead_time_nclks == 0 && result.subframe_duration_nclks == 0 {
         return None;
     }
     Some(result)

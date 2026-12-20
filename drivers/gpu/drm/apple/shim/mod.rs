@@ -254,12 +254,29 @@ extern "C" {
     ) -> *mut c_void;
     pub(crate) fn appledrm_kms_unregister(kms: *mut c_void);
     pub(crate) fn appledrm_kms_hotplug_event(kms: *mut c_void, port_id: u32);
+    pub(crate) fn appledrm_kms_update_timing(
+        kms: *mut c_void,
+        crtc_idx: u32,
+        lead_nclks: u64,
+        period_nclks: u64,
+    );
+    pub(crate) fn appledrm_kms_trace_swap_submit(
+        kms: *mut c_void,
+        crtc_idx: u32,
+        swap_id: u32,
+        start_ticks: u64,
+        submit_ticks: u64,
+        ack_ticks: u64,
+    );
     pub(crate) fn appledrm_kms_deliver_vblank(
         kms: *mut c_void,
         crtc_idx: u32,
         swap_id: u32,
         present_ktime_ns: u64,
         from_hw_ts: bool,
+        counter_ticks: u64,
+        clock0_ticks: u64,
+        clock2_ticks: u64,
     );
     pub(crate) fn appledrm_kms_crtc_crashed(kms: *mut c_void, crtc_idx: u32);
     pub(crate) fn appledrm_kms_commit_crtc(kms: *mut c_void, crtc_idx: u32) -> c_int;

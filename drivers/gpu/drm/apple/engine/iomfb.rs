@@ -19,7 +19,7 @@ use kernel::sync::{Arc, CondVar, Mutex};
 use kernel::time::{delay::fsleep, msecs_to_jiffies, Delta};
 
 use crate::common::mem::{MemEntryKind, MemTable, PhysRange, IOMMU_PAGE_SIZE};
-use crate::common::parser::parse_refresh_intervals;
+use crate::common::parser::{parse_m3_timing_params, parse_refresh_intervals};
 use crate::common::swap::SwapTracker;
 use crate::config::{BacklightModel, ChipConfig, IomfbAbi};
 use crate::engine::EngineTransportBridge;
@@ -34,9 +34,10 @@ use crate::hw::wire_common::{
     MapBufReq, MapBufRespV26, MapRegReqModern, MapRegRespModern, ObjPropIntReq, PropEndReq,
     ReadEdtDataReq, ReadEdtDataRespV26, RectWire, RtBandwidthCompact, RtBandwidthLegacy,
     SetDigitalOutModeReq, SetFrameSyncPropsReqV26, SetMatrixReq, SurfaceModern,
-    SwapStartReqV26, UnmapPiodmaReqV26, SWAP_COMPLETE_V26_TS2_OFFSET, SWAP_SURFACES,
+    SwapStartReqV26, UnmapPiodmaReqV26, SWAP_COMPLETE_V26_TS0_OFFSET,
+    SWAP_COMPLETE_V26_TS2_OFFSET, SWAP_SURFACES,
 };
-use crate::iface::{ModeSelection, PowerTransition, Rect, RefreshIntervals};
+use crate::iface::{M3TimingParams, ModeSelection, PowerTransition, Rect, RefreshIntervals};
 use crate::iomfb_rpc::{
     const_cb_false, const_cb_nop, const_cb_true, const_cb_zero, dispatch_rx_callback,
     prepare_tx_packet, raw_cb, resolve_rx_ack, shmem_as_mut_slice, shmem_as_slice, CallbackAction,
@@ -116,6 +117,7 @@ struct CbState {
     color_modes: KVec<ParsedColorMode>,
     attrs: ParsedDisplayAttrs,
     refresh_intervals: RefreshIntervals,
+    m3_timing: M3TimingParams,
     /// Non-blocking nested `D121`/`D120` `boot_1` continuation state.
     boot_step: BootStep,
     boot_1_seen: bool,
@@ -169,6 +171,7 @@ impl IomfbState {
                     color_modes: KVec::new(),
                     attrs: ParsedDisplayAttrs::default(),
                     refresh_intervals: RefreshIntervals::default(),
+                    m3_timing: M3TimingParams::default(),
                     boot_step: BootStep::Idle,
                     boot_1_seen: false,
                     connected: false,
@@ -205,7 +208,8 @@ struct CbHost<'a> {
     ops: &'a EngineTransportBridge,
     st: &'a mut CbState,
     deferred_hotplug: Option<bool>,
-    deferred_swap: Option<(u32, u64)>,
+    deferred_swap: Option<(u32, u64, u64)>,
+    deferred_timing: Option<(u64, u64)>,
 }
 
 /// Pre-allocated swap request scratch buffer owned by [`IomfbCore::txn`] so
@@ -682,7 +686,7 @@ impl IomfbCore {
     }
 
     fn handle_callback(&self, ctx: ContextId, offset: u16, length: u32) -> Result<()> {
-        let (doorbell, hotplug, swap_done) = {
+        let (doorbell, hotplug, swap_done, timing_update) = {
             let mut guard = self.state.lock();
             let st: &mut IomfbState = &mut guard;
             if st.shmem_cpu.is_null() {
@@ -692,13 +696,14 @@ impl IomfbCore {
             // and is not part of `IomfbState` itself.
             let shmem = unsafe { shmem_as_mut_slice(st.shmem_cpu) };
 
-            let (res, hotplug, swap_done) = {
+            let (res, hotplug, swap_done, timing_update) = {
                 let mut host = CbHost {
                     cfg: self.cfg,
                     ops: &*self.ops,
                     st: &mut st.cb,
                     deferred_hotplug: None,
                     deferred_swap: None,
+                    deferred_timing: None,
                 };
                 let table = match self.cfg.iomfb_abi {
                     IomfbAbi::V26_6M4 => CbHost::CB_M4_V26_6,
@@ -714,7 +719,7 @@ impl IomfbCore {
                     offset,
                     length,
                 );
-                (res, host.deferred_hotplug, host.deferred_swap)
+                (res, host.deferred_hotplug, host.deferred_swap, host.deferred_timing)
             };
 
             let action = match res {
@@ -754,19 +759,22 @@ impl IomfbCore {
                 CallbackAction::DeferAck => None,
             };
 
-            (doorbell, hotplug, swap_done)
+            (doorbell, hotplug, swap_done, timing_update)
         };
 
         if let Some(msg) = doorbell {
             self.ops.rtkit_send(IOMFB_ENDPOINT, msg)?;
         }
 
-        if let Some((swap_id, ts)) = swap_done {
+        if let Some((lead_nclks, period_nclks)) = timing_update {
+            self.ops.on_timing_params(lead_nclks, period_nclks);
+        }
+        if let Some((swap_id, clock0, clock2)) = swap_done {
             self.last_swap_id.store(swap_id, Ordering::Release);
-            if ts != 0 {
-                self.last_hw_ts.store(ts, Ordering::Release);
+            if clock2 != 0 {
+                self.last_hw_ts.store(clock2, Ordering::Release);
             }
-            self.ops.on_swap_complete(swap_id, ts);
+            self.ops.on_swap_complete(swap_id, clock0, clock2);
         }
         if let Some(conn) = hotplug {
             self.connected_flag.store(conn, Ordering::Release);
@@ -994,15 +1002,23 @@ impl IomfbCore {
         Ok(())
     }
 
+    /// Returns the latest firmware `M3TimingParameters` `(lead_nclks, frame_period_nclks)`
+    /// in 24 MHz ticks (zeros when firmware has not published active timing yet).
+    pub(crate) fn timing_params(&self) -> (u64, u64) {
+        let st = self.state.lock();
+        effective_timing_nclks(&st.cb)
+    }
+
     /// Submits a multi-plane atomic swap (`swap_start` + `swap_submit`) as one
     /// transaction, returning its `swap_id`. Firmware reports completion of
-    /// that `swap_id` through [`IomfbHostOps::on_swap_complete`].
+    /// that `swap_id` through [`EngineTransportBridge::on_swap_complete`].
     pub(crate) fn submit_swap(&self, sub: &SwapSubmission) -> Result<u32> {
         let mut txn = self.txn.lock();
         self.submit_swap_locked(&mut txn, sub)
     }
 
     fn submit_swap_locked(&self, txn: &mut TxnGuard<'_>, sub: &SwapSubmission) -> Result<u32> {
+        let start_ticks = self.ops.cntvct_ticks();
         let start_req = SwapStartReqV26::default();
         let (swap_id, start_ret) = match self.cfg.iomfb_abi {
             IomfbAbi::V26_6M4 => {
@@ -1076,9 +1092,12 @@ impl IomfbCore {
                         req.swap.set_brightness(nits);
                     }
                 }
-                self.call_txn_held::<m4::methods::SwapSubmit>(false, req)?
+                let submit_ticks = self.ops.cntvct_ticks();
+                let ret = self.call_txn_held::<m4::methods::SwapSubmit>(false, req)?
                     .ret
-                    .get()
+                    .get();
+                let ack_ticks = self.ops.cntvct_ticks();
+                (ret, submit_ticks, ack_ticks)
             }
             SwapScratch::M5(req_box) => {
                 let req = &mut **req_box;
@@ -1121,15 +1140,21 @@ impl IomfbCore {
                         _ => {}
                     }
                 }
-                self.call_txn_held::<m5::methods::SwapSubmit>(false, req)?
+                let submit_ticks = self.ops.cntvct_ticks();
+                let ret = self.call_txn_held::<m5::methods::SwapSubmit>(false, req)?
                     .ret
-                    .get()
+                    .get();
+                let ack_ticks = self.ops.cntvct_ticks();
+                (ret, submit_ticks, ack_ticks)
             }
         };
+        let (submit_ret, submit_ticks, ack_ticks) = submit_ret;
         if submit_ret != 0 {
             pr_warn!("IOMFB swap_submit id={} returned {:#x}\n", swap_id, submit_ret);
             return Err(EIO);
         }
+        self.ops
+            .on_swap_submitted(swap_id, start_ticks, submit_ticks, ack_ticks);
 
         // Firmware accepted the frame: only now does it become the scanout state.
         let mut st = self.state.lock();
@@ -1695,6 +1720,38 @@ fn cb_get_uint_prop(
     Ok(CallbackAction::AckNow)
 }
 
+/// Computes `(lead_time_nclks, frame_period_nclks)` from firmware's latest
+/// `M3TimingParameters` and `IOMFBDisplayRefresh` dictionaries. On VRR panels
+/// where `subframe-duration-nclks` is a finer subframe quantum (e.g. 240 Hz on
+/// a 120 Hz max panel), clamp the default frame period up to `minimum`.
+fn effective_timing_nclks(st: &CbState) -> (u64, u64) {
+    let lead = st.m3_timing.lead_time_nclks;
+    let mut period = st.m3_timing.subframe_duration_nclks;
+    if period != 0 && st.refresh_intervals.is_valid_vrr() {
+        period = period.max(st.refresh_intervals.minimum);
+    }
+    (lead, period)
+}
+
+fn apply_property_dict(host: &mut CbHost<'_>, key_field: &[u8], dict_bytes: &[u8]) {
+    let key_nul = key_field.iter().position(|&b| b == 0).unwrap_or(key_field.len());
+    let key = &key_field[..key_nul];
+    if key == b"IOMFBDisplayRefresh" {
+        if let Some(intervals) = parse_refresh_intervals(dict_bytes) {
+            host.st.refresh_intervals = intervals;
+            let timing = effective_timing_nclks(host.st);
+            if timing.0 != 0 || timing.1 != 0 {
+                host.deferred_timing = Some(timing);
+            }
+        }
+    } else if key == b"M3TimingParameters" {
+        if let Some(m3) = parse_m3_timing_params(dict_bytes) {
+            host.st.m3_timing = m3;
+            host.deferred_timing = Some(effective_timing_nclks(host.st));
+        }
+    }
+}
+
 fn cb_set_property_dict(
     host: &mut CbHost<'_>,
     _tag: u16,
@@ -1702,13 +1759,24 @@ fn cb_set_property_dict(
     raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
     if raw_in.len() >= 0x1044 && raw_in[0x1040] == 0 {
-        let key = &raw_in[..0x40];
-        let key_nul = key.iter().position(|&b| b == 0).unwrap_or(key.len());
-        if &key[..key_nul] == b"IOMFBDisplayRefresh" {
-            if let Some(intervals) = parse_refresh_intervals(&raw_in[0x40..0x1040]) {
-                host.st.refresh_intervals = intervals;
-            }
-        }
+        apply_property_dict(host, &raw_in[..0x40], &raw_in[0x40..0x1040]);
+    }
+    if let Some(first) = raw_out.first_mut() {
+        *first = 1;
+    }
+    Ok(CallbackAction::AckNow)
+}
+
+fn cb_sr_set_property_dict(
+    host: &mut CbHost<'_>,
+    _tag: u16,
+    raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    // `D413`: `u32 obj` (`'IOMF'` LE = `b"FMOI"`), `char key[0x40]`,
+    // `u8 dict[0x1000]`, `u8 is_null` (+ 3B pad) = `0x1048` bytes.
+    if raw_in.len() >= 0x1048 && &raw_in[..4] == b"FMOI" && raw_in[0x1044] == 0 {
+        apply_property_dict(host, &raw_in[0x04..0x44], &raw_in[0x44..0x1044]);
     }
     if let Some(first) = raw_out.first_mut() {
         *first = 1;
@@ -1736,13 +1804,24 @@ fn cb_swap_complete(
     _raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
     // `SwapCompleteV26` (0x730 bytes on both M4 `D590` and M5 `D594`):
-    // `swap_id` @ 0x0, `timestamps[0..5]` @ 0x27, `timestamps[2]` @ 0x37.
-    // Slice directly without materializing the 1840-byte struct on the stack.
+    // `swap_id` @ 0x0, `timestamps[0]` (DCP receipt) @ 0x27,
+    // `timestamps[2]` (hardware VBI) @ 0x37.
+    const TS0_OFF: usize = SWAP_COMPLETE_V26_TS0_OFFSET;
     const TS2_OFF: usize = SWAP_COMPLETE_V26_TS2_OFFSET;
     const TS2_END: usize = TS2_OFF + core::mem::size_of::<u64>();
     if raw_in.len() >= TS2_END {
         let swap_id = u32::from_le_bytes([raw_in[0], raw_in[1], raw_in[2], raw_in[3]]);
-        let hw_ts = u64::from_le_bytes([
+        let clock0 = u64::from_le_bytes([
+            raw_in[TS0_OFF],
+            raw_in[TS0_OFF + 1],
+            raw_in[TS0_OFF + 2],
+            raw_in[TS0_OFF + 3],
+            raw_in[TS0_OFF + 4],
+            raw_in[TS0_OFF + 5],
+            raw_in[TS0_OFF + 6],
+            raw_in[TS0_OFF + 7],
+        ]);
+        let clock2 = u64::from_le_bytes([
             raw_in[TS2_OFF],
             raw_in[TS2_OFF + 1],
             raw_in[TS2_OFF + 2],
@@ -1752,8 +1831,8 @@ fn cb_swap_complete(
             raw_in[TS2_OFF + 6],
             raw_in[TS2_OFF + 7],
         ]);
-        host.st.swaps.record_complete(swap_id, Some(hw_ts));
-        host.deferred_swap = Some((swap_id, hw_ts));
+        host.st.swaps.record_complete(swap_id, Some(clock2));
+        host.deferred_swap = Some((swap_id, clock0, clock2));
     }
     Ok(CallbackAction::AckNow)
 }
@@ -1825,7 +1904,7 @@ impl<'a> CbHost<'a> {
         const_cb_nop(406, "IOMFB_AP::set_fx_prop"),
         raw_cb(408, "IOMFB_AP::get_frequency", cb_get_frequency),
         raw_cb(411, "IOMFB_AP::map_reg", cb_map_reg),
-        const_cb_true(413, "IOMFB_AP::sr_set_property_dict"),
+        raw_cb(413, "IOMFB_AP::sr_set_property_dict", cb_sr_set_property_dict),
         const_cb_true(414, "IOMFB_AP::sr_set_property_int"),
         const_cb_true(415, "IOMFB_AP::sr_set_property_bool"),
         raw_cb(451, "IOMFB_AP::allocate_buffer", cb_allocate_buffer),
@@ -1892,7 +1971,7 @@ impl<'a> CbHost<'a> {
         const_cb_nop(405, "IOMFB_AP::unk_405"),
         const_cb_nop(406, "IOMFB_AP::set_fx_prop"),
         raw_cb(408, "IOMFB_AP::get_frequency", cb_get_frequency),
-        const_cb_true(413, "IOMFB_AP::sr_set_property_dict"),
+        raw_cb(413, "IOMFB_AP::sr_set_property_dict", cb_sr_set_property_dict),
         const_cb_true(414, "IOMFB_AP::sr_set_property_int"),
         const_cb_true(415, "IOMFB_AP::sr_set_property_bool"),
         raw_cb(451, "IOMFB_AP::allocate_buffer", cb_allocate_buffer),

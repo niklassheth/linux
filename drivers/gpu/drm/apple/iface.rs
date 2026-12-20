@@ -43,6 +43,16 @@ impl RefreshIntervals {
     }
 }
 
+/// Firmware `M3TimingParameters` (`D413`/`D561`) TSQ lead-time and subframe
+/// duration in 24 MHz native ticks.
+#[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
+pub(crate) struct M3TimingParams {
+    /// Swap submission lead time before VBI (`display-lead-time-nclks`).
+    pub(crate) lead_time_nclks: u64,
+    /// Active frame or VRR subframe duration (`subframe-duration-nclks`).
+    pub(crate) subframe_duration_nclks: u64,
+}
+
 /// 2D display rectangle in pixels.
 #[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
 pub(crate) struct Rect {

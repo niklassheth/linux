@@ -263,8 +263,9 @@ impl IomfbHostOps for EngineTransportBridge {
         unsafe { shim::appledrm_subsys_dma_unmap_reg(self.dev_raw, dva, size) };
     }
 
-    fn piodma_map(&self, cpu_ptr: *mut u8, dva: u64, size: usize) -> Result<u64> {
+    fn piodma_map(&self, cpu_ptr: *mut u8, dva: u64, size: usize) -> Result<(u64, bool)> {
         let mut iova = 0u64;
+        let mut mapped = false;
         // SAFETY: `piodma_raw` (optional), `dev_raw`, and `cpu_ptr` are valid pointers.
         let ret = unsafe {
             shim::appledrm_subsys_piodma_map(
@@ -274,18 +275,19 @@ impl IomfbHostOps for EngineTransportBridge {
                 dva,
                 size,
                 &mut iova,
+                &mut mapped,
             )
         };
         if ret < 0 {
             Err(Error::from_errno(ret))
         } else {
-            Ok(iova)
+            Ok((iova, mapped))
         }
     }
 
     fn piodma_unmap(&self, dva: u64, size: usize) {
-        // SAFETY: unmaps a buffer previously mapped via `piodma_map`.
-        unsafe { shim::appledrm_subsys_piodma_unmap(self.piodma_raw, dva, size) };
+        // SAFETY: unmaps a buffer previously mapped via `piodma_map` into a distinct PIODMA domain.
+        unsafe { shim::appledrm_subsys_piodma_unmap(self.piodma_raw, self.dev_raw, dva, size) };
     }
 
     fn bw_scratch_paddr(&self) -> Option<(u64, u32)> {

@@ -12,10 +12,13 @@
  */
 
 #include <linux/aperture.h>
+#include <linux/bitops.h>
+#include <linux/dma-direct.h>
 #include <linux/dma-mapping.h>
 #include <linux/hrtimer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/scatterlist.h>
 #include <linux/set_memory.h>
 #include <linux/slab.h>
@@ -105,6 +108,9 @@ struct appledrm_connector {
 struct appledrm_kms_handle {
 	struct drm_device drm;
 	struct work_struct hpd_work;
+	unsigned long hpd_port_mask;
+	struct resource scanout_pool;
+	bool scanout_pool_attached;
 	u32 nr_crtcs;
 	u32 nr_ports;
 	struct appledrm_crtc crtcs[APPLEDRM_MAX_CRTCS];
@@ -115,8 +121,11 @@ static void appledrm_hpd_work_fn(struct work_struct *work)
 {
 	struct appledrm_kms_handle *kms =
 		container_of(work, struct appledrm_kms_handle, hpd_work);
+	unsigned long mask = xchg(&kms->hpd_port_mask, 0);
+	unsigned int i;
 
-	drm_helper_hpd_irq_event(&kms->drm);
+	for_each_set_bit(i, &mask, kms->nr_ports)
+		drm_connector_helper_hpd_irq_event(&kms->conns[i].base);
 }
 
 static inline struct appledrm_crtc *to_apple_crtc(struct drm_crtc *c)
@@ -623,6 +632,8 @@ static const struct drm_mode_config_helper_funcs appledrm_mode_config_helper_fun
 struct appledrm_gem_object {
 	struct drm_gem_dma_object dma;
 	struct sg_table *scanout_sgt;
+	dma_addr_t pool_dma_addr;
+	bool pool_fixed_iova;
 };
 
 static void appledrm_gem_restore_direct_map(struct appledrm_gem_object *obj)
@@ -652,6 +663,11 @@ static void appledrm_gem_free(struct drm_gem_object *gem_obj)
 {
 	struct appledrm_gem_object *obj =
 		container_of(to_drm_gem_dma_obj(gem_obj), struct appledrm_gem_object, dma);
+
+	if (obj->pool_fixed_iova) {
+		obj->dma.dma_addr = obj->pool_dma_addr;
+		obj->pool_fixed_iova = false;
+	}
 
 	appledrm_gem_restore_direct_map(obj);
 	drm_gem_dma_free(&obj->dma);
@@ -685,7 +701,7 @@ static int appledrm_gem_remove_direct_map(struct drm_gem_dma_object *dma_obj)
 	int ret = 0;
 
 	if (!can_set_direct_map())
-		return 0;
+		return -EOPNOTSUPP;
 
 	obj->scanout_sgt = drm_gem_dma_get_sg_table(dma_obj);
 	if (IS_ERR(obj->scanout_sgt)) {
@@ -718,6 +734,39 @@ err_restore:
 	return ret;
 }
 
+static int appledrm_gem_map_nomap_pool(struct drm_gem_dma_object *dma_obj)
+{
+	struct appledrm_gem_object *obj =
+		container_of(dma_obj, struct appledrm_gem_object, dma);
+	struct appledrm_kms_handle *kms =
+		container_of(dma_obj->base.dev, struct appledrm_kms_handle, drm);
+	struct device *dev = dma_obj->base.dev->dev;
+	dma_addr_t pool_dma = dma_obj->dma_addr;
+	phys_addr_t phys = dma_to_phys(dev, pool_dma);
+	resource_size_t size = dma_obj->base.size;
+	u64 iova_base;
+
+	if (!kms->scanout_pool_attached ||
+	    phys < kms->scanout_pool.start ||
+	    size > resource_size(&kms->scanout_pool) ||
+	    phys - kms->scanout_pool.start >
+		resource_size(&kms->scanout_pool) - size) {
+		dev_err(dev,
+			"scanout allocation %pa+%pa is outside no-map pool %pr\n",
+			&phys, &size, &kms->scanout_pool);
+		return -ERANGE;
+	}
+
+	if (of_property_read_u64(dev->of_node, "apple,scanout-iova-base",
+				 &iova_base))
+		return -EINVAL;
+
+	obj->pool_dma_addr = pool_dma;
+	obj->pool_fixed_iova = true;
+	dma_obj->dma_addr = iova_base + (phys - kms->scanout_pool.start);
+	return 0;
+}
+
 static int appledrm_gem_dumb_create(struct drm_file *file_priv, struct drm_device *drm,
 				    struct drm_mode_create_dumb *args)
 {
@@ -731,7 +780,10 @@ static int appledrm_gem_dumb_create(struct drm_file *file_priv, struct drm_devic
 	if (IS_ERR(dma_obj))
 		return PTR_ERR(dma_obj);
 
-	ret = appledrm_gem_remove_direct_map(dma_obj);
+	if (of_property_read_bool(drm->dev->of_node, "apple,scanout-memory-is-nomap"))
+		ret = appledrm_gem_map_nomap_pool(dma_obj);
+	else
+		ret = appledrm_gem_remove_direct_map(dma_obj);
 	if (ret) {
 		drm_gem_object_put(&dma_obj->base);
 		return ret;
@@ -782,6 +834,35 @@ static void appledrm_remove_optional_boot_fb(struct device *parent)
 	of_node_put(fb_np);
 }
 
+static int appledrm_get_scanout_pool_resource(struct device *dev,
+					      struct resource *pool_r)
+{
+	struct device_node *node;
+	int idx, ret = -ENODEV;
+
+	idx = of_property_match_string(dev->of_node, "memory-region-names",
+				       "scanout-pool");
+	if (idx < 0)
+		return idx;
+
+	node = of_parse_phandle(dev->of_node, "memory-region", idx);
+	if (!node)
+		return -ENODEV;
+
+	if (!of_device_is_available(node) ||
+	    !of_device_is_compatible(node, "shared-dma-pool") ||
+	    !of_property_read_bool(node, "no-map")) {
+		dev_err(dev, "scanout-pool must be an available no-map shared-dma-pool\n");
+		goto out_put;
+	}
+
+	ret = of_address_to_resource(node, 0, pool_r);
+
+out_put:
+	of_node_put(node);
+	return ret;
+}
+
 struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 						  const struct appledrm_kms_topology *topo)
 {
@@ -802,6 +883,18 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 	kms = devm_drm_dev_alloc(parent, &appledrm_driver, struct appledrm_kms_handle, drm);
 	if (IS_ERR(kms))
 		return kms;
+
+	if (parent->of_node &&
+	    of_property_read_bool(parent->of_node, "apple,scanout-memory-is-nomap")) {
+		ret = appledrm_get_scanout_pool_resource(parent, &kms->scanout_pool);
+		if (ret)
+			return ERR_PTR(ret);
+		ret = of_reserved_mem_device_init_by_name(parent, parent->of_node,
+							  "scanout-pool");
+		if (ret)
+			return ERR_PTR(ret);
+		kms->scanout_pool_attached = true;
+	}
 
 	kms->nr_crtcs = topo->nr_crtcs;
 	kms->nr_ports = topo->nr_ports;
@@ -917,6 +1010,10 @@ void appledrm_kms_unregister(struct appledrm_kms_handle *kms)
 	drm_atomic_helper_shutdown(&kms->drm);
 	for (i = 0; i < kms->nr_crtcs; i++)
 		hrtimer_cancel(&kms->crtcs[i].idle_timer);
+	if (kms->scanout_pool_attached) {
+		of_reserved_mem_device_release(kms->drm.dev);
+		kms->scanout_pool_attached = false;
+	}
 }
 
 /*
@@ -973,10 +1070,25 @@ int appledrm_kms_resume(struct appledrm_kms_handle *kms)
 	return kms ? drm_mode_config_helper_resume(&kms->drm) : 0;
 }
 
-void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms)
+void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms, u32 port_id)
 {
-	if (kms)
-		schedule_work(&kms->hpd_work);
+	u32 i;
+
+	if (!kms)
+		return;
+
+	if (port_id == U32_MAX) {
+		for (i = 0; i < kms->nr_ports; i++)
+			set_bit(i, &kms->hpd_port_mask);
+	} else {
+		for (i = 0; i < kms->nr_ports; i++) {
+			if (kms->conns[i].port_id == port_id) {
+				set_bit(i, &kms->hpd_port_mask);
+				break;
+			}
+		}
+	}
+	schedule_work(&kms->hpd_work);
 }
 
 void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, u32 swap_id,

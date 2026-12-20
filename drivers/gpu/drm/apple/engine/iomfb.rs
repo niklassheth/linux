@@ -56,8 +56,9 @@ pub trait IomfbHostOps: Send + Sync {
     fn dma_map_reg(&self, paddr: u64, size: usize) -> Result<u64>;
     /// Unmaps a previously mapped physical register window from `dcp_dart`.
     fn dma_unmap_reg(&self, dva: u64, size: usize);
-    /// Maps a DMA buffer (identified by `cpu_ptr`, `dva`, and `size`) into the PIODMA IOMMU domain.
-    fn piodma_map(&self, cpu_ptr: *mut u8, dva: u64, size: usize) -> Result<u64>;
+    /// Maps a DMA buffer (identified by `cpu_ptr`, `dva`, and `size`) into the PIODMA IOMMU domain,
+    /// returning `(iova, mapped_in_distinct_piodma_domain)`.
+    fn piodma_map(&self, cpu_ptr: *mut u8, dva: u64, size: usize) -> Result<(u64, bool)>;
     /// Unmaps a buffer from the PIODMA IOMMU domain.
     fn piodma_unmap(&self, dva: u64, size: usize);
     /// Returns the display bandwidth scratch physical address (if configured in DT).
@@ -1561,8 +1562,8 @@ fn cb_map_piodma(
         .as_ref()
         .map(|r| r.cpu_ptr)
         .ok_or(EINVAL)?;
-    let iova = host.ops.piodma_map(cpu_ptr, dva, mapped_size as usize)?;
-    host.st.mem.set_piodma_mapped(id, true);
+    let (iova, mapped) = host.ops.piodma_map(cpu_ptr, dva, mapped_size as usize)?;
+    host.st.mem.set_piodma_mapped(id, mapped);
     let resp = MapBufRespV26 {
         buffer: Le32::new(id.0),
         dva: Le64::new(iova),

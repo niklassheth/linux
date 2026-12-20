@@ -156,15 +156,18 @@ struct device *appledrm_subsys_get_piodma_dev(struct device *dev)
 }
 
 int appledrm_subsys_piodma_map(struct device *piodma_dev, struct device *dcp_dev,
-			       void *cpu_ptr, u64 dva, size_t size, u64 *iova_out)
+			       void *cpu_ptr, u64 dva, size_t size, u64 *iova_out,
+			       bool *mapped_out)
 {
 	struct iommu_domain *pio_dom;
 	struct sg_table sgt;
 	ssize_t mapped;
 	int ret;
 
-	if (!iova_out || !size || !cpu_ptr)
+	if (!iova_out || !mapped_out || !size || !cpu_ptr)
 		return -EINVAL;
+
+	*mapped_out = false;
 
 	/* If no distinct PIODMA domain exists, the DART DVA is directly usable. */
 	if (!piodma_dev || !dcp_dev) {
@@ -189,10 +192,12 @@ int appledrm_subsys_piodma_map(struct device *piodma_dev, struct device *dcp_dev
 		return mapped < 0 ? (int)mapped : -EIO;
 
 	*iova_out = dva;
+	*mapped_out = true;
 	return 0;
 }
 
-void appledrm_subsys_piodma_unmap(struct device *piodma_dev, u64 iova, size_t size)
+void appledrm_subsys_piodma_unmap(struct device *piodma_dev, struct device *dcp_dev,
+				  u64 iova, size_t size)
 {
 	struct iommu_domain *pio_dom;
 
@@ -200,7 +205,7 @@ void appledrm_subsys_piodma_unmap(struct device *piodma_dev, u64 iova, size_t si
 		return;
 
 	pio_dom = iommu_get_domain_for_dev(piodma_dev);
-	if (pio_dom)
+	if (pio_dom && (!dcp_dev || pio_dom != iommu_get_domain_for_dev(dcp_dev)))
 		iommu_unmap(pio_dom, iova, size);
 }
 
@@ -216,9 +221,6 @@ void appledrm_subsys_piodma_unmap(struct device *piodma_dev, u64 iova, size_t si
 #define APPLEDRM_SHARED_ENGINES	GENMASK(2, 0)
 
 static DEFINE_MUTEX(appledrm_shared_pmgr_lock);
-/* Authoritative active-engine mask, seeded once from the boot state. */
-static u32 appledrm_shared_active;
-static bool appledrm_shared_active_valid;
 static struct regmap *appledrm_debug_shared_pmgr;
 static u32 appledrm_debug_shared_base;
 
@@ -566,6 +568,7 @@ int appledrm_subsys_dev_rpm_power(struct device *dev, bool on)
 int appledrm_subsys_shared_pmgr_set(const struct appledrm_pm_handles *pm, bool active)
 {
 	struct regmap *map;
+	unsigned int req = 0;
 	u32 base, mask;
 	int ret;
 
@@ -576,17 +579,11 @@ int appledrm_subsys_shared_pmgr_set(const struct appledrm_pm_handles *pm, bool a
 
 	guard(mutex)(&appledrm_shared_pmgr_lock);
 
-	if (!appledrm_shared_active_valid) {
-		unsigned int req;
+	ret = regmap_read(map, base + APPLEDRM_SHARED_REQUEST, &req);
+	if (ret)
+		return ret;
 
-		ret = regmap_read(map, base + APPLEDRM_SHARED_REQUEST, &req);
-		if (ret)
-			return ret;
-		appledrm_shared_active = req & APPLEDRM_SHARED_ENGINES;
-		appledrm_shared_active_valid = true;
-	}
-
-	mask = appledrm_shared_active;
+	mask = req & APPLEDRM_SHARED_ENGINES;
 	if (active)
 		mask |= BIT(pm->shared_mask_bit);
 	else
@@ -602,11 +599,7 @@ int appledrm_subsys_shared_pmgr_set(const struct appledrm_pm_handles *pm, bool a
 		ret = regmap_update_bits(map, base + APPLEDRM_SHARED_POWER,
 					 BIT(pm->shared_pwr_bit),
 					 active ? BIT(pm->shared_pwr_bit) : 0);
-	if (ret)
-		return ret;
-
-	appledrm_shared_active = mask;
-	return 0;
+	return ret;
 }
 
 int appledrm_subsys_dart_retained_streams(struct device *dcp_dev,
@@ -1015,7 +1008,28 @@ struct appledrm_hpd_irq_ctx {
 	struct gpio_desc *desc;
 	appledrm_hpd_cb_t cb;
 	void *ctx;
+	struct delayed_work debounce_work;
 };
+
+static void appledrm_hpd_debounce_work_fn(struct work_struct *work)
+{
+	struct appledrm_hpd_irq_ctx *h =
+		container_of(to_delayed_work(work), struct appledrm_hpd_irq_ctx, debounce_work);
+	bool connected;
+
+	if (!h->desc || !h->cb)
+		return;
+
+	connected = gpiod_get_value_cansleep(h->desc) > 0;
+	h->cb(h->ctx, connected);
+}
+
+static void appledrm_hpd_irq_cleanup(void *data)
+{
+	struct appledrm_hpd_irq_ctx *h = data;
+
+	cancel_delayed_work_sync(&h->debounce_work);
+}
 
 static irqreturn_t appledrm_hpd_irq_thread(int irq, void *data)
 {
@@ -1026,19 +1040,17 @@ static irqreturn_t appledrm_hpd_irq_thread(int irq, void *data)
 		return IRQ_HANDLED;
 
 	connected = gpiod_get_value_cansleep(h->desc) > 0;
-	if (connected) {
-		msleep(500);
-		connected = gpiod_get_value_cansleep(h->desc) > 0;
-	}
-	h->cb(h->ctx, connected);
+	mod_delayed_work(system_dfl_wq, &h->debounce_work,
+			 connected ? msecs_to_jiffies(500) : 0);
 	return IRQ_HANDLED;
 }
 
 int appledrm_subsys_gpio_request_irq(struct device *dev, struct gpio_desc *desc,
-				     appledrm_hpd_cb_t cb, void *ctx)
+				     appledrm_hpd_cb_t cb, void *ctx,
+				     u32 initial_delay_ms)
 {
 	struct appledrm_hpd_irq_ctx *h;
-	int irq;
+	int irq, ret;
 
 	if (!dev || !desc || !cb)
 		return -EINVAL;
@@ -1053,11 +1065,23 @@ int appledrm_subsys_gpio_request_irq(struct device *dev, struct gpio_desc *desc,
 	h->desc = desc;
 	h->cb = cb;
 	h->ctx = ctx;
+	INIT_DELAYED_WORK(&h->debounce_work, appledrm_hpd_debounce_work_fn);
 
-	return devm_request_threaded_irq(dev, irq, NULL, appledrm_hpd_irq_thread,
-					 IRQF_ONESHOT | IRQF_TRIGGER_RISING |
-					 IRQF_TRIGGER_FALLING,
-					 "appledrm-hpd", h);
+	ret = devm_add_action_or_reset(dev, appledrm_hpd_irq_cleanup, h);
+	if (ret)
+		return ret;
+
+	ret = devm_request_threaded_irq(dev, irq, NULL, appledrm_hpd_irq_thread,
+					IRQF_ONESHOT | IRQF_TRIGGER_RISING |
+					IRQF_TRIGGER_FALLING,
+					"appledrm-hpd", h);
+	if (ret)
+		return ret;
+
+	if (initial_delay_ms > 0)
+		mod_delayed_work(system_dfl_wq, &h->debounce_work,
+				 msecs_to_jiffies(initial_delay_ms));
+	return 0;
 }
 
 struct appledrm_typec_ctx {
@@ -1066,6 +1090,7 @@ struct appledrm_typec_ctx {
 	spinlock_t lock;
 	struct work_struct work;
 	bool hpd;
+	bool hpd_dropped;
 	bool irq;
 	u32 dp_max_lanes;
 	u32 seq;
@@ -1076,20 +1101,30 @@ static void appledrm_typec_work_fn(struct work_struct *work)
 	struct appledrm_typec_ctx *tc =
 		container_of(work, struct appledrm_typec_ctx, work);
 	unsigned long flags;
-	bool hpd, irq;
+	bool hpd, hpd_dropped, irq;
 	u32 dp_max_lanes, seq;
 
 	for (;;) {
 		spin_lock_irqsave(&tc->lock, flags);
 		hpd = tc->hpd;
+		hpd_dropped = tc->hpd_dropped;
+		tc->hpd_dropped = false;
 		irq = tc->irq;
 		tc->irq = false;
 		dp_max_lanes = tc->dp_max_lanes;
 		seq = tc->seq;
 		spin_unlock_irqrestore(&tc->lock, flags);
 
-		if (tc->cb)
+		if (tc->cb) {
+			/*
+			 * If HPD dropped and re-asserted before this worker
+			 * ran, deliver the disconnect first so the coordinator
+			 * tears down and re-trains instead of coalescing.
+			 */
+			if (hpd_dropped && hpd)
+				tc->cb(tc->ctx, false, false, 0);
 			tc->cb(tc->ctx, hpd, irq, dp_max_lanes);
+		}
 
 		spin_lock_irqsave(&tc->lock, flags);
 		if (seq == tc->seq) {
@@ -1134,6 +1169,8 @@ static int appledrm_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_st
 	}
 
 	spin_lock_irqsave(&tc->lock, flags);
+	if (!hpd)
+		tc->hpd_dropped = true;
 	tc->hpd = hpd;
 	tc->irq |= irq;
 	tc->dp_max_lanes = dp_max_lanes;
@@ -1254,6 +1291,7 @@ struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 	INIT_WORK(&bl->flush_work, appledrm_bl_flush_work_fn);
 
 	props.type = BACKLIGHT_RAW;
+	props.scale = BACKLIGHT_SCALE_LINEAR;
 	props.max_brightness = max_nits;
 	props.brightness = max_nits / 2;
 

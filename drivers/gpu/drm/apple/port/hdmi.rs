@@ -81,23 +81,19 @@ impl FixedHdmiPort {
             )
         };
 
-        let hpd_before = if !hpd_gpio.is_null() {
+        let hpd_initial = if !hpd_gpio.is_null() {
             // SAFETY: valid devm-managed GPIO descriptor.
             unsafe { shim::appledrm_subsys_gpio_get_val(hpd_gpio) }
         } else {
             -1
         };
 
-        if !pwren_gpio.is_null() || !dp2hdmi_gpio.is_null() {
-            // SAFETY: DP2HDMI converter MCU needs ~1s after rail enable to boot and assert DP HPD.
-            unsafe { shim::appledrm_subsys_msleep(1000) };
-        }
-
-        let hpd_after = if !hpd_gpio.is_null() {
-            // SAFETY: valid devm-managed GPIO descriptor.
-            unsafe { shim::appledrm_subsys_gpio_get_val(hpd_gpio) }
+        // If DP2HDMI rails were just enabled during probe, schedule an asynchronous
+        // 1s HPD check instead of blocking `probe()` with `msleep(1000)`.
+        let initial_delay_ms = if !pwren_gpio.is_null() || !dp2hdmi_gpio.is_null() {
+            1000
         } else {
-            -1
+            0
         };
 
         if !hpd_gpio.is_null() {
@@ -109,6 +105,7 @@ impl FixedHdmiPort {
                     hpd_gpio,
                     hdmi_hpd_irq_callback,
                     ctx,
+                    initial_delay_ms,
                 )
             };
             if ret < 0 {
@@ -121,12 +118,11 @@ impl FixedHdmiPort {
         }
 
         pr_info!(
-            "appledrm: HDMI port {} resources: phy={} hpd={}({}->{}) pwren={} dp2hdmi={} target={:?}\n",
+            "appledrm: HDMI port {} resources: phy={} hpd={}({}) pwren={} dp2hdmi={} target={:?}\n",
             id.0,
             !phy.is_null(),
             !hpd_gpio.is_null(),
-            hpd_before,
-            hpd_after,
+            hpd_initial,
             !pwren_gpio.is_null(),
             !dp2hdmi_gpio.is_null(),
             dptx_target

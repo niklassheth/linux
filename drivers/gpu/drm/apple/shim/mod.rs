@@ -139,8 +139,14 @@ extern "C" {
         dva: u64,
         size: usize,
         iova_out: *mut u64,
+        mapped_out: *mut bool,
     ) -> c_int;
-    pub fn appledrm_subsys_piodma_unmap(piodma_dev: *mut c_void, iova: u64, size: usize);
+    pub fn appledrm_subsys_piodma_unmap(
+        piodma_dev: *mut c_void,
+        dcp_dev: *mut c_void,
+        iova: u64,
+        size: usize,
+    );
 
     pub fn appledrm_subsys_mapping_context_init(dev: *mut c_void) -> c_int;
     pub fn appledrm_subsys_pm_attach(
@@ -252,6 +258,7 @@ extern "C" {
         desc: *mut c_void,
         cb: HpdCallback,
         ctx: *mut c_void,
+        initial_delay_ms: u32,
     ) -> c_int;
 
     pub fn appledrm_subsys_typec_mux_register(
@@ -280,7 +287,7 @@ extern "C" {
         topo: *const KmsTopology,
     ) -> *mut c_void;
     pub fn appledrm_kms_unregister(kms: *mut c_void);
-    pub fn appledrm_kms_hotplug_event(kms: *mut c_void);
+    pub fn appledrm_kms_hotplug_event(kms: *mut c_void, port_id: u32);
     pub fn appledrm_kms_deliver_vblank(
         kms: *mut c_void,
         crtc_idx: u32,

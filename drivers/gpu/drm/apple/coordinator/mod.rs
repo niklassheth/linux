@@ -17,7 +17,7 @@
 //!    alongside `DcpEngineDriver` in one `appledrm.ko` module.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use kernel::{
     c_str,
@@ -147,10 +147,15 @@ pub fn routed_fabric() -> Option<RoutedFabric> {
     fabric().map(RoutedFabric)
 }
 
-static GLOBAL_FABRIC: AtomicPtr<DisplayFabric> = AtomicPtr::new(core::ptr::null_mut());
+kernel::sync::global_lock! {
+    // SAFETY: Initialized once in `init_fabric()` during module init before any driver binds.
+    unsafe(uninit) static GLOBAL_FABRIC: SpinLock<Option<Arc<DisplayFabric>>> = None;
+}
 
 /// Initializes the global [`DisplayFabric`] singleton during `appledrm` module init.
 pub fn init_fabric() -> Result<()> {
+    // SAFETY: Called exactly once in `AppleDrmModule::init` before any driver registers.
+    unsafe { GLOBAL_FABRIC.init() };
     let xbar = DisplayXbar::new()?;
     let fabric = Arc::pin_init(
         try_pin_init!(DisplayFabric {
@@ -170,46 +175,39 @@ pub fn init_fabric() -> Result<()> {
         }),
         GFP_KERNEL,
     )?;
-    let raw = Arc::into_raw(fabric) as *mut DisplayFabric;
-    GLOBAL_FABRIC.store(raw, Ordering::Release);
+    *GLOBAL_FABRIC.lock() = Some(fabric);
     Ok(())
 }
 
 /// Tears down the global [`DisplayFabric`] singleton during module exit.
 pub fn exit_fabric() {
-    let raw = GLOBAL_FABRIC.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    if !raw.is_null() {
-        // SAFETY: `raw` was produced once by `Arc::into_raw` in `init_fabric`.
-        let fabric = unsafe { Arc::from_raw(raw) };
-        let mut st = fabric.state.lock();
-        if !st.debugfs_dir.is_null() {
-            // SAFETY: removes our debugfs directory once.
-            unsafe { shim::appledrm_subsys_debugfs_fini(st.debugfs_dir) };
-            st.debugfs_dir = core::ptr::null_mut();
+    let fabric = GLOBAL_FABRIC.lock().take();
+    if let Some(fabric) = fabric {
+        let (debugfs_dir, kms_handle, engines, ports) = {
+            let mut st = fabric.state.lock();
+            let dbg = core::mem::replace(&mut st.debugfs_dir, core::ptr::null_mut());
+            let kms = core::mem::replace(&mut st.kms_handle, core::ptr::null_mut());
+            let engs = core::mem::take(&mut st.engines);
+            let prts = core::mem::take(&mut st.ports);
+            (dbg, kms, engs, prts)
+        };
+        if !debugfs_dir.is_null() {
+            // SAFETY: removes our debugfs directory once outside `fabric.state` lock.
+            unsafe { shim::appledrm_subsys_debugfs_fini(debugfs_dir) };
         }
-        if !st.kms_handle.is_null() {
-            // SAFETY: unregisters our DRM KMS card once.
-            unsafe { shim::appledrm_kms_unregister(st.kms_handle) };
-            st.kms_handle = core::ptr::null_mut();
+        if !kms_handle.is_null() {
+            // SAFETY: unregisters our DRM KMS card once outside `fabric.state` lock.
+            unsafe { shim::appledrm_kms_unregister(kms_handle) };
         }
-        st.engines.clear();
-        st.ports.clear();
+        // Drop ports and engines after releasing `fabric.state` so any worker
+        // teardown that acquires fabric locks cannot self-deadlock.
+        drop(ports);
+        drop(engines);
     }
 }
 
 fn fabric() -> Option<Arc<DisplayFabric>> {
-    let raw = GLOBAL_FABRIC.load(Ordering::Acquire);
-    if raw.is_null() {
-        return None;
-    }
-    // SAFETY: `raw` remains valid until `exit_fabric()` runs after all drivers
-    // have unregistered; increment refcount before returning an owned `Arc`.
-    unsafe {
-        let tmp = Arc::from_raw(raw);
-        let cloned = tmp.clone();
-        let _ = Arc::into_raw(tmp);
-        Some(cloned)
-    }
+    GLOBAL_FABRIC.lock().clone()
 }
 
 /// Registers a Layer-1 [`DcpEngine`] with the global fabric.
@@ -486,7 +484,7 @@ fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, d
 
             if !kms_handle.is_null() {
                 // SAFETY: notifies DRM userspace immediately before retiring or promoting.
-                unsafe { shim::appledrm_kms_hotplug_event(kms_handle) };
+                unsafe { shim::appledrm_kms_hotplug_event(kms_handle, port_id.0) };
             }
 
             // Promote the earliest waiting HPD port that can route onto `old_route.engine`;
@@ -532,7 +530,7 @@ fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, d
 
     if !kms_handle.is_null() {
         // SAFETY: notifies DRM userspace of connector status change.
-        unsafe { shim::appledrm_kms_hotplug_event(kms_handle) };
+        unsafe { shim::appledrm_kms_hotplug_event(kms_handle, port_id.0) };
     }
 }
 
@@ -577,10 +575,19 @@ pub fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
     let Some(f) = fabric() else {
         return;
     };
-    let kms_handle = f.state.lock().kms_handle;
+    let (kms_handle, port_id) = {
+        let st = f.state.lock();
+        let pid = st
+            .xbar
+            .as_ref()
+            .and_then(|x| x.port_for_engine(engine_id))
+            .map(|p| p.0)
+            .unwrap_or(u32::MAX);
+        (st.kms_handle, pid)
+    };
     if !kms_handle.is_null() {
-        // SAFETY: triggers DRM hotplug uevent.
-        unsafe { shim::appledrm_kms_hotplug_event(kms_handle) };
+        // SAFETY: triggers per-connector DRM hotplug uevent.
+        unsafe { shim::appledrm_kms_hotplug_event(kms_handle, port_id) };
     }
 }
 
@@ -946,18 +953,21 @@ impl platform::Driver for DisplayFabricDriver {
 impl Drop for DisplayFabricDriver {
     fn drop(&mut self) {
         if let Some(f) = fabric() {
-            let mut st = f.state.lock();
-            if !st.debugfs_dir.is_null() {
-                // SAFETY: removes `/sys/kernel/debug/appledrm` on subsystem remove.
-                unsafe { shim::appledrm_subsys_debugfs_fini(st.debugfs_dir) };
-                st.debugfs_dir = core::ptr::null_mut();
+            let (debugfs_dir, kms_handle) = {
+                let mut st = f.state.lock();
+                let dbg = core::mem::replace(&mut st.debugfs_dir, core::ptr::null_mut());
+                let kms = core::mem::replace(&mut st.kms_handle, core::ptr::null_mut());
+                st.parent_dev = core::ptr::null_mut();
+                (dbg, kms)
+            };
+            if !debugfs_dir.is_null() {
+                // SAFETY: removes `/sys/kernel/debug/appledrm` outside `f.state` lock.
+                unsafe { shim::appledrm_subsys_debugfs_fini(debugfs_dir) };
             }
-            if !st.kms_handle.is_null() {
-                // SAFETY: unregisters the DRM card on subsystem remove.
-                unsafe { shim::appledrm_kms_unregister(st.kms_handle) };
-                st.kms_handle = core::ptr::null_mut();
+            if !kms_handle.is_null() {
+                // SAFETY: unregisters the DRM card outside `f.state` lock.
+                unsafe { shim::appledrm_kms_unregister(kms_handle) };
             }
-            st.parent_dev = core::ptr::null_mut();
         }
     }
 }

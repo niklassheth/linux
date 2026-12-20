@@ -34,8 +34,10 @@ void appledrm_subsys_rtkit_unmap_iova(void *cpu_ptr);
 int appledrm_subsys_dma_map_reg(struct device *dev, u64 paddr, size_t size, u64 *dva_out);
 void appledrm_subsys_dma_unmap_reg(struct device *dev, u64 dva, size_t size);
 int appledrm_subsys_piodma_map(struct device *piodma_dev, struct device *dcp_dev,
-			       void *cpu_ptr, u64 dva, size_t size, u64 *iova_out);
-void appledrm_subsys_piodma_unmap(struct device *piodma_dev, u64 iova, size_t size);
+			       void *cpu_ptr, u64 dva, size_t size, u64 *iova_out,
+			       bool *mapped_out);
+void appledrm_subsys_piodma_unmap(struct device *piodma_dev, struct device *dcp_dev,
+				  u64 iova, size_t size);
 struct device *appledrm_subsys_get_piodma_dev(struct device *dev);
 
 /* Power domains, PMP report, shared display PMGR & DART retention helpers */
@@ -92,7 +94,8 @@ struct gpio_desc *appledrm_subsys_gpio_get(struct device *dev, const char *con_i
 int appledrm_subsys_gpio_get_val(struct gpio_desc *desc);
 void appledrm_subsys_gpio_set_val(struct gpio_desc *desc, bool high);
 int appledrm_subsys_gpio_request_irq(struct device *dev, struct gpio_desc *desc,
-				     appledrm_hpd_cb_t cb, void *ctx);
+				     appledrm_hpd_cb_t cb, void *ctx,
+				     u32 initial_delay_ms);
 
 /* Type-C DP Alt-Mode mux consumer callback */
 typedef void (*appledrm_typec_cb_t)(void *ctx, bool hpd, bool irq, u32 dp_mode);

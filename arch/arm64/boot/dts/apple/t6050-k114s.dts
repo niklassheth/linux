@@ -27,6 +27,17 @@
 	chassis-type = "laptop";
 
 	aliases {
+		dcp = &dcp;
+		dcpext0 = &dcpext0;
+		dcpext1 = &dcpext1;
+		dcpext2 = &dcpext2;
+		dcpext3 = &dcpext3;
+		disp0 = &display;
+		disp0_piodma = &disp0_piodma;
+		dispext0_piodma = &dispext0_piodma;
+		dispext1_piodma = &dispext1_piodma;
+		dispext2_piodma = &dispext2_piodma;
+		dispext3_piodma = &dispext3_piodma;
 		keyboard = &keyboard;
 		pmp = &pmp;
 		rtc1 = &wdt;
@@ -34,6 +45,16 @@
 		wifi-control = &centauri_control;
 		bluetooth0 = &bluetooth0;
 		wifi0 = &wifi0;
+	};
+
+	panel: display-port-oled {
+		compatible = "apple,display-port-oled";
+		apple,display-routes = <&dcp 0>;
+		/* ADT dot-pitch 254.6 dpi, 3024x1986; 96-px notch -> 1890 rows */
+		width-mm = <302>;
+		height-mm = <198>;
+		adj-height-mm = <189>;
+		apple,max-brightness = <600>;
 	};
 
 	led-controller {
@@ -182,6 +203,13 @@
 						remote-endpoint = <&atcphy0_typec_lanes>;
 					};
 				};
+
+				port@3 {
+					reg = <3>;
+					typec0_dp_hpd: endpoint {
+						remote-endpoint = <&dp_altmode0_hpd>;
+					};
+				};
 			};
 		};
 	};
@@ -216,6 +244,13 @@
 					reg = <1>;
 					typec1_connector_ss: endpoint {
 						remote-endpoint = <&atcphy1_typec_lanes>;
+					};
+				};
+
+				port@3 {
+					reg = <3>;
+					typec1_dp_hpd: endpoint {
+						remote-endpoint = <&dp_altmode1_hpd>;
 					};
 				};
 			};
@@ -254,6 +289,13 @@
 					reg = <1>;
 					typec2_connector_ss: endpoint {
 						remote-endpoint = <&atcphy2_typec_lanes>;
+					};
+				};
+
+				port@3 {
+					reg = <3>;
+					typec2_dp_hpd: endpoint {
+						remote-endpoint = <&dp_altmode2_hpd>;
 					};
 				};
 			};
@@ -774,6 +816,135 @@
 			apple,input-size = <3072 3024>;
 			apple,output-size = <1280 720>;
 			apple,crop = <0 648 3072 1728>;
+		};
+	};
+};
+
+/* Internal PROLED Tandem OLED display (dcp) + external USB-C DP (dcpext0..3). */
+&disp0_dart {
+	status = "okay";
+};
+
+&dcp_dart {
+	status = "okay";
+};
+
+&dcp_mbox {
+	status = "okay";
+};
+
+&dcp {
+	status = "okay";
+};
+
+&dispext0_dart {
+	status = "okay";
+};
+
+&dcpext0_dart {
+	status = "okay";
+};
+
+&dcpext0_mbox {
+	status = "okay";
+};
+
+&dcpext0 {
+	status = "okay";
+};
+
+&dispext1_dart {
+	status = "okay";
+};
+
+&dcpext1_dart {
+	status = "okay";
+};
+
+&dcpext1_mbox {
+	status = "okay";
+};
+
+&dcpext1 {
+	status = "okay";
+};
+
+&dispext2_dart {
+	status = "okay";
+};
+
+&dcpext2_dart {
+	status = "okay";
+};
+
+&dcpext2_mbox {
+	status = "okay";
+};
+
+&dcpext2 {
+	status = "okay";
+};
+
+&dispext3_dart {
+	status = "okay";
+};
+
+&dcpext3_dart {
+	status = "okay";
+};
+
+&dcpext3_mbox {
+	status = "okay";
+};
+
+&dcpext3 {
+	status = "okay";
+};
+
+&display {
+	iommus = <&disp0_dart 0>, <&dispext0_dart 0>, <&dispext1_dart 0>,
+		 <&dispext2_dart 0>, <&dispext3_dart 0>;
+	status = "okay";
+};
+
+&atcphy0_dpxbar {
+	status = "okay";
+};
+
+&atcphy1_dpxbar {
+	status = "okay";
+};
+
+&atcphy2_dpxbar {
+	status = "okay";
+};
+
+&dp_altmode0 {
+	status = "okay";
+
+	port {
+		dp_altmode0_hpd: endpoint {
+			remote-endpoint = <&typec0_dp_hpd>;
+		};
+	};
+};
+
+&dp_altmode1 {
+	status = "okay";
+
+	port {
+		dp_altmode1_hpd: endpoint {
+			remote-endpoint = <&typec1_dp_hpd>;
+		};
+	};
+};
+
+&dp_altmode2 {
+	status = "okay";
+
+	port {
+		dp_altmode2_hpd: endpoint {
+			remote-endpoint = <&typec2_dp_hpd>;
 		};
 	};
 };

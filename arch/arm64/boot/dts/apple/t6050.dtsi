@@ -325,6 +325,13 @@
 		clock-output-names = "clkref";
 	};
 
+	clk_disp0: clock-disp0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <300000000>;
+		clock-output-names = "disp0";
+	};
+
 	clk_dispext0: clock-dispext0 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -854,6 +861,14 @@
 				#power-domain-cells = <0>;
 			};
 
+			pmp_report_disp: report@12 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <18>;
+				label = "pmp-disp";
+				#power-domain-cells = <0>;
+				power-domains = <&ps_disp_sys>;
+			};
+
 			pmp_report_dispext0: report@13 {
 				compatible = "apple,t6000-pmp-v2-report-entry";
 				reg = <19>;
@@ -1323,6 +1338,69 @@
 			#apple,bw-scratch-cells = <3>;
 		};
 
+		disp0_dart: iommu@48a300000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0x4 0x8a300000 0x0 0xc000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 990 IRQ_TYPE_LEVEL_HIGH>;
+			apple,dma-range = <0x100 0x0 0x10 0x0>;
+			power-domains = <&ps_disp_fe>;
+			status = "disabled";
+		};
+
+		dcp_dart: iommu@48a340000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0x4 0x8a340000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 990 IRQ_TYPE_LEVEL_HIGH>;
+			apple,dma-range = <0x100 0x0 0x10 0x0>;
+			power-domains = <&ps_disp_fe>;
+			status = "disabled";
+		};
+
+		dcp_mbox: mailbox@48ae08000 {
+			compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
+			reg = <0x4 0x8ae08000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1043 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1044 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1045 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1046 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_disp_fe>;
+			status = "disabled";
+		};
+
+		dcp: dcp@48ae00000 {
+			phandle = <&dcp>;
+			compatible = "apple,t6050-dcp", "apple,dcp";
+			mboxes = <&dcp_mbox>;
+			mbox-names = "mbox";
+			iommus = <&dcp_dart 23>;
+			power-domains = <&ps_disp_fe>, <&ps_disp_cpu>;
+			power-domain-names = "fe", "cpu";
+			apple,pmp-report = <&pmp_report_disp>;
+			reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
+			reg = <0x4 0x8ae00000 0x0 0x4000>,
+			      <0x4 0x88000000 0x0 0x4000000>,
+			      <0x4 0x8a240000 0x0 0x10000>,
+			      <0x4 0x8a3ac000 0x0 0x4000>,
+			      <0x4 0x8a800000 0x0 0x800000>;
+			apple,bw-scratch = <&dcp_bw 0 4 0x20000>;
+			apple,dcp-index = <0>;
+			clocks = <&clk_disp0>;
+			status = "disabled";
+
+			disp0_piodma: piodma {
+				phandle = <&disp0_piodma>;
+				iommus = <&disp0_dart 16>;
+			};
+		};
+
 		dptxphy: phy@29c200000 {
 			compatible = "apple,t6050-dptx-phy", "apple,t8142-dptx-phy", "apple,dptx-phy";
 			reg = <0x2 0x9c200000 0x0 0x4000>,
@@ -1379,7 +1457,7 @@
 			iommus = <&dcpext0_dart 23>;
 			power-domains = <&ps_dispext0_fe>, <&ps_dispext0_cpu>;
 			power-domain-names = "fe", "cpu";
-			apple,retirement-report = <&pmp_report_dispext0>;
+			apple,pmp-report = <&pmp_report_dispext0>;
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 			reg = <0x2 0xb2e00000 0x0 0x4000>,
 			      <0x2 0xb0000000 0x0 0x4000000>,
@@ -1442,7 +1520,7 @@
 			iommus = <&dcpext1_dart 23>;
 			power-domains = <&ps_dispext1_fe>, <&ps_dispext1_cpu>;
 			power-domain-names = "fe", "cpu";
-			apple,retirement-report = <&pmp_report_dispext1>;
+			apple,pmp-report = <&pmp_report_dispext1>;
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 			reg = <0x3 0x92e00000 0x0 0x4000>,
 			      <0x3 0x90000000 0x0 0x4000000>,
@@ -1512,7 +1590,7 @@
 			iommus = <&dcpext2_dart 23>;
 			power-domains = <&ps_dispext2_fe>, <&ps_dispext2_cpu>;
 			power-domain-names = "fe", "cpu";
-			apple,retirement-report = <&pmp_report_dispext2>;
+			apple,pmp-report = <&pmp_report_dispext2>;
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 			reg = <0x3 0x02e00000 0x0 0x4000>,
 			      <0x3 0x00000000 0x0 0x4000000>,
@@ -1582,7 +1660,7 @@
 			iommus = <&dcpext3_dart 23>;
 			power-domains = <&ps_dispext3_fe>, <&ps_dispext3_cpu>;
 			power-domain-names = "fe", "cpu";
-			apple,retirement-report = <&pmp_report_dispext3>;
+			apple,pmp-report = <&pmp_report_dispext3>;
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 			reg = <0x3 0x06e00000 0x0 0x4000>,
 			      <0x3 0x04000000 0x0 0x4000000>,
@@ -1609,11 +1687,10 @@
 
 		display: display-subsystem {
 			phandle = <&display>;
-			compatible = "apple,display-subsystem";
+			compatible = "apple,t6050-display-subsystem", "apple,display-subsystem";
 			iommus = <&dispext0_dart 0>, <&dispext1_dart 0>,
 				 <&dispext2_dart 0>, <&dispext3_dart 0>;
 			dma-noncoherent;
-			apple,scanout-memory-is-nomap;
 			status = "disabled";
 		};
 
@@ -1626,15 +1703,14 @@
 		};
 
 		dp_altmode0: display-port-0 {
-			compatible = "apple,t6050-floating-dp", "apple,floating-dp";
+			compatible = "apple,display-port-typec";
 			apple,atc-index = <0>;
 			mode-switch;
 			phys = <&atcphy0 PHY_TYPE_DP>;
 			phy-names = "dp-phy";
 			mux-controls = <&atcphy0_dpxbar 0>;
 			mux-control-names = "dp-xbar";
-			apple,display-engines = <&dcpext1>, <&dcpext2>, <&dcpext3>;
-			apple,shared-display-engines = <&dcpext0>;
+			apple,display-routes = <&dcpext1 2>, <&dcpext2 4>, <&dcpext3 6>, <&dcpext0 0>;
 			status = "disabled";
 		};
 
@@ -1647,15 +1723,14 @@
 		};
 
 		dp_altmode1: display-port-1 {
-			compatible = "apple,t6050-floating-dp", "apple,floating-dp";
+			compatible = "apple,display-port-typec";
 			apple,atc-index = <1>;
 			mode-switch;
 			phys = <&atcphy1 PHY_TYPE_DP>;
 			phy-names = "dp-phy";
 			mux-controls = <&atcphy1_dpxbar 0>;
 			mux-control-names = "dp-xbar";
-			apple,display-engines = <&dcpext1>, <&dcpext2>, <&dcpext3>;
-			apple,shared-display-engines = <&dcpext0>;
+			apple,display-routes = <&dcpext1 2>, <&dcpext2 4>, <&dcpext3 6>, <&dcpext0 0>;
 			status = "disabled";
 		};
 
@@ -1668,15 +1743,14 @@
 		};
 
 		dp_altmode2: display-port-2 {
-			compatible = "apple,t6050-floating-dp", "apple,floating-dp";
+			compatible = "apple,display-port-typec";
 			apple,atc-index = <2>;
 			mode-switch;
 			phys = <&atcphy2 PHY_TYPE_DP>;
 			phy-names = "dp-phy";
 			mux-controls = <&atcphy2_dpxbar 0>;
 			mux-control-names = "dp-xbar";
-			apple,display-engines = <&dcpext1>, <&dcpext2>, <&dcpext3>;
-			apple,shared-display-engines = <&dcpext0>;
+			apple,display-routes = <&dcpext1 2>, <&dcpext2 4>, <&dcpext3 6>, <&dcpext0 0>;
 			status = "disabled";
 		};
 

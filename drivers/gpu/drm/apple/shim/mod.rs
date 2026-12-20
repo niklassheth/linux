@@ -48,7 +48,7 @@ pub(crate) struct KmsPlaneDesc {
     pub(crate) num_planes: u8,
     pub(crate) full_range: u8,
     pub(crate) ycbcr_encoding: u8,
-    pub(crate) premultiplied: u8,
+    pub(crate) blend_mode: u8,
     pub(crate) _pad: [u8; 3],
     pub(crate) drm_format: u32,
     pub(crate) modifier: u64,

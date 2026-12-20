@@ -74,7 +74,7 @@ fn convert_plane_desc(raw: &KmsPlaneDesc) -> PlaneFrameDesc {
         buf_size: raw.buf_size,
         full_range: raw.full_range != 0,
         ycbcr_encoding: raw.ycbcr_encoding,
-        premultiplied: raw.premultiplied != 0,
+        blend_mode: raw.blend_mode,
     }
 }
 
@@ -186,7 +186,7 @@ unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
         buf_size: 0,
         full_range: false,
         ycbcr_encoding: 0,
-        premultiplied: false,
+        blend_mode: 0,
     }; SWAP_SURFACES];
     for i in 0..count {
         parsed[i] = convert_plane_desc(&raw_slice[i]);

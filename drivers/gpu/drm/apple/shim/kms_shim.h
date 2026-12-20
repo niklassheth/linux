@@ -19,7 +19,7 @@ struct appledrm_kms_plane_desc {
 	u8 num_planes;
 	u8 full_range;
 	u8 ycbcr_encoding;
-	u8 premultiplied;
+	u8 blend_mode;
 	u8 _pad[3];
 	u32 drm_format;
 	u64 modifier;

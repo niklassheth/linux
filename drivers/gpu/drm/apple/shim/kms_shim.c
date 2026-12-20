@@ -67,6 +67,7 @@ static const u32 appledrm_plane_formats[] = {
 };
 
 static const u64 appledrm_plane_modifiers[] = {
+	DRM_FORMAT_MOD_APPLE_INTERCHANGE,
 	DRM_FORMAT_MOD_LINEAR,
 	DRM_FORMAT_MOD_INVALID,
 };
@@ -202,7 +203,7 @@ static u32 collect_planes(struct drm_crtc *crtc, struct drm_atomic_commit *state
 		d->full_range = (pstate->color_range == DRM_COLOR_YCBCR_FULL_RANGE) ? 1 : 0;
 		d->ycbcr_encoding = (pstate->color_encoding == DRM_COLOR_YCBCR_BT601) ? 0 :
 				    (pstate->color_encoding == DRM_COLOR_YCBCR_BT2020) ? 2 : 1;
-		d->premultiplied = 1;
+		d->blend_mode = (u8)pstate->pixel_blend_mode;
 		d->buf_size = (u32)dma_obj->base.size;
 		for (i = 0; i < d->num_planes; i++) {
 			struct drm_gem_dma_object *pobj = drm_fb_dma_get_gem_obj(fb, i);
@@ -524,15 +525,34 @@ static int appledrm_plane_atomic_check(struct drm_plane *plane, struct drm_atomi
 		}
 	}
 
-	/* Linear surfaces require 64-byte pitch alignment. */
-	if (fb->modifier == DRM_FORMAT_MOD_LINEAR || fb->modifier == DRM_FORMAT_MOD_INVALID) {
+	/* Linear surfaces require 64-byte pitch alignment; reject unknown modifiers. */
+	switch (fb->modifier) {
+	case DRM_FORMAT_MOD_APPLE_INTERCHANGE:
+		break;
+	case DRM_FORMAT_MOD_LINEAR:
+	case DRM_FORMAT_MOD_INVALID:
 		for (i = 0; i < fb->format->num_planes; i++) {
 			if (fb->pitches[i] & 63)
 				return -EINVAL;
 		}
+		break;
+	default:
+		return -EINVAL;
 	}
 
 	return 0;
+}
+
+static bool appledrm_plane_format_mod_supported(struct drm_plane *plane,
+						u32 format, u64 modifier)
+{
+	switch (modifier) {
+	case DRM_FORMAT_MOD_LINEAR:
+	case DRM_FORMAT_MOD_APPLE_INTERCHANGE:
+		return true;
+	default:
+		return false;
+	}
 }
 
 static void appledrm_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
@@ -546,6 +566,7 @@ static const struct drm_plane_funcs appledrm_plane_funcs = {
 	.reset = drm_atomic_helper_plane_reset,
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+	.format_mod_supported = appledrm_plane_format_mod_supported,
 };
 
 static const struct drm_plane_helper_funcs appledrm_plane_helper_funcs = {
@@ -941,6 +962,11 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 							     BIT(DRM_MODE_BLEND_PREMULTI) |
 							     BIT(DRM_MODE_BLEND_COVERAGE) |
 							     BIT(DRM_MODE_BLEND_PIXEL_NONE));
+			drm_plane_create_color_properties(plane,
+							  (1 << DRM_COLOR_ENCODING_MAX) - 1,
+							  (1 << DRM_COLOR_RANGE_MAX) - 1,
+							  DRM_COLOR_YCBCR_BT709,
+							  DRM_COLOR_YCBCR_LIMITED_RANGE);
 			if (p == 0)
 				primary = plane;
 		}

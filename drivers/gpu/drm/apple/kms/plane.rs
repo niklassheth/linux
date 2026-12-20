@@ -59,8 +59,27 @@ pub(crate) mod dcp_fmt {
 
 /// DRM format modifiers supported for scanout.
 pub(crate) const DRM_FORMAT_MOD_LINEAR: u64 = 0;
-/// `DRM_FORMAT_MOD_APPLE_GPU_TILED` vendor prefix (`0x0c`).
+/// `DRM_FORMAT_MOD_INVALID` (`~0ULL & 0x00ff_ffff_ffff_ffff`).
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+/// `DRM_FORMAT_MOD_VENDOR_APPLE` vendor prefix (`0x0c`).
 pub(crate) const DRM_FORMAT_MOD_VENDOR_APPLE: u64 = 0x0c;
+/// `DRM_FORMAT_MOD_APPLE_INTERCHANGE` (`fourcc_mod_code(APPLE, 3)`).
+pub(crate) const DRM_FORMAT_MOD_APPLE_INTERCHANGE: u64 = (DRM_FORMAT_MOD_VENDOR_APPLE << 56) | 3;
+
+/// DRM pixel blend mode constants matching `<drm/drm_blend.h>`.
+const DRM_MODE_BLEND_PREMULTI: u8 = 0;
+const DRM_MODE_BLEND_COVERAGE: u8 = 1;
+const DRM_MODE_BLEND_PIXEL_NONE: u8 = 2;
+
+/// DCP plane address format wire values (`iomfb_plane.h`).
+const DCP_ADDR_FMT_LINEAR: u8 = 0;
+const DCP_ADDR_FMT_INTERCHANGE_TILED: u8 = 5;
+
+/// DCP compression type wire values (`iomfb_plane.h`).
+const DCP_COMPRESSION_INTERCHANGE: u32 = 3;
+
+/// Apple GPU cacheline alignment in bytes for Interchange metadata.
+const APPLE_GPU_CACHELINE: u32 = 16;
 
 /// DCP colorspace wire IDs.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -76,6 +95,8 @@ pub(crate) enum DcpColorspace {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u8)]
 pub(crate) enum DcpXferFunc {
+    Bt601 = 1,
+    Bt1886 = 2,
     Sdr = 13,
 }
 
@@ -84,7 +105,7 @@ pub(crate) enum DcpXferFunc {
 pub(crate) struct PlaneFrameDesc {
     /// DRM FourCC (`drm_fmt::*`).
     pub(crate) drm_format: u32,
-    /// DRM format modifier (`0` = linear).
+    /// DRM format modifier (`0` = linear, `DRM_FORMAT_MOD_APPLE_INTERCHANGE` = compressed tiled).
     pub(crate) modifier: u64,
     /// Framebuffer pixel dimensions.
     pub(crate) fb_width: u32,
@@ -105,8 +126,8 @@ pub(crate) struct PlaneFrameDesc {
     pub(crate) full_range: bool,
     /// YCbCr encoding (`0`=BT601, `1`=BT709, `2`=BT2020).
     pub(crate) ycbcr_encoding: u8,
-    /// Whether alpha channel is premultiplied.
-    pub(crate) premultiplied: bool,
+    /// DRM pixel blend mode (`DRM_MODE_BLEND_{PREMULTI,COVERAGE,PIXEL_NONE}`).
+    pub(crate) blend_mode: u8,
 }
 
 /// Wire layout of `struct dcp_plane_info` (76 bytes, packed).
@@ -197,8 +218,64 @@ struct FormatInfo {
     pel_w: u8,
     pel_h: u8,
     plane_cnt: u32,
+    plane_bpp: [u32; 2],
     is_yuv: bool,
     has_alpha: bool,
+}
+
+/// Computed Apple Interchange tiled+compressed layout for one color plane.
+#[derive(Copy, Clone)]
+struct IxLayout {
+    tile_w: u32,
+    tile_h: u32,
+    width_tiles: u32,
+    height_tiles: u32,
+    tile_bytes: u32,
+    meta_tile_bytes: u32,
+    meta_offset: u32,
+    meta_size: u32,
+}
+
+#[inline]
+const fn align_up(v: u32, align: u32) -> u32 {
+    (v.saturating_add(align - 1)) & !(align - 1)
+}
+
+/// Computes Apple Interchange tile and compression metadata layout for a plane
+/// (matching `apple_get_ix_layout()` in C `plane.c`).
+fn compute_ix_layout(width: u32, height: u32, bpp: u32, plane: usize, is_yuv: bool) -> IxLayout {
+    let (tile_w, tile_h, meta_tile_bytes) = if is_yuv && plane == 0 {
+        (32u32, 32u32, 32u32)
+    } else {
+        (16u32, 16u32, 8u32)
+    };
+    let width_tiles = width.div_ceil(tile_w);
+    let height_tiles = height.div_ceil(tile_h);
+    let tile_bytes = (tile_w * tile_h * bpp).div_ceil(8);
+    let meta_offset = align_up(
+        width_tiles
+            .saturating_mul(height_tiles)
+            .saturating_mul(tile_bytes),
+        APPLE_GPU_CACHELINE,
+    );
+    let meta_tile_w = width.next_power_of_two().div_ceil(tile_w);
+    let meta_tile_h = height.next_power_of_two().div_ceil(tile_h);
+    let meta_size = align_up(
+        meta_tile_w
+            .saturating_mul(meta_tile_h)
+            .saturating_mul(meta_tile_bytes),
+        APPLE_GPU_CACHELINE,
+    );
+    IxLayout {
+        tile_w,
+        tile_h,
+        width_tiles,
+        height_tiles,
+        tile_bytes,
+        meta_tile_bytes,
+        meta_offset,
+        meta_size,
+    }
 }
 
 fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<FormatInfo> {
@@ -208,6 +285,7 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
             pel_w: 1,
             pel_h: 1,
             plane_cnt: 1,
+            plane_bpp: [32, 0],
             is_yuv: false,
             has_alpha: false,
         }),
@@ -216,6 +294,7 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
             pel_w: 1,
             pel_h: 1,
             plane_cnt: 1,
+            plane_bpp: [32, 0],
             is_yuv: false,
             has_alpha: true,
         }),
@@ -224,6 +303,7 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
             pel_w: 1,
             pel_h: 1,
             plane_cnt: 1,
+            plane_bpp: [32, 0],
             is_yuv: false,
             has_alpha: false,
         }),
@@ -232,6 +312,7 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
             pel_w: 1,
             pel_h: 1,
             plane_cnt: 1,
+            plane_bpp: [32, 0],
             is_yuv: false,
             has_alpha: true,
         }),
@@ -244,6 +325,7 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
                 pel_w: 1,
                 pel_h: 1,
                 plane_cnt: 1,
+                plane_bpp: [32, 0],
                 is_yuv: false,
                 has_alpha: drm_format == drm_fmt::ARGB2101010,
             })
@@ -257,6 +339,7 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
                 pel_w: 1,
                 pel_h: 1,
                 plane_cnt: 1,
+                plane_bpp: [64, 0],
                 is_yuv: false,
                 has_alpha: true,
             })
@@ -270,6 +353,7 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
                 pel_w: 1,
                 pel_h: 1,
                 plane_cnt: 2,
+                plane_bpp: [8, 16],
                 is_yuv: true,
                 has_alpha: false,
             })
@@ -283,6 +367,7 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
                 pel_w: 1,
                 pel_h: 1,
                 plane_cnt: 2,
+                plane_bpp: [16, 32],
                 is_yuv: true,
                 has_alpha: false,
             })
@@ -296,6 +381,7 @@ fn map_format(caps: &PlaneCaps, drm_format: u32, full_range: bool) -> Result<For
                 pel_w: 3,
                 pel_h: 1,
                 plane_cnt: 2,
+                plane_bpp: [10, 21],
                 is_yuv: true,
                 has_alpha: false,
             })
@@ -312,22 +398,42 @@ pub(crate) fn validate_planes(caps: &PlaneCaps, planes: &[PlaneFrameDesc]) -> Re
     let mut interchange_count: u8 = 0;
 
     for p in planes {
-        let _ = map_format(caps, p.drm_format, p.full_range)?;
+        let info = map_format(caps, p.drm_format, p.full_range)?;
         if p.dst.w < caps.min_plane_dim || p.dst.h < caps.min_plane_dim {
             return Err(EINVAL);
         }
         if p.src.w == 0 || p.src.h == 0 || p.pitches[0] == 0 {
             return Err(EINVAL);
         }
-        if p.modifier != DRM_FORMAT_MOD_LINEAR {
-            let vendor = (p.modifier >> 56) & 0xff;
-            if vendor != DRM_FORMAT_MOD_VENDOR_APPLE || !caps.supports_interchange {
-                return Err(EINVAL);
+        if p.blend_mode > DRM_MODE_BLEND_PIXEL_NONE {
+            return Err(EINVAL);
+        }
+        match p.modifier {
+            DRM_FORMAT_MOD_LINEAR | DRM_FORMAT_MOD_INVALID => {}
+            DRM_FORMAT_MOD_APPLE_INTERCHANGE => {
+                if !caps.supports_interchange {
+                    return Err(EINVAL);
+                }
+                interchange_count = interchange_count.saturating_add(1);
+                if interchange_count > caps.max_interchange_planes {
+                    return Err(EINVAL);
+                }
+                for idx in 0..(info.plane_cnt as usize).min(2) {
+                    let sub = if idx == 0 { 1 } else { 2 };
+                    let pw = (p.fb_width / sub).max(1);
+                    let ph = (p.fb_height / sub).max(1);
+                    let layout =
+                        compute_ix_layout(pw, ph, info.plane_bpp[idx], idx, info.is_yuv);
+                    let req_size = p.offsets[idx]
+                        .checked_add(layout.meta_offset)
+                        .and_then(|v| v.checked_add(layout.meta_size))
+                        .ok_or(EINVAL)?;
+                    if req_size > p.buf_size {
+                        return Err(EINVAL);
+                    }
+                }
             }
-            interchange_count = interchange_count.saturating_add(1);
-            if interchange_count > caps.max_interchange_planes {
-                return Err(EINVAL);
-            }
+            _ => return Err(EINVAL),
         }
     }
     Ok(())
@@ -348,16 +454,22 @@ pub(crate) fn build_surface(
     let mut wire: DcpSurfaceWire = unsafe { core::mem::zeroed() };
     // DCP lacks native XRGB8/XBGR8/XRGB2101010; premultiplied blending over
     // opaque black background is the standard bottommost-plane workaround.
+    // For alpha formats, map DRM pixel_blend_mode: PREMULTI/PIXEL_NONE -> 1, COVERAGE -> 0.
     let force_premul = matches!(
         desc.drm_format,
         drm_fmt::XRGB8888 | drm_fmt::XBGR8888 | drm_fmt::XRGB2101010
     );
-    wire.is_tiled = if desc.modifier != DRM_FORMAT_MOD_LINEAR { 1 } else { 0 };
+    let is_interchange = desc.modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+    wire.is_tiled = 0;
     wire.is_tearing_allowed = 0;
-    wire.is_premultiplied = if force_premul || (info.has_alpha && desc.premultiplied) {
+    wire.is_premultiplied = if force_premul || !info.has_alpha {
         1
     } else {
-        0
+        match desc.blend_mode {
+            DRM_MODE_BLEND_COVERAGE => 0,
+            DRM_MODE_BLEND_PREMULTI | DRM_MODE_BLEND_PIXEL_NONE => 1,
+            _ => 1,
+        }
     };
     wire.plane_cnt = info.plane_cnt;
     wire.plane_cnt2 = info.plane_cnt;
@@ -371,7 +483,15 @@ pub(crate) fn build_surface(
     } else {
         0
     };
-    wire.xfer_func = DcpXferFunc::Sdr as u8;
+    wire.xfer_func = if info.is_yuv {
+        match desc.ycbcr_encoding {
+            0 => DcpXferFunc::Bt601 as u8,
+            1 | 2 => DcpXferFunc::Bt1886 as u8,
+            _ => DcpXferFunc::Sdr as u8,
+        }
+    } else {
+        DcpXferFunc::Sdr as u8
+    };
     wire.colorspace = if info.is_yuv {
         match desc.ycbcr_encoding {
             0 => DcpColorspace::Bt601 as u8,
@@ -397,24 +517,51 @@ pub(crate) fn build_surface(
 
     let mut total_size = 0u32;
     let base_off = desc.offsets[0];
-    for idx in 0..(info.plane_cnt as usize).min(3) {
+    for idx in 0..(info.plane_cnt as usize).min(2) {
         let sub = if idx == 0 { 1 } else { 2 };
         let pw = (desc.fb_width / sub).max(1);
         let ph = (desc.fb_height / sub).max(1);
-        let stride = desc.pitches[idx];
         let rel_off = desc.offsets[idx].saturating_sub(base_off);
-        let plane_sz = stride.saturating_mul(ph);
         wire.planes[idx].width = pw;
         wire.planes[idx].height = ph;
         wire.planes[idx].base = rel_off;
         wire.planes[idx].offset = rel_off;
-        wire.planes[idx].tile_w = 1;
-        wire.planes[idx].tile_h = 1;
-        wire.planes[idx].stride = stride;
-        wire.planes[idx].size = plane_sz;
-        wire.planes[idx].tile_size = 1;
-        wire.planes[idx].address_fmt = if wire.is_tiled != 0 { 5 } else { 0 };
-        total_size = total_size.saturating_add(plane_sz);
+
+        if is_interchange {
+            let layout = compute_ix_layout(pw, ph, info.plane_bpp[idx], idx, info.is_yuv);
+            let row_stride = layout.width_tiles.saturating_mul(layout.tile_bytes);
+            let plane_sz = layout.meta_offset.saturating_add(layout.meta_size);
+            wire.planes[idx].tile_w = layout.tile_w as u8;
+            wire.planes[idx].tile_h = layout.tile_h as u8;
+            wire.planes[idx].stride = row_stride;
+            wire.planes[idx].size = plane_sz;
+            wire.planes[idx].tile_size = layout.tile_bytes as u16;
+            wire.planes[idx].address_fmt = DCP_ADDR_FMT_INTERCHANGE_TILED;
+
+            wire.compression_info[idx].tile_w = layout.tile_w;
+            wire.compression_info[idx].tile_h = layout.tile_h;
+            wire.compression_info[idx].data_offset = rel_off;
+            wire.compression_info[idx].metadata_offset = rel_off.saturating_add(layout.meta_offset);
+            wire.compression_info[idx].meta_bytes = layout.meta_tile_bytes;
+            wire.compression_info[idx].tiles_w = layout.width_tiles;
+            wire.compression_info[idx].tiles_h = layout.height_tiles;
+            wire.compression_info[idx].tile_bytes = layout.tile_bytes;
+            wire.compression_info[idx].row_stride = row_stride;
+            wire.compression_info[idx].compression_type = DCP_COMPRESSION_INTERCHANGE;
+            total_size = total_size.saturating_add(plane_sz);
+        } else {
+            let stride = desc.pitches[idx];
+            let plane_sz = stride.saturating_mul(ph);
+            let bw = info.pel_w;
+            let bh = info.pel_h;
+            wire.planes[idx].tile_w = bw;
+            wire.planes[idx].tile_h = bh;
+            wire.planes[idx].stride = stride;
+            wire.planes[idx].size = plane_sz;
+            wire.planes[idx].tile_size = (bw as u16) * (bh as u16);
+            wire.planes[idx].address_fmt = DCP_ADDR_FMT_LINEAR;
+            total_size = total_size.saturating_add(plane_sz);
+        }
     }
     wire.buf_size = if total_size > 0 { total_size } else { desc.buf_size };
 

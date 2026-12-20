@@ -208,8 +208,115 @@ struct CbHost<'a> {
     deferred_swap: Option<(u32, u64)>,
 }
 
+/// Pre-allocated swap request scratch buffer owned by [`IomfbCore::txn`] so
+/// atomic page flips never `kmalloc`/`kfree` on the hot path.
+enum SwapScratch {
+    M4(KBox<m4::wire::SwapSubmitReq>),
+    M5(KBox<m5::wire::SwapSubmitReq>),
+}
+
+impl SwapScratch {
+    fn new(abi: IomfbAbi) -> Result<Self> {
+        match abi {
+            IomfbAbi::V26_6M4 => {
+                let mut u = KBox::<m4::wire::SwapSubmitReq>::new_uninit(GFP_KERNEL)?;
+                // SAFETY: all fields in `m4::wire::SwapSubmitReq` are zero-safe wire primitives.
+                let b = unsafe {
+                    core::ptr::write_bytes(u.as_mut_ptr(), 0, 1);
+                    u.assume_init()
+                };
+                Ok(Self::M4(b))
+            }
+            IomfbAbi::V27_3M5 => {
+                let mut u = KBox::<m5::wire::SwapSubmitReq>::new_uninit(GFP_KERNEL)?;
+                // SAFETY: all fields in `m5::wire::SwapSubmitReq` are zero-safe wire primitives.
+                let b = unsafe {
+                    core::ptr::write_bytes(u.as_mut_ptr(), 0, 1);
+                    u.assume_init()
+                };
+                Ok(Self::M5(b))
+            }
+        }
+    }
+}
+
+/// Mutable view of the wire fields shared by M4 and M5 `SwapSubmitReq`.
+struct SwapCommonFields<'a> {
+    surf: &'a mut [SurfaceModern; SWAP_SURFACES],
+    surf_iova: &'a mut [Le64; SWAP_SURFACES],
+    surf_null: &'a mut [u8; SWAP_SURFACES],
+    surf2_null: &'a mut [u8; 6],
+    unk_u32_ptr_null: &'a mut u8,
+    unk_u32_out_null: &'a mut u8,
+    clear: &'a mut Le32,
+    swap_id: &'a mut Le32,
+    has_completion: &'a mut u8,
+    bg_color: &'a mut Le32,
+    surf_ids: &'a mut [Le32; SWAP_SURFACES],
+    src_rect: &'a mut [RectWire; SWAP_SURFACES],
+    dst_rect: &'a mut [RectWire; SWAP_SURFACES],
+    ts1: &'a mut Le64,
+    ts2: &'a mut Le64,
+    ts3: &'a mut Le64,
+    swap_enabled: &'a mut Le32,
+    swap_completed: &'a mut Le32,
+    presents_surface: &'a mut u8,
+}
+
+fn populate_swap_common(
+    out: SwapCommonFields<'_>,
+    sub: &SwapSubmission,
+    swap_id: u32,
+    disabled_mask: u32,
+    first_swap: bool,
+    use_timestamps: bool,
+) {
+    const IOMFB_SET_BACKGROUND: u32 = 1 << 31;
+
+    *out.swap_id = Le32::new(swap_id);
+    *out.has_completion = 1;
+    *out.surf2_null = [1; 6];
+    *out.unk_u32_ptr_null = 1;
+    *out.unk_u32_out_null = 1;
+
+    let mut swap_enabled = disabled_mask;
+    if first_swap {
+        *out.bg_color = Le32::new(0xFF00_0000);
+        swap_enabled |= IOMFB_SET_BACKGROUND | 0x7;
+    }
+    let mut any_surface = false;
+    for i in 0..SWAP_SURFACES {
+        if !sub.clear {
+            if let Some((surf, iova, src, dst)) = sub.surfaces[i] {
+                any_surface = true;
+                swap_enabled |= 1u32 << i;
+                out.surf[i] = surf;
+                out.surf_iova[i] = Le64::new(iova);
+                out.surf_null[i] = 0;
+                out.surf_ids[i] = Le32::new((i as u32) + 1);
+                out.src_rect[i] = rect_to_wire(src);
+                out.dst_rect[i] = rect_to_wire(dst);
+                continue;
+            }
+        }
+        out.surf_null[i] = 1;
+    }
+    if !any_surface || sub.clear {
+        swap_enabled |= IOMFB_SET_BACKGROUND | 0x7;
+        *out.bg_color = Le32::new(0xFF00_0000);
+        *out.clear = Le32::new(1);
+    } else if use_timestamps {
+        *out.ts1 = Le64::new(120);
+        *out.ts2 = Le64::new(120);
+        *out.ts3 = Le64::new(120);
+    }
+    *out.swap_enabled = Le32::new(swap_enabled);
+    *out.swap_completed = Le32::new(swap_enabled);
+    *out.presents_surface = u8::from(any_surface);
+}
+
 /// Proof that the caller holds [`IomfbCore::txn`].
-type TxnGuard<'a> = kernel::sync::MutexGuard<'a, ()>;
+type TxnGuard<'a> = kernel::sync::MutexGuard<'a, SwapScratch>;
 
 /// Thread-safe Rust IOMFB protocol core owned by one [`DcpEngine`].
 #[pin_data(PinnedDrop)]
@@ -222,10 +329,11 @@ pub(crate) struct IomfbCore {
     last_swap_id: AtomicU32,
     last_hw_ts: AtomicU64,
     /// Serializes whole outbound transactions (a modeset, a power change, a
-    /// `swap_start` + `swap_submit` pair, the retirement notification).
+    /// `swap_start` + `swap_submit` pair, the retirement notification) and
+    /// owns the pre-allocated swap scratch buffer.
     /// Taken before `state`; never taken on the RTKit receive path.
     #[pin]
-    txn: Mutex<()>,
+    txn: Mutex<SwapScratch>,
     #[pin]
     state: Mutex<KBox<IomfbState>>,
     #[pin]
@@ -241,6 +349,7 @@ impl IomfbCore {
         disp_regs: &[Option<PhysRange>],
     ) -> Result<Arc<Self>> {
         let st = IomfbState::new_boxed(disp_regs)?;
+        let scratch = SwapScratch::new(cfg.iomfb_abi)?;
 
         Arc::pin_init(
             try_pin_init!(Self {
@@ -251,7 +360,7 @@ impl IomfbCore {
                 connected_flag: AtomicBool::new(false),
                 last_swap_id: AtomicU32::new(0),
                 last_hw_ts: AtomicU64::new(0),
-                txn <- kernel::new_mutex!((), "dcp_iomfb_txn"),
+                txn <- kernel::new_mutex!(scratch, "dcp_iomfb_txn"),
                 state <- kernel::new_mutex!(st, "dcp_iomfb"),
                 ack_wq <- kernel::new_condvar!("dcp_iomfb_wq"),
             }),
@@ -678,6 +787,11 @@ impl IomfbCore {
         oob: bool,
         req: &M::Req,
     ) -> Result<M::Resp> {
+        self.call_txn_held::<M>(oob, req)
+    }
+
+    /// Inner synchronous RPC helper; caller must hold `self.txn`.
+    fn call_txn_held<M: IomfbMethod>(&self, oob: bool, req: &M::Req) -> Result<M::Resp> {
         let resp_len = core::mem::size_of::<M::Resp>();
         if resp_len > MAX_RESP_LEN {
             return Err(EMSGSIZE);
@@ -884,19 +998,19 @@ impl IomfbCore {
     /// transaction, returning its `swap_id`. Firmware reports completion of
     /// that `swap_id` through [`IomfbHostOps::on_swap_complete`].
     pub(crate) fn submit_swap(&self, sub: &SwapSubmission) -> Result<u32> {
-        let txn = self.txn.lock();
-        self.submit_swap_locked(&txn, sub)
+        let mut txn = self.txn.lock();
+        self.submit_swap_locked(&mut txn, sub)
     }
 
-    fn submit_swap_locked(&self, txn: &TxnGuard<'_>, sub: &SwapSubmission) -> Result<u32> {
+    fn submit_swap_locked(&self, txn: &mut TxnGuard<'_>, sub: &SwapSubmission) -> Result<u32> {
         let start_req = SwapStartReqV26::default();
         let (swap_id, start_ret) = match self.cfg.iomfb_abi {
             IomfbAbi::V26_6M4 => {
-                let resp = self.call::<m4::methods::SwapStart>(txn, false, &start_req)?;
+                let resp = self.call_txn_held::<m4::methods::SwapStart>(false, &start_req)?;
                 (resp.swap_id.get(), resp.ret.get())
             }
             IomfbAbi::V27_3M5 => {
-                let resp = self.call::<m5::methods::SwapStart>(txn, false, &start_req)?;
+                let resp = self.call_txn_held::<m5::methods::SwapStart>(false, &start_req)?;
                 (resp.swap_id.get(), resp.ret.get())
             }
         };
@@ -923,112 +1037,81 @@ impl IomfbCore {
             (!st.surfaces_cleared, st.active_surface_mask, vrr, lim_chg)
         };
         let disabled_mask = prev_surface_mask & !new_surface_mask;
-        const IOMFB_SET_BACKGROUND: u32 = 1 << 31;
 
-        let submit_ret = match self.cfg.iomfb_abi {
-            IomfbAbi::V26_6M4 => {
-                // Heap-allocate the 0x1bd8-byte SwapSubmitReq to avoid kernel stack overflow.
-                let mut req_uninit = KBox::<m4::wire::SwapSubmitReq>::new_uninit(GFP_KERNEL)?;
-                // SAFETY: all fields in `SwapSubmitReq` are zero-safe wire primitives.
-                let mut req = unsafe {
-                    core::ptr::write_bytes(req_uninit.as_mut_ptr(), 0, 1);
-                    req_uninit.assume_init()
-                };
-                req.swap.swap_id = Le32::new(swap_id);
-                req.swap.has_completion = 1;
-                req.surf2_null = [1; 6];
-                req.unk_u32_ptr_null = 1;
-                req.unk_u32_out_null = 1;
-
-                let mut swap_enabled = disabled_mask;
-                if first_swap {
-                    req.swap.bg_color = Le32::new(0xFF00_0000);
-                    swap_enabled |= IOMFB_SET_BACKGROUND | 0x7;
-                }
-                let mut any_surface = false;
-                for i in 0..SWAP_SURFACES {
-                    if !sub.clear {
-                        if let Some((surf, iova, src, dst)) = sub.surfaces[i] {
-                            any_surface = true;
-                            swap_enabled |= 1u32 << i;
-                            req.surf[i] = surf;
-                            req.surf_iova[i] = Le64::new(iova);
-                            req.surf_null[i] = 0;
-                            req.swap.surf_ids[i] = Le32::new((i as u32) + 1);
-                            req.swap.src_rect[i] = rect_to_wire(src);
-                            req.swap.dst_rect[i] = rect_to_wire(dst);
-                            continue;
-                        }
-                    }
-                    req.surf_null[i] = 1;
-                }
-                if !any_surface || sub.clear {
-                    swap_enabled |= IOMFB_SET_BACKGROUND | 0x7;
-                    req.swap.bg_color = Le32::new(0xFF00_0000);
-                    req.clear = Le32::new(1);
-                } else if use_timestamps {
-                    req.swap.ts1 = Le64::new(120);
-                    req.swap.ts2 = Le64::new(120);
-                    req.swap.ts3 = Le64::new(120);
-                }
-                req.swap.swap_enabled = Le32::new(swap_enabled);
-                req.swap.swap_completed = Le32::new(swap_enabled);
-                req.swap.presents_surface = if any_surface { 1 } else { 0 };
+        let submit_ret = match &mut **txn {
+            SwapScratch::M4(req_box) => {
+                let req = &mut **req_box;
+                // SAFETY: all fields in `m4::wire::SwapSubmitReq` are zero-safe wire primitives.
+                unsafe { core::ptr::write_bytes(req as *mut m4::wire::SwapSubmitReq, 0, 1) };
+                populate_swap_common(
+                    SwapCommonFields {
+                        surf: &mut req.surf,
+                        surf_iova: &mut req.surf_iova,
+                        surf_null: &mut req.surf_null,
+                        surf2_null: &mut req.surf2_null,
+                        unk_u32_ptr_null: &mut req.unk_u32_ptr_null,
+                        unk_u32_out_null: &mut req.unk_u32_out_null,
+                        clear: &mut req.clear,
+                        swap_id: &mut req.swap.swap_id,
+                        has_completion: &mut req.swap.has_completion,
+                        bg_color: &mut req.swap.bg_color,
+                        surf_ids: &mut req.swap.surf_ids,
+                        src_rect: &mut req.swap.src_rect,
+                        dst_rect: &mut req.swap.dst_rect,
+                        ts1: &mut req.swap.ts1,
+                        ts2: &mut req.swap.ts2,
+                        ts3: &mut req.swap.ts3,
+                        swap_enabled: &mut req.swap.swap_enabled,
+                        swap_completed: &mut req.swap.swap_completed,
+                        presents_surface: &mut req.swap.presents_surface,
+                    },
+                    sub,
+                    swap_id,
+                    disabled_mask,
+                    first_swap,
+                    use_timestamps,
+                );
                 if let Some(nits) = sub.brightness_nits {
                     if self.cfg.backlight_model == BacklightModel::Binary64Nits {
                         req.swap.set_brightness(nits);
                     }
                 }
-                self.call::<m4::methods::SwapSubmit>(txn, false, &req)?.ret.get()
+                self.call_txn_held::<m4::methods::SwapSubmit>(false, req)?
+                    .ret
+                    .get()
             }
-            IomfbAbi::V27_3M5 => {
-                // Heap-allocate the 0x1e80-byte SwapSubmitReq to avoid kernel stack overflow.
-                let mut req_uninit = KBox::<m5::wire::SwapSubmitReq>::new_uninit(GFP_KERNEL)?;
-                // SAFETY: all fields in M5 `SwapSubmitReq` are zero-safe wire primitives.
-                let mut req = unsafe {
-                    core::ptr::write_bytes(req_uninit.as_mut_ptr(), 0, 1);
-                    req_uninit.assume_init()
-                };
-                req.swap.swap_id = Le32::new(swap_id);
-                req.swap.has_completion = 1;
-                req.surf2_null = [1; 6];
-                req.unk_u32_ptr_null = 1;
-                req.unk_u32_out_null = 1;
-
-                let mut swap_enabled = disabled_mask;
-                if first_swap {
-                    req.swap.bg_color = Le32::new(0xFF00_0000);
-                    swap_enabled |= IOMFB_SET_BACKGROUND | 0x7;
-                }
-                let mut any_surface = false;
-                for i in 0..SWAP_SURFACES {
-                    if !sub.clear {
-                        if let Some((surf, iova, src, dst)) = sub.surfaces[i] {
-                            any_surface = true;
-                            swap_enabled |= 1u32 << i;
-                            req.surf[i] = surf;
-                            req.surf_iova[i] = Le64::new(iova);
-                            req.surf_null[i] = 0;
-                            req.swap.surf_ids[i] = Le32::new((i as u32) + 1);
-                            req.swap.src_rect[i] = rect_to_wire(src);
-                            req.swap.dst_rect[i] = rect_to_wire(dst);
-                            continue;
-                        }
-                    }
-                    req.surf_null[i] = 1;
-                }
-                if !any_surface || sub.clear {
-                    swap_enabled |= IOMFB_SET_BACKGROUND | 0x7;
-                    req.swap.bg_color = Le32::new(0xFF00_0000);
-                    req.clear = Le32::new(1);
-                } else if use_timestamps {
-                    req.swap.ts1 = Le64::new(120);
-                    req.swap.ts2 = Le64::new(120);
-                    req.swap.ts3 = Le64::new(120);
-                }
-                req.swap.swap_enabled = Le32::new(swap_enabled);
-                req.swap.swap_completed = Le32::new(swap_enabled);
-                req.swap.presents_surface = if any_surface { 1 } else { 0 };
+            SwapScratch::M5(req_box) => {
+                let req = &mut **req_box;
+                // SAFETY: all fields in `m5::wire::SwapSubmitReq` are zero-safe wire primitives.
+                unsafe { core::ptr::write_bytes(req as *mut m5::wire::SwapSubmitReq, 0, 1) };
+                populate_swap_common(
+                    SwapCommonFields {
+                        surf: &mut req.surf,
+                        surf_iova: &mut req.surf_iova,
+                        surf_null: &mut req.surf_null,
+                        surf2_null: &mut req.surf2_null,
+                        unk_u32_ptr_null: &mut req.unk_u32_ptr_null,
+                        unk_u32_out_null: &mut req.unk_u32_out_null,
+                        clear: &mut req.clear,
+                        swap_id: &mut req.swap.swap_id,
+                        has_completion: &mut req.swap.has_completion,
+                        bg_color: &mut req.swap.bg_color,
+                        surf_ids: &mut req.swap.surf_ids,
+                        src_rect: &mut req.swap.src_rect,
+                        dst_rect: &mut req.swap.dst_rect,
+                        ts1: &mut req.swap.ts1,
+                        ts2: &mut req.swap.ts2,
+                        ts3: &mut req.swap.ts3,
+                        swap_enabled: &mut req.swap.swap_enabled,
+                        swap_completed: &mut req.swap.swap_completed,
+                        presents_surface: &mut req.swap.presents_surface,
+                    },
+                    sub,
+                    swap_id,
+                    disabled_mask,
+                    first_swap,
+                    use_timestamps,
+                );
                 if let Some(nits) = sub.brightness_nits {
                     match self.cfg.backlight_model {
                         BacklightModel::LinearNitsWithPlanes | BacklightModel::OledPanel => {
@@ -1038,7 +1121,9 @@ impl IomfbCore {
                         _ => {}
                     }
                 }
-                self.call::<m5::methods::SwapSubmit>(txn, false, &req)?.ret.get()
+                self.call_txn_held::<m5::methods::SwapSubmit>(false, req)?
+                    .ret
+                    .get()
             }
         };
         if submit_ret != 0 {
@@ -1059,12 +1144,12 @@ impl IomfbCore {
     /// Clears the scanout surfaces, aborts queued swaps and powers the display
     /// pipe off, as one transaction.
     pub(crate) fn blank(&self) {
-        let txn = self.txn.lock();
+        let mut txn = self.txn.lock();
         if self.state.lock().power_state == 0 {
             return;
         }
         let _ = self.submit_swap_locked(
-            &txn,
+            &mut txn,
             &SwapSubmission {
                 clear: true,
                 ..Default::default()

@@ -412,6 +412,34 @@ impl DcpEngine {
         )
     }
 
+    /// Reads the live hardware `PMGR-DISP-SHARED` registers `(0xc028, 0x4000, 0x9c14, 0xc020, 0xc024)`.
+    pub(crate) fn shared_pmgr_regs(&self) -> Option<(u32, u32, u32, u32, u32)> {
+        if !self.pm.has_shared_pmgr {
+            return None;
+        }
+        let mut c028 = 0u32;
+        let mut r4000 = 0u32;
+        let mut r9c14 = 0u32;
+        let mut c020 = 0u32;
+        let mut c024 = 0u32;
+        // SAFETY: `self.pm` holds a valid syscon regmap when `has_shared_pmgr` is true.
+        let ret = unsafe {
+            shim::appledrm_subsys_shared_pmgr_read(
+                &self.pm,
+                &mut c028,
+                &mut r4000,
+                &mut r9c14,
+                &mut c020,
+                &mut c024,
+            )
+        };
+        if ret < 0 {
+            None
+        } else {
+            Some((c028, r4000, r9c14, c020, c024))
+        }
+    }
+
     /// Fetches the connected sink's raw EDID blob via `dcpav-service-epic`.
     pub(crate) fn copy_edid(&self) -> Result<KVec<u8>> {
         if !self.dpavserv.is_ready() {
@@ -800,12 +828,7 @@ impl DcpEngine {
         self.pmp_report(false)?;
         // The boot state may carry this engine's shared bits without Linux
         // having set them, so clear them unconditionally.
-        // SAFETY: `self.pm` holds a valid syscon regmap when `has_shared_pmgr` is true.
-        let ret = unsafe { shim::appledrm_subsys_shared_pmgr_set(&self.pm, false) };
-        if ret < 0 {
-            return Err(Error::from_errno(ret));
-        }
-        self.shared_pmgr_held.store(false, Ordering::Release);
+        self.shared_pmgr_write(false)?;
         self.power_cpu(false)?;
         self.dev_rpm_power(false)?;
         self.power_fe(false)
@@ -931,6 +954,13 @@ impl DcpEngine {
 
     fn shared_pmgr(&self, active: bool) -> Result<()> {
         if !self.pm.has_shared_pmgr || active == self.shared_pmgr_held.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.shared_pmgr_write(active)
+    }
+
+    fn shared_pmgr_write(&self, active: bool) -> Result<()> {
+        if !self.pm.has_shared_pmgr {
             return Ok(());
         }
         // SAFETY: `self.pm` holds a valid syscon regmap when `has_shared_pmgr` is true.

@@ -1216,6 +1216,15 @@ fn format_debug_status(w: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         st.ports.len(),
         st.pending_hpd.len()
     )?;
+    if let Some((c028, r4000, r9c14, c020, c024)) =
+        st.engines.iter().find_map(|e| e.shared_pmgr_regs())
+    {
+        writeln!(
+            w,
+            "shared_pmgr: c028={:#x} 4000={:#x} 9c14={:#x} c020={:#x} c024={:#x}",
+            c028, r4000, r9c14, c020, c024
+        )?;
+    }
     for e in st.engines.iter() {
         let (fe, cpu, pmp, sh, dart_off) = e.pm_summary();
         let routed_port = xbar.and_then(|x| x.port_for_engine(e.id));

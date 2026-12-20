@@ -144,6 +144,14 @@ extern "C" {
     pub(crate) fn appledrm_subsys_pm_power(pd_dev: *mut c_void, on: bool) -> c_int;
     pub(crate) fn appledrm_subsys_pmp_set(pmp_dev: *mut c_void, active: bool) -> c_int;
     pub(crate) fn appledrm_subsys_shared_pmgr_set(pm: *const PmHandles, active: bool) -> c_int;
+    pub(crate) fn appledrm_subsys_shared_pmgr_read(
+        pm: *const PmHandles,
+        c028_out: *mut u32,
+        r4000_out: *mut u32,
+        r9c14_out: *mut u32,
+        c020_out: *mut u32,
+        c024_out: *mut u32,
+    ) -> c_int;
     pub(crate) fn appledrm_subsys_dart_retained_streams(
         dcp_dev: *mut c_void,
         piodma_dev: *mut c_void,

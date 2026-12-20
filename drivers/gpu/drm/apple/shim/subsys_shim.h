@@ -45,6 +45,10 @@ int appledrm_subsys_pm_attach(struct device *dev, struct device *piodma_dev,
 int appledrm_subsys_pm_power(struct device *pd_dev, bool on);
 int appledrm_subsys_pmp_set(struct device *pmp_dev, bool active);
 int appledrm_subsys_shared_pmgr_set(const struct appledrm_pm_handles *pm, bool active);
+int appledrm_subsys_shared_pmgr_read(const struct appledrm_pm_handles *pm,
+				     u32 *c028_out, u32 *r4000_out,
+				     u32 *r9c14_out, u32 *c020_out,
+				     u32 *c024_out);
 int appledrm_subsys_dart_retained_streams(struct device *dcp_dev, struct device *piodma_dev,
 					  bool enable);
 int appledrm_subsys_dev_rpm_power(struct device *dev, bool on);

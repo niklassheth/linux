@@ -681,6 +681,7 @@ int appledrm_subsys_dart_retained_streams(struct device *dcp_dev,
 					  struct device *piodma_dev,
 					  bool enable)
 {
+#if IS_REACHABLE(CONFIG_APPLE_DART)
 	int ret;
 
 	if (dcp_dev) {
@@ -693,6 +694,7 @@ int appledrm_subsys_dart_retained_streams(struct device *dcp_dev,
 		if (ret && ret != -ENODEV && ret != -EOPNOTSUPP)
 			return ret;
 	}
+#endif
 	return 0;
 }
 
@@ -839,11 +841,14 @@ void appledrm_subsys_fw_clock_snapshot(u64 *ktime_ns_out, u64 *fw_ticks_out)
 		*fw_ticks_out = ticks;
 }
 
-struct phy *appledrm_subsys_phy_get(struct device *dev, const char *name)
+int appledrm_subsys_phy_get_optional(struct device *dev, const char *name, struct phy **out)
 {
 	struct phy *phy = devm_phy_optional_get(dev, name);
 
-	return IS_ERR(phy) ? NULL : phy;
+	if (IS_ERR(phy))
+		return PTR_ERR(phy);
+	*out = phy;
+	return 0;
 }
 
 int appledrm_subsys_phy_get_required(struct device *dev, const char *name, struct phy **out)
@@ -915,11 +920,22 @@ int appledrm_subsys_phy_dp_caps(struct phy *phy, u32 *max_rate_mbps, u32 *max_la
 	return 0;
 }
 
-struct mux_control *appledrm_subsys_mux_get(struct device *dev, const char *name)
+int appledrm_subsys_mux_get_optional(struct device *dev, const char *name,
+				     struct mux_control **out)
 {
 	struct mux_control *mux = devm_mux_control_get(dev, name);
 
-	return IS_ERR(mux) ? NULL : mux;
+	if (IS_ERR(mux)) {
+		int err = PTR_ERR(mux);
+
+		if (err == -ENOENT || err == -ENODEV) {
+			*out = NULL;
+			return 0;
+		}
+		return err;
+	}
+	*out = mux;
+	return 0;
 }
 
 int appledrm_subsys_mux_get_required(struct device *dev, const char *name,
@@ -937,7 +953,7 @@ int appledrm_subsys_mux_select(struct mux_control *mux, u32 state)
 {
 	if (!mux)
 		return 0;
-	return mux_control_select(mux, state);
+	return mux_control_try_select(mux, state);
 }
 
 void appledrm_subsys_mux_deselect(struct mux_control *mux)
@@ -946,13 +962,16 @@ void appledrm_subsys_mux_deselect(struct mux_control *mux)
 		mux_control_deselect(mux);
 }
 
-struct gpio_desc *appledrm_subsys_gpio_get(struct device *dev, const char *con_id, bool output,
-					   bool init_high)
+int appledrm_subsys_gpio_get_optional(struct device *dev, const char *con_id, bool output,
+				      bool init_high, struct gpio_desc **out)
 {
 	enum gpiod_flags flags = output ? (init_high ? GPIOD_OUT_HIGH : GPIOD_OUT_LOW) : GPIOD_IN;
 	struct gpio_desc *desc = devm_gpiod_get_optional(dev, con_id, flags);
 
-	return IS_ERR(desc) ? NULL : desc;
+	if (IS_ERR(desc))
+		return PTR_ERR(desc);
+	*out = desc;
+	return 0;
 }
 
 int appledrm_subsys_gpio_get_val(struct gpio_desc *desc)

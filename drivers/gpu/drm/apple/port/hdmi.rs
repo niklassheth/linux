@@ -58,35 +58,80 @@ impl FixedHdmiPort {
         dev_raw: *mut c_void,
         dptx_target: (u8, u8),
     ) -> Result<Arc<Self>> {
+        let mut dptx_phy: *mut c_void = core::ptr::null_mut();
         // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
-        let (phy, standalone_dptx_phy, xbar_mux, hpd_gpio, pwren_gpio, dp2hdmi_gpio) = unsafe {
-            let dptx_phy = shim::appledrm_subsys_phy_get(dev_raw, c"dptx".as_char_ptr());
-            let (p, standalone) = if !dptx_phy.is_null() {
-                (dptx_phy, true)
-            } else {
-                (
-                    shim::appledrm_subsys_phy_get(dev_raw, c"dp-phy".as_char_ptr()),
-                    false,
+        let ret = unsafe {
+            shim::appledrm_subsys_phy_get_optional(dev_raw, c"dptx".as_char_ptr(), &mut dptx_phy)
+        };
+        if ret < 0 {
+            return Err(Error::from_errno(ret));
+        }
+        let (phy, standalone_dptx_phy) = if !dptx_phy.is_null() {
+            (dptx_phy, true)
+        } else {
+            let mut dp_phy: *mut c_void = core::ptr::null_mut();
+            // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
+            let ret = unsafe {
+                shim::appledrm_subsys_phy_get_optional(
+                    dev_raw,
+                    c"dp-phy".as_char_ptr(),
+                    &mut dp_phy,
                 )
             };
-            let mut m = shim::appledrm_subsys_mux_get(dev_raw, c"dp-xbar".as_char_ptr());
-            if m.is_null() {
-                m = shim::appledrm_subsys_mux_get(dev_raw, c"dpxbar".as_char_ptr());
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
             }
-            (
-                p,
-                standalone,
-                m,
-                shim::appledrm_subsys_gpio_get(dev_raw, c"hpd".as_char_ptr(), false, false),
-                shim::appledrm_subsys_gpio_get(dev_raw, c"pwren".as_char_ptr(), true, true),
-                shim::appledrm_subsys_gpio_get(
-                    dev_raw,
-                    c"dp2hdmi-pwren".as_char_ptr(),
-                    true,
-                    true,
-                ),
+            (dp_phy, false)
+        };
+
+        let mut xbar_mux: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
+        let ret = unsafe {
+            shim::appledrm_subsys_mux_get_optional(
+                dev_raw,
+                c"dp-xbar".as_char_ptr(),
+                &mut xbar_mux,
             )
         };
+        if ret < 0 {
+            return Err(Error::from_errno(ret));
+        }
+        if xbar_mux.is_null() {
+            // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
+            let ret = unsafe {
+                shim::appledrm_subsys_mux_get_optional(
+                    dev_raw,
+                    c"dpxbar".as_char_ptr(),
+                    &mut xbar_mux,
+                )
+            };
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
+            }
+        }
+
+        let mut hpd_gpio: *mut c_void = core::ptr::null_mut();
+        let mut pwren_gpio: *mut c_void = core::ptr::null_mut();
+        let mut dp2hdmi_gpio: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
+        for (name, output, init_high, slot) in [
+            (c"hpd", false, false, &mut hpd_gpio),
+            (c"pwren", true, true, &mut pwren_gpio),
+            (c"dp2hdmi-pwren", true, true, &mut dp2hdmi_gpio),
+        ] {
+            let ret = unsafe {
+                shim::appledrm_subsys_gpio_get_optional(
+                    dev_raw,
+                    name.as_char_ptr(),
+                    output,
+                    init_high,
+                    slot,
+                )
+            };
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
+            }
+        }
 
         let hpd_initial = if !hpd_gpio.is_null() {
             // SAFETY: valid devm-managed GPIO descriptor.
@@ -114,11 +159,12 @@ impl FixedHdmiPort {
                 )
             };
             if ret < 0 {
-                pr_warn!(
+                pr_err!(
                     "appledrm: HDMI port {} failed to request HPD IRQ: {}\n",
                     id.0,
                     ret
                 );
+                return Err(Error::from_errno(ret));
             }
         }
 

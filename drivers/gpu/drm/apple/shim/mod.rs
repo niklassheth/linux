@@ -184,7 +184,11 @@ extern "C" {
         fw_ticks_out: *mut u64,
     );
 
-    pub(crate) fn appledrm_subsys_phy_get(dev: *mut c_void, name: *const c_char) -> *mut c_void;
+    pub(crate) fn appledrm_subsys_phy_get_optional(
+        dev: *mut c_void,
+        name: *const c_char,
+        out: *mut *mut c_void,
+    ) -> c_int;
     pub(crate) fn appledrm_subsys_phy_get_required(
         dev: *mut c_void,
         name: *const c_char,
@@ -205,7 +209,11 @@ extern "C" {
         max_lanes: *mut u32,
     ) -> c_int;
 
-    pub(crate) fn appledrm_subsys_mux_get(dev: *mut c_void, name: *const c_char) -> *mut c_void;
+    pub(crate) fn appledrm_subsys_mux_get_optional(
+        dev: *mut c_void,
+        name: *const c_char,
+        out: *mut *mut c_void,
+    ) -> c_int;
     pub(crate) fn appledrm_subsys_mux_get_required(
         dev: *mut c_void,
         name: *const c_char,
@@ -214,12 +222,13 @@ extern "C" {
     pub(crate) fn appledrm_subsys_mux_select(mux: *mut c_void, state: u32) -> c_int;
     pub(crate) fn appledrm_subsys_mux_deselect(mux: *mut c_void);
 
-    pub(crate) fn appledrm_subsys_gpio_get(
+    pub(crate) fn appledrm_subsys_gpio_get_optional(
         dev: *mut c_void,
         con_id: *const c_char,
         output: bool,
         init_high: bool,
-    ) -> *mut c_void;
+        out: *mut *mut c_void,
+    ) -> c_int;
     pub(crate) fn appledrm_subsys_gpio_get_val(desc: *mut c_void) -> c_int;
     pub(crate) fn appledrm_subsys_gpio_set_val(desc: *mut c_void, high: bool);
     pub(crate) fn appledrm_subsys_gpio_request_irq(

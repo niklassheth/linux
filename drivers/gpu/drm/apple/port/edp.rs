@@ -118,19 +118,29 @@ impl EdpPanelPort {
             height_mm
         };
 
-        let phy = if !dev_raw.is_null() {
+        let mut phy: *mut c_void = core::ptr::null_mut();
+        if !dev_raw.is_null() {
             // SAFETY: optional `dptx` or `dp-phy` handle owned by devm on `dev_raw`.
-            unsafe {
-                let p = shim::appledrm_subsys_phy_get(dev_raw, c"dptx".as_char_ptr());
-                if !p.is_null() {
-                    p
-                } else {
-                    shim::appledrm_subsys_phy_get(dev_raw, c"dp-phy".as_char_ptr())
+            let ret = unsafe {
+                shim::appledrm_subsys_phy_get_optional(dev_raw, c"dptx".as_char_ptr(), &mut phy)
+            };
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
+            }
+            if phy.is_null() {
+                // SAFETY: optional `dp-phy` fallback handle owned by devm on `dev_raw`.
+                let ret = unsafe {
+                    shim::appledrm_subsys_phy_get_optional(
+                        dev_raw,
+                        c"dp-phy".as_char_ptr(),
+                        &mut phy,
+                    )
+                };
+                if ret < 0 {
+                    return Err(Error::from_errno(ret));
                 }
             }
-        } else {
-            core::ptr::null_mut()
-        };
+        }
 
         pr_info!(
             "appledrm: eDP panel port {}: size={}x{}mm notch={}px max_nits={} phy={}\n",

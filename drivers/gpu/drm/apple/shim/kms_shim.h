@@ -66,10 +66,11 @@ extern int appledrm_rs_connector_get_modes(u32 port_id,
 					   struct appledrm_kms_mode_desc *out_modes,
 					   u32 max_modes);
 extern int appledrm_rs_crtc_atomic_check(u32 crtc_idx, u32 port_id,
+					 const struct appledrm_kms_mode_desc *mode,
 					 const struct appledrm_kms_plane_desc *planes,
 					 u32 nr_planes);
-extern void appledrm_rs_crtc_enable(u32 crtc_idx, u32 port_id,
-				    u32 hdisplay, u32 vdisplay, u32 vrefresh_hz);
+extern int appledrm_rs_crtc_enable(u32 crtc_idx, u32 port_id,
+				   const struct appledrm_kms_mode_desc *mode);
 extern void appledrm_rs_crtc_disable(u32 crtc_idx, u32 port_id);
 /* Returns the id of the submitted swap, or a negative errno if none was submitted. */
 extern s64 appledrm_rs_crtc_flush(u32 crtc_idx, u32 port_id,

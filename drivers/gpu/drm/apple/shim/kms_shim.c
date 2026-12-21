@@ -51,6 +51,7 @@
 #include <drm/drm_modes.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_plane_helper.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 
@@ -545,11 +546,28 @@ static void appledrm_crtc_drain_pending_event(struct appledrm_crtc *ac)
 
 /* ---- CRTC helpers ---- */
 
+static void fill_mode_desc(const struct drm_display_mode *m,
+			   struct appledrm_kms_mode_desc *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->clock_khz = m->clock;
+	out->hdisplay = m->hdisplay;
+	out->hsync_start = m->hsync_start;
+	out->hsync_end = m->hsync_end;
+	out->htotal = m->htotal;
+	out->vdisplay = m->vdisplay;
+	out->vsync_start = m->vsync_start;
+	out->vsync_end = m->vsync_end;
+	out->vtotal = m->vtotal;
+}
+
 static int appledrm_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct appledrm_crtc *ac = to_apple_crtc(crtc);
 	struct drm_crtc_state *new_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct appledrm_kms_plane_desc planes[APPLEDRM_MAX_PLANES];
+	struct appledrm_kms_mode_desc mode_desc;
+	const struct appledrm_kms_mode_desc *mode_ptr = NULL;
 	u32 nr_planes;
 	u32 port_id;
 
@@ -560,22 +578,35 @@ static int appledrm_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_c
 	if (port_id == U32_MAX)
 		port_id = ac->active_port_id;
 
+	if (new_state->mode_changed || new_state->active_changed) {
+		fill_mode_desc(&new_state->adjusted_mode, &mode_desc);
+		mode_ptr = &mode_desc;
+	}
+
 	nr_planes = collect_planes(crtc, state, planes);
-	return appledrm_rs_crtc_atomic_check(ac->idx, port_id, planes, nr_planes);
+	return appledrm_rs_crtc_atomic_check(ac->idx, port_id, mode_ptr, planes, nr_planes);
 }
 
 static void appledrm_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct appledrm_crtc *ac = to_apple_crtc(crtc);
+	struct appledrm_kms_handle *kms =
+		container_of(crtc->dev, struct appledrm_kms_handle, drm);
 	struct drm_crtc_state *cstate = crtc->state;
-	const struct drm_display_mode *m = &cstate->adjusted_mode;
+	struct appledrm_kms_mode_desc mode_desc;
 	u32 port_id = find_port_for_crtc_state(state, crtc);
-	u32 vrefresh = drm_mode_vrefresh(m) ? drm_mode_vrefresh(m) : 60;
+	int ret;
 
 	if (port_id != U32_MAX)
 		ac->active_port_id = port_id;
 
-	appledrm_rs_crtc_enable(ac->idx, ac->active_port_id, m->hdisplay, m->vdisplay, vrefresh);
+	fill_mode_desc(&cstate->adjusted_mode, &mode_desc);
+	ret = appledrm_rs_crtc_enable(ac->idx, ac->active_port_id, &mode_desc);
+	if (ret < 0) {
+		drm_err(crtc->dev, "crtc %u port %u enable failed: %d\n",
+			ac->idx, ac->active_port_id, ret);
+		appledrm_kms_set_link_status_bad(kms, ac->active_port_id);
+	}
 	appledrm_vblank_reset(ac);
 	drm_crtc_vblank_on(crtc);
 }

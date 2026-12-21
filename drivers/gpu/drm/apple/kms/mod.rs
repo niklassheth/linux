@@ -18,6 +18,7 @@ use kernel::prelude::*;
 use crate::coordinator;
 use crate::engine::iomfb::SwapSubmission;
 use crate::hw::wire_common::SWAP_SURFACES;
+use crate::engine::os_parser::ParsedTimingMode;
 use crate::iface::{ModeSelection, Rect};
 use crate::kms::color::{build_ctm_matrix_req, select_color_mode};
 use crate::kms::plane::{build_surface, validate_planes, PlaneFrameDesc};
@@ -120,6 +121,79 @@ unsafe extern "C" fn appledrm_rs_connector_get_edid(
     edid.len() as c_int
 }
 
+fn timing_mode_to_kms_desc(m: &ParsedTimingMode, notch: u32) -> KmsModeDesc {
+    let eff_notch = if notch > 0 && m.v.active > notch {
+        notch
+    } else {
+        0
+    };
+    let v_active = m.v.active.saturating_sub(eff_notch);
+    let hsync_start = m.h.active.saturating_add(m.h.front_porch);
+    let hsync_end = hsync_start.saturating_add(m.h.sync_width);
+    let vsync_start = v_active.saturating_add(m.v.front_porch);
+    let vsync_end = vsync_start
+        .saturating_add(m.v.sync_width)
+        .saturating_add(eff_notch);
+    KmsModeDesc {
+        clock_khz: m.clock_khz(),
+        hdisplay: m.h.active as u16,
+        hsync_start: hsync_start as u16,
+        hsync_end: hsync_end as u16,
+        htotal: m.h.total.max(hsync_end) as u16,
+        vdisplay: v_active as u16,
+        vsync_start: vsync_start as u16,
+        vsync_end: vsync_end as u16,
+        vtotal: m.v.total.max(vsync_end) as u16,
+        timing_mode_id: m.id,
+        is_preferred: if m.is_preferred { 1 } else { 0 },
+        _pad: [0; 3],
+    }
+}
+
+/// Resolves a DRM display mode back to the exact firmware `TimingMode`.
+///
+/// First matches all 9 timing fields identically (distinguishing fractional
+/// refresh rates like 59.94 Hz vs 60.00 Hz and CVT vs CEA variants). If no
+/// exact timing match exists (e.g. a userspace-synthesized mode), falls back
+/// to matching active dimensions and the closest pixel clock within 0.5%.
+/// Never silently falls back to an unrelated mode.
+fn match_timing_mode<'a>(
+    modes: &'a [ParsedTimingMode],
+    req: &KmsModeDesc,
+    notch: u32,
+) -> Option<&'a ParsedTimingMode> {
+    if let Some(exact) = modes.iter().find(|m| {
+        let d = timing_mode_to_kms_desc(m, notch);
+        d.clock_khz == req.clock_khz
+            && d.hdisplay == req.hdisplay
+            && d.hsync_start == req.hsync_start
+            && d.hsync_end == req.hsync_end
+            && d.htotal == req.htotal
+            && d.vdisplay == req.vdisplay
+            && d.vsync_start == req.vsync_start
+            && d.vsync_end == req.vsync_end
+            && d.vtotal == req.vtotal
+    }) {
+        return Some(exact);
+    }
+
+    let mut best: Option<(&ParsedTimingMode, u32)> = None;
+    for m in modes {
+        let d = timing_mode_to_kms_desc(m, notch);
+        let v_matches = d.vdisplay == req.vdisplay || m.v.active == req.vdisplay as u32;
+        if d.hdisplay != req.hdisplay || !v_matches {
+            continue;
+        }
+        let diff = d.clock_khz.abs_diff(req.clock_khz);
+        if (diff as u64) * 200 <= (req.clock_khz.max(1) as u64) {
+            if best.map(|(_, b)| diff < b).unwrap_or(true) {
+                best = Some((m, diff));
+            }
+        }
+    }
+    best.map(|(m, _)| m)
+}
+
 /// Connector `get_modes` hook called by `shim/kms_shim.c`.
 #[no_mangle]
 unsafe extern "C" fn appledrm_rs_connector_get_modes(
@@ -130,10 +204,11 @@ unsafe extern "C" fn appledrm_rs_connector_get_modes(
     if out_modes.is_null() || max_modes == 0 {
         return 0;
     }
-    let Some(eng) = coordinator::engine_for_port(PortId(port_id)) else {
+    let pid = PortId(port_id);
+    let Some(eng) = coordinator::engine_for_port(pid) else {
         return 0;
     };
-    let notch = coordinator::get_port(PortId(port_id))
+    let notch = coordinator::get_port(pid)
         .map(|p| p.panel_notch_height())
         .unwrap_or(0);
     let Ok(modes) = eng.iomfb.timing_modes() else {
@@ -144,38 +219,12 @@ unsafe extern "C" fn appledrm_rs_connector_get_modes(
     // SAFETY: caller guarantees `out_modes` has space for `max_modes` elements.
     let out_slice = unsafe { core::slice::from_raw_parts_mut(out_modes, limit) };
     for i in 0..limit {
-        let m = &modes[i];
-        let eff_notch = if notch > 0 && m.v.active > notch {
-            notch
-        } else {
-            0
-        };
-        let v_active = m.v.active.saturating_sub(eff_notch);
-        let hsync_start = m.h.active.saturating_add(m.h.front_porch);
-        let hsync_end = hsync_start.saturating_add(m.h.sync_width);
-        let vsync_start = v_active.saturating_add(m.v.front_porch);
-        let vsync_end = vsync_start
-            .saturating_add(m.v.sync_width)
-            .saturating_add(eff_notch);
-        out_slice[i] = KmsModeDesc {
-            clock_khz: m.clock_khz(),
-            hdisplay: m.h.active as u16,
-            hsync_start: hsync_start as u16,
-            hsync_end: hsync_end as u16,
-            htotal: m.h.total.max(hsync_end) as u16,
-            vdisplay: v_active as u16,
-            vsync_start: vsync_start as u16,
-            vsync_end: vsync_end as u16,
-            vtotal: m.v.total.max(vsync_end) as u16,
-            timing_mode_id: m.id,
-            is_preferred: if m.is_preferred { 1 } else { 0 },
-            _pad: [0; 3],
-        };
+        out_slice[i] = timing_mode_to_kms_desc(&modes[i], notch);
     }
     limit as c_int
 }
 
-/// CRTC `atomic_check` hook validating active planes against `PlaneCaps`.
+/// CRTC `atomic_check` hook validating active mode and planes against `PlaneCaps`.
 ///
 /// Virtual CRTC slots (`0..nr_crtcs`) bind dynamically to any advertised port;
 /// `atomic_check` never rejects a compositor's choice of an advertised CRTC.
@@ -183,12 +232,32 @@ unsafe extern "C" fn appledrm_rs_connector_get_modes(
 unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
     crtc_idx: u32,
     port_id: u32,
+    mode: *const KmsModeDesc,
     planes: *const KmsPlaneDesc,
     nr_planes: u32,
 ) -> c_int {
     if crtc_idx >= coordinator::nr_crtcs() {
         return EINVAL.to_errno();
     }
+
+    if !mode.is_null() && port_id != u32::MAX {
+        let pid = PortId(port_id);
+        if let Some(eng) = coordinator::engine_for_port(pid) {
+            if let Ok(modes) = eng.iomfb.timing_modes() {
+                if !modes.is_empty() {
+                    let notch = coordinator::get_port(pid)
+                        .map(|p| p.panel_notch_height())
+                        .unwrap_or(0);
+                    // SAFETY: `mode` is non-null and valid for the duration of this call.
+                    let req = unsafe { &*mode };
+                    if match_timing_mode(&modes, req, notch).is_none() {
+                        return EINVAL.to_errno();
+                    }
+                }
+            }
+        }
+    }
+
     if nr_planes == 0 || planes.is_null() {
         return 0;
     }
@@ -232,27 +301,30 @@ unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
 /// CRTC `atomic_enable` hook binding virtual `crtc_idx <-> PortId(port_id)`,
 /// selecting matching timing + color mode, and powering output on.
 #[no_mangle]
-extern "C" fn appledrm_rs_crtc_enable(
+unsafe extern "C" fn appledrm_rs_crtc_enable(
     crtc_idx: u32,
     port_id: u32,
-    hdisplay: u32,
-    vdisplay: u32,
-    vrefresh_hz: u32,
-) {
+    mode: *const KmsModeDesc,
+) -> c_int {
+    if mode.is_null() {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: `mode` is non-null and valid for the duration of this call.
+    let req = unsafe { &*mode };
+
     let pid = PortId(port_id);
     coordinator::bind_crtc(crtc_idx, pid);
 
     let Some(port_lock) = coordinator::port_lock_handle(pid) else {
-        return;
+        return ENODEV.to_errno();
     };
     let _guard = port_lock.lock();
 
     let Some(eng) = coordinator::engine_for_port(pid) else {
-        return;
+        return ENODEV.to_errno();
     };
     let port = coordinator::get_port(pid);
     let notch = port.as_ref().map(|p| p.panel_notch_height()).unwrap_or(0);
-    let hw_vdisplay = vdisplay.saturating_add(notch);
 
     if let Some(p) = port.as_ref() {
         if p.has_fixed_sink() {
@@ -262,33 +334,27 @@ extern "C" fn appledrm_rs_crtc_enable(
             }
             if let Err(e) = eng.wake_and_boot() {
                 pr_err!("appledrm: crtc {} port {} wake failed: {:?}\n", crtc_idx, port_id, e);
-                return;
+                return e.to_errno();
             }
         }
         // The backlight target has to follow the output power-up.
         p.restage_nits();
     }
 
-    let Ok(modes) = eng.iomfb.timing_modes() else {
-        return;
+    let modes = match eng.iomfb.timing_modes() {
+        Ok(m) => m,
+        Err(e) => return e.to_errno(),
     };
-    let chosen = modes
-        .iter()
-        .find(|m| {
-            m.h.active == hdisplay
-                && (m.v.active == hw_vdisplay || m.v.active == vdisplay)
-                && m.vrefresh_hz() == vrefresh_hz
-        })
-        .or_else(|| {
-            modes.iter().find(|m| {
-                m.h.active == hdisplay && (m.v.active == hw_vdisplay || m.v.active == vdisplay)
-            })
-        })
-        .or_else(|| modes.first());
-
-    let Some(tm) = chosen else {
-        let _ = eng.wake_and_boot();
-        return;
+    let Some(tm) = match_timing_mode(&modes, req, notch) else {
+        pr_err!(
+            "appledrm: crtc {} port {} requested mode {}x{} ({} kHz) does not match any firmware mode\n",
+            crtc_idx,
+            port_id,
+            req.hdisplay,
+            req.vdisplay,
+            req.clock_khz
+        );
+        return EINVAL.to_errno();
     };
 
     let global_colors = eng.iomfb.color_modes().ok();
@@ -332,12 +398,13 @@ extern "C" fn appledrm_rs_crtc_enable(
             port_id,
             e
         );
-    } else {
-        let (lead_nclks, period_nclks) = eng.iomfb.timing_params();
-        if lead_nclks != 0 || period_nclks != 0 {
-            coordinator::notify_engine_timing_params(eng.id, lead_nclks, period_nclks);
-        }
+        return e.to_errno();
     }
+    let (lead_nclks, period_nclks) = eng.iomfb.timing_params();
+    if lead_nclks != 0 || period_nclks != 0 {
+        coordinator::notify_engine_timing_params(eng.id, lead_nclks, period_nclks);
+    }
+    0
 }
 
 /// CRTC `atomic_disable` hook aborting swaps, powering down display pipe,

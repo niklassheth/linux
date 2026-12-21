@@ -79,6 +79,7 @@
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
 			default-state = "keep";
+			linux,default-trigger = "backlight";
 		};
 	};
 

@@ -5,6 +5,7 @@
  */
 
 #include "rtkit-internal.h"
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
 
 enum {
@@ -494,6 +495,9 @@ static void apple_rtkit_ioreport_rx(struct apple_rtkit *rtk, u64 msg)
 						 APPLE_RTKIT_EP_IOREPORT, msg);
 		break;
 	/* unknown, must be ACKed or the co-processor will hang */
+	case 0x4:
+		complete(&rtk->ioreport_ack_completion);
+		break;
 	case 0x8:
 	case 0xc:
 		apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_IOREPORT, msg,
@@ -718,6 +722,92 @@ static void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 	queue_work(rtk->wq, &work->work);
 }
 
+static int apple_rtkit_second_host_send(struct apple_rtkit *rtk, u8 ep, u64 msg0)
+{
+	struct apple_mbox_msg msg = {
+		.msg0 = msg0,
+		.msg1 = ep,
+	};
+
+	dma_wmb();
+	return apple_mbox_send(rtk->second_host_mbox, msg, false);
+}
+
+static void apple_rtkit_second_host_rx_work(struct work_struct *work)
+{
+	struct apple_rtkit_rx_work *rtk_work =
+		container_of(work, struct apple_rtkit_rx_work, work);
+	struct apple_rtkit *rtk = rtk_work->rtk;
+	u8 ep = rtk_work->ep;
+	u64 msg = rtk_work->msg;
+
+	if (ep == APPLE_RTKIT_EP_MGMT) {
+		u8 type = FIELD_GET(APPLE_RTKIT_MGMT_TYPE, msg);
+
+		switch (type) {
+		case APPLE_RTKIT_MGMT_HELLO: {
+			u16 min_ver = FIELD_GET(APPLE_RTKIT_MGMT_HELLO_MINVER, msg);
+			u16 max_ver = FIELD_GET(APPLE_RTKIT_MGMT_HELLO_MAXVER, msg);
+			u16 ver = min_t(u16, max_ver, APPLE_RTKIT_MAX_SUPPORTED_VERSION);
+			u64 reply;
+
+			if (ver < min_ver)
+				ver = min_ver;
+			reply = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE, APPLE_RTKIT_MGMT_HELLO_REPLY) |
+				FIELD_PREP(APPLE_RTKIT_MGMT_HELLO_MINVER, ver) |
+				FIELD_PREP(APPLE_RTKIT_MGMT_HELLO_MAXVER, ver);
+			apple_rtkit_second_host_send(rtk, APPLE_RTKIT_EP_MGMT, reply);
+			break;
+		}
+		case APPLE_RTKIT_MGMT_EPMAP:
+			apple_rtkit_second_host_send(rtk, APPLE_RTKIT_EP_MGMT, msg);
+			if (msg & APPLE_RTKIT_MGMT_EPMAP_LAST) {
+				u64 pwr = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE,
+						     APPLE_RTKIT_MGMT_SET_AP_PWR_STATE) |
+					  FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE,
+						     APPLE_RTKIT_PWR_STATE_INIT);
+				apple_rtkit_second_host_send(rtk, APPLE_RTKIT_EP_MGMT, pwr);
+			}
+			break;
+		case APPLE_RTKIT_MGMT_SET_AP_PWR_STATE:
+			rtk->second_host_ap_power_state =
+				FIELD_GET(APPLE_RTKIT_MGMT_PWR_STATE, msg);
+			complete(&rtk->second_host_pwr_ack_completion);
+			break;
+		default:
+			dev_dbg(rtk->dev,
+				"RTKit second-host: unhandled mgmt msg %016llx\n", msg);
+			break;
+		}
+	} else {
+		dev_dbg(rtk->dev,
+			"RTKit second-host: rx ep=0x%02x msg=%016llx\n", ep, msg);
+		if (ep == 0x30 && (msg >> 60) == 0x3)
+			apple_rtkit_second_host_send(rtk, ep, 0x2000000000000000ULL);
+	}
+
+	kfree(rtk_work);
+}
+
+static void apple_rtkit_second_host_rx(struct apple_mbox *mbox,
+				       struct apple_mbox_msg msg, void *cookie)
+{
+	struct apple_rtkit *rtk = cookie;
+	struct apple_rtkit_rx_work *work;
+
+	dma_rmb();
+
+	work = kzalloc_obj(*work, GFP_ATOMIC);
+	if (!work)
+		return;
+
+	work->rtk = rtk;
+	work->ep = msg.msg1;
+	work->msg = msg.msg0;
+	INIT_WORK(&work->work, apple_rtkit_second_host_rx_work);
+	queue_work(rtk->wq, &work->work);
+}
+
 int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 message,
 			     struct completion *completion, bool atomic)
 {
@@ -818,6 +908,8 @@ struct apple_rtkit *apple_rtkit_init(struct device *dev, void *cookie,
 	init_completion(&rtk->iop_pwr_ack_completion);
 	init_completion(&rtk->ap_pwr_ack_completion);
 	init_completion(&rtk->idle_notification_completion);
+	init_completion(&rtk->ioreport_ack_completion);
+	init_completion(&rtk->second_host_pwr_ack_completion);
 
 	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
@@ -830,6 +922,17 @@ struct apple_rtkit *apple_rtkit_init(struct device *dev, void *cookie,
 	if (IS_ERR(rtk->mbox)) {
 		ret = PTR_ERR(rtk->mbox);
 		goto free_rtk;
+	}
+
+	if (of_property_match_string(dev->of_node, "mbox-names", "second-host") >= 0) {
+		rtk->second_host_mbox = apple_mbox_get_byname(dev, "second-host");
+		if (IS_ERR(rtk->second_host_mbox)) {
+			ret = PTR_ERR(rtk->second_host_mbox);
+			rtk->second_host_mbox = NULL;
+			goto free_rtk;
+		}
+		rtk->second_host_mbox->rx = apple_rtkit_second_host_rx;
+		rtk->second_host_mbox->cookie = rtk;
 	}
 
 	rtk->mbox->rx = apple_rtkit_rx;
@@ -845,6 +948,14 @@ struct apple_rtkit *apple_rtkit_init(struct device *dev, void *cookie,
 	ret = apple_mbox_start(rtk->mbox);
 	if (ret)
 		goto destroy_wq;
+
+	if (rtk->second_host_mbox) {
+		ret = apple_mbox_start(rtk->second_host_mbox);
+		if (ret) {
+			apple_mbox_stop(rtk->mbox);
+			goto destroy_wq;
+		}
+	}
 
 	return rtk;
 
@@ -1191,16 +1302,55 @@ EXPORT_SYMBOL_GPL(apple_rtkit_poweroff);
 int apple_rtkit_idle_ap(struct apple_rtkit *rtk)
 {
 	int ret;
+
+	if (test_bit(APPLE_RTKIT_EP_IOREPORT, rtk->endpoints)) {
+		reinit_completion(&rtk->ioreport_ack_completion);
+		ret = apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_IOREPORT,
+					       FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE, 0x4),
+					       NULL, false);
+		if (!ret)
+			wait_for_completion_timeout(&rtk->ioreport_ack_completion,
+						    msecs_to_jiffies(200));
+	}
+
 	ret = apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
-	return ret;
+	if (ret)
+		return ret;
+
+	if (rtk->second_host_mbox) {
+		u64 msg = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE,
+				     APPLE_RTKIT_MGMT_SET_AP_PWR_STATE) |
+			  FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE,
+				     APPLE_RTKIT_PWR_STATE_IDLE);
+
+		reinit_completion(&rtk->second_host_pwr_ack_completion);
+		ret = apple_rtkit_second_host_send(rtk, APPLE_RTKIT_EP_MGMT, msg);
+		if (ret)
+			return ret;
+		ret = apple_rtkit_wait_for_completion(&rtk->second_host_pwr_ack_completion);
+		if (ret) {
+			dev_err(rtk->dev, "RTKit: second-host AP idle timed out\n");
+			return ret;
+		}
+		if (rtk->second_host_ap_power_state != APPLE_RTKIT_PWR_STATE_IDLE)
+			return -EINVAL;
+	}
+
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_idle_ap);
 
 int apple_rtkit_idle_iop(struct apple_rtkit *rtk)
 {
 	int ret;
+
+	reinit_completion(&rtk->idle_notification_completion);
 	ret = apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
-	return ret;
+	if (ret)
+		return ret;
+	wait_for_completion_timeout(&rtk->idle_notification_completion,
+				    msecs_to_jiffies(200));
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_idle_iop);
 
@@ -1230,8 +1380,12 @@ static int apple_rtkit_park_state(struct apple_rtkit *rtk, u32 iop)
 	    rtk->ap_power_state != APPLE_RTKIT_PWR_STATE_IDLE)
 		return -EBUSY;
 	apple_mbox_stop_retained(rtk->mbox);
+	if (rtk->second_host_mbox)
+		apple_mbox_stop(rtk->second_host_mbox);
 	flush_workqueue(rtk->wq);
 	pm_runtime_barrier(rtk->mbox->dev);
+	if (rtk->second_host_mbox)
+		pm_runtime_barrier(rtk->second_host_mbox->dev);
 	/* The client's active supplier link may still hold the mailbox domain.
 	 * Park reception now; the client drops that vote after clearing RUN.
 	 */
@@ -1258,6 +1412,14 @@ int apple_rtkit_rearm_retained(struct apple_rtkit *rtk)
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
 	rtk->boot_result = 0;
 	rtk->retained_boot = true;
+	if (rtk->second_host_mbox) {
+		int ret;
+
+		reinit_completion(&rtk->second_host_pwr_ack_completion);
+		ret = apple_mbox_start(rtk->second_host_mbox);
+		if (ret)
+			return ret;
+	}
 	return apple_mbox_start_retained(rtk->mbox);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_rearm_retained);
@@ -1274,6 +1436,11 @@ int apple_rtkit_boot_retained(struct apple_rtkit *rtk)
 	ret = apple_rtkit_boot(rtk);
 	if (!ret && !apple_rtkit_is_running(rtk))
 		ret = -EPROTO;
+	if (!ret && rtk->second_host_mbox) {
+		ret = apple_rtkit_wait_for_completion(&rtk->second_host_pwr_ack_completion);
+		if (ret)
+			dev_warn(rtk->dev, "RTKit: second-host retained resume ack timed out\n");
+	}
 	if (!ret)
 		rtk->retained_boot = false;
 	return ret;
@@ -1359,6 +1526,8 @@ EXPORT_SYMBOL_GPL(apple_rtkit_wake);
 
 void apple_rtkit_free(struct apple_rtkit *rtk)
 {
+	if (rtk->second_host_mbox)
+		apple_mbox_stop(rtk->second_host_mbox);
 	apple_mbox_stop(rtk->mbox);
 	destroy_workqueue(rtk->wq);
 

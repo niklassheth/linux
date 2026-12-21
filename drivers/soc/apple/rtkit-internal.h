@@ -32,6 +32,7 @@ struct apple_rtkit {
 	struct device *dev;
 
 	struct apple_mbox *mbox;
+	struct apple_mbox *second_host_mbox;
 
 	struct completion epmap_completion;
 	struct completion hello_completion;
@@ -39,12 +40,15 @@ struct apple_rtkit {
 	struct completion iop_pwr_ack_completion;
 	struct completion ap_pwr_ack_completion;
 	struct completion idle_notification_completion;
+	struct completion ioreport_ack_completion;
+	struct completion second_host_pwr_ack_completion;
 
 	int boot_result;
 	int version;
 
 	unsigned int iop_power_state;
 	unsigned int ap_power_state;
+	unsigned int second_host_ap_power_state;
 	struct completion crashlog_completion;
 	bool crashed;
 

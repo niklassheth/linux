@@ -307,8 +307,21 @@ void apple_rtkit_crashlog_dump(struct apple_rtkit *rtk, u8 *bfr, size_t size)
 		memcpy(&section_size, bfr + offset + 12, 4);
 		if (section_size < 16 || section_size > size - offset) {
 			dev_warn(rtk->dev,
-				 "RTKit: Invalid crashlog section size 0x%x at 0x%zx",
-				 section_size, offset);
+				 "RTKit: Invalid crashlog section size 0x%x at 0x%zx (fourcc=0x%08x)",
+				 section_size, offset, section_fourcc);
+			/* Scan for Cstr sections in newer crashlog formats (e.g. CL4K). */
+			for (size_t pos = offset; pos + 20 <= size; pos += 4) {
+				u32 fcc, sz;
+
+				memcpy(&fcc, bfr + pos, 4);
+				memcpy(&sz, bfr + pos + 12, 4);
+				if (fcc == APPLE_RTKIT_CRASHLOG_STR && sz >= 20 &&
+				    sz <= size - pos) {
+					apple_rtkit_crashlog_dump_str(rtk, bfr + pos + 16,
+								      sz - 16);
+					pos += (sz & ~3U) - 4;
+				}
+			}
 			return;
 		}
 		payload_size = section_size - 16;

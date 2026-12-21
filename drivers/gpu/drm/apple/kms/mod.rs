@@ -18,6 +18,7 @@ use kernel::prelude::*;
 use crate::config::BlankPolicy;
 use crate::coordinator;
 use crate::engine::iomfb::SwapSubmission;
+use crate::engine::lifecycle::EngineUsability;
 use crate::hw::wire_common::SWAP_SURFACES;
 use crate::engine::os_parser::ParsedTimingMode;
 use crate::iface::{ModeSelection, Rect};
@@ -399,6 +400,9 @@ unsafe extern "C" fn appledrm_rs_crtc_enable(
             port_id,
             e
         );
+        if eng.usability() == EngineUsability::Dead {
+            return ENODEV.to_errno();
+        }
         return e.to_errno();
     }
     let (lead_nclks, period_nclks) = eng.iomfb.timing_params();
@@ -463,7 +467,15 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
             // CTM property was cleared: restore identity matrix.
             build_ctm_matrix_req(None)
         };
-        let _ = eng.iomfb.set_matrix(&req);
+        if let Err(e) = eng.iomfb.set_matrix(&req) {
+            pr_warn!(
+                "appledrm: crtc {} port {} set_matrix failed: {:?}\n",
+                crtc_idx,
+                port_id,
+                e
+            );
+            return e.to_errno() as i64;
+        }
     }
 
     let mut sub = SwapSubmission::default();

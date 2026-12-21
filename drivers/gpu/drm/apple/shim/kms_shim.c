@@ -97,6 +97,7 @@ struct appledrm_crtc {
 	bool pending_swap_valid;
 	bool completed_swap_valid;
 	bool swap_in_flight;
+	bool ctm_dirty;
 
 	/* Direct hardware-anchored vblank grid driven by D590/D594 + M3TimingParameters. */
 	spinlock_t vblank_lock;
@@ -143,17 +144,24 @@ static void appledrm_hpd_work_fn(struct work_struct *work)
 	unsigned long mask = xchg(&kms->hpd_port_mask, 0);
 	unsigned int i;
 
-	if (bad_mask) {
-		drm_modeset_lock(&kms->drm.mode_config.connection_mutex, NULL);
-		for_each_set_bit(i, &bad_mask, kms->nr_ports)
-			drm_connector_set_link_status_property(&kms->conns[i].base,
-							       DRM_MODE_LINK_STATUS_BAD);
-		drm_modeset_unlock(&kms->drm.mode_config.connection_mutex);
-		mask |= bad_mask;
-	}
-
 	for_each_set_bit(i, &mask, kms->nr_ports)
 		drm_connector_helper_hpd_irq_event(&kms->conns[i].base);
+
+	for_each_set_bit(i, &bad_mask, kms->nr_ports) {
+		struct drm_connector *conn = &kms->conns[i].base;
+		bool already_bad;
+
+		drm_modeset_lock(&kms->drm.mode_config.connection_mutex, NULL);
+		already_bad = conn->state &&
+			      conn->state->link_status == DRM_MODE_LINK_STATUS_BAD;
+		drm_modeset_unlock(&kms->drm.mode_config.connection_mutex);
+
+		if (!already_bad) {
+			drm_connector_set_link_status_property(conn,
+							       DRM_MODE_LINK_STATUS_BAD);
+			drm_kms_helper_connector_hotplug_event(conn);
+		}
+	}
 }
 
 static inline struct appledrm_crtc *to_apple_crtc(struct drm_crtc *c)
@@ -605,8 +613,10 @@ static void appledrm_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic
 	if (ret < 0) {
 		drm_err(crtc->dev, "crtc %u port %u enable failed: %d\n",
 			ac->idx, ac->active_port_id, ret);
-		appledrm_kms_set_link_status_bad(kms, ac->active_port_id);
+		if (ret != -ENODEV)
+			appledrm_kms_set_link_status_bad(kms, ac->active_port_id);
 	}
+	ac->ctm_dirty = true;
 	appledrm_vblank_reset(ac);
 	drm_crtc_vblank_on(crtc);
 }
@@ -648,7 +658,7 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 	if (!crtc->state->active)
 		return;
 
-	if (crtc->state->color_mgmt_changed) {
+	if (crtc->state->color_mgmt_changed || ac->ctm_dirty) {
 		ctm_changed = true;
 		if (crtc->state->ctm && crtc->state->ctm->data) {
 			const struct drm_color_ctm *ctm = crtc->state->ctm->data;
@@ -685,6 +695,8 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 
 	swap = appledrm_rs_crtc_flush(ac->idx, ac->active_port_id, planes, nr_planes, ctm_changed,
 				      has_ctm ? ctm9 : NULL);
+	if (ctm_changed && swap >= 0)
+		ac->ctm_dirty = false;
 
 	spin_lock_irqsave(&ac->event_lock, flags);
 	if (swap < 0 || (ac->completed_swap_valid && ac->completed_swap_id == (u32)swap)) {
@@ -1527,10 +1539,14 @@ void appledrm_kms_crtc_crashed(struct appledrm_kms_handle *kms, u32 crtc_idx)
 
 	ac = &kms->crtcs[crtc_idx];
 	appledrm_crtc_drain_pending_event(ac);
-	hrtimer_cancel(&ac->vblank_timer);
+	/*
+	 * Keep the vblank grid free-running on the mode period while DRM still
+	 * considers vblank enabled so any subsequent failed flip's armed event
+	 * still fires. Clearing vblank_synced re-anchors on the next healthy
+	 * swap completion; atomic_enable resets the full grid on re-modeset.
+	 */
 	spin_lock_irqsave(&ac->vblank_lock, flags);
-	ac->vblank_period = 0;
-	ac->vblank_last_ts = 0;
+	ac->vblank_synced = false;
 	spin_unlock_irqrestore(&ac->vblank_lock, flags);
 	drm_dev_exit(idx);
 }

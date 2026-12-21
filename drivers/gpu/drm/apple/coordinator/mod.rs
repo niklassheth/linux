@@ -29,7 +29,10 @@ use kernel::{
     sync::{Arc, Mutex, SpinLock},
     time::msecs_to_jiffies,
     uaccess::UserSliceReader,
-    workqueue::{self, impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem},
+    workqueue::{
+        self, impl_has_delayed_work, impl_has_work, new_delayed_work, new_work, DelayedWork, Work,
+        WorkItem,
+    },
 };
 
 use crate::config::PlaneCaps;
@@ -190,6 +193,7 @@ struct FabricState {
     engines: KVec<Arc<DcpEngine>>,
     ports: KVec<RegisteredPort>,
     pending_hpd: KVec<(PortId, u32)>,
+    pending_crash_engines: KVec<EngineId>,
     xbar: DisplayXbar,
     max_active_displays: u32,
     kms_handle: *mut c_void,
@@ -217,10 +221,17 @@ pub(crate) struct DisplayFabric {
     /// Post-boot delayed work item retiring any unrouted idle engines.
     #[pin]
     boot_retire_work: DelayedWork<DisplayFabric>,
+    /// Asynchronous coordinator-owned crash recovery / failover work item.
+    #[pin]
+    crash_recovery_work: Work<DisplayFabric, 1>,
 }
 
 impl_has_delayed_work! {
     impl HasDelayedWork<Self> for DisplayFabric { self.boot_retire_work }
+}
+
+impl_has_work! {
+    impl HasWork<Self, 1> for DisplayFabric { self.crash_recovery_work }
 }
 
 impl WorkItem for DisplayFabric {
@@ -232,6 +243,17 @@ impl WorkItem for DisplayFabric {
             return;
         }
         retire_idle_engines(&this);
+    }
+}
+
+impl WorkItem<1> for DisplayFabric {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        if fabric().is_none() {
+            return;
+        }
+        run_crash_recovery(&this);
     }
 }
 
@@ -251,6 +273,7 @@ pub(crate) fn init_fabric() -> Result<()> {
                     engines: KVec::new(),
                     ports: KVec::new(),
                     pending_hpd: KVec::new(),
+                    pending_crash_engines: KVec::new(),
                     xbar: DisplayXbar::new(),
                     max_active_displays: 0,
                     kms_handle: core::ptr::null_mut(),
@@ -262,6 +285,7 @@ pub(crate) fn init_fabric() -> Result<()> {
             crtc_ports <- kernel::new_spinlock!([None; MAX_CRTCS], "dcp_crtc_ports"),
             nr_crtcs: AtomicU32::new(0),
             boot_retire_work <- new_delayed_work!("dcp_boot_retire"),
+            crash_recovery_work <- new_work!("dcp_crash_recovery"),
         }),
         GFP_KERNEL,
     )?;
@@ -269,21 +293,30 @@ pub(crate) fn init_fabric() -> Result<()> {
     Ok(())
 }
 
+fn cancel_fabric_works(f: &DisplayFabric) {
+    // SAFETY: both works are initialized in-place inside `DisplayFabric`.
+    unsafe {
+        let boot_work = <DisplayFabric as kernel::workqueue::HasWork<DisplayFabric>>::raw_get_work(
+            f as *const DisplayFabric as *mut DisplayFabric,
+        );
+        kernel::bindings::cancel_delayed_work_sync(
+            boot_work.cast::<kernel::bindings::delayed_work>(),
+        );
+        let crash_work =
+            <DisplayFabric as kernel::workqueue::HasWork<DisplayFabric, 1>>::raw_get_work(
+                f as *const DisplayFabric as *mut DisplayFabric,
+            );
+        kernel::bindings::cancel_work_sync(crash_work.cast::<kernel::bindings::work_struct>());
+    }
+}
+
 /// Tears down the global [`DisplayFabric`] singleton during module exit.
 pub(crate) fn exit_fabric() {
     let fabric = GLOBAL_FABRIC.lock().take();
     if let Some(fabric) = fabric {
-        // Cancel any pending boot-retire delayed work before dropping the card
-        // or unloading the module text.
-        // SAFETY: `boot_retire_work` is initialized in-place inside `DisplayFabric`.
-        unsafe {
-            let work = <DisplayFabric as kernel::workqueue::HasWork<DisplayFabric>>::raw_get_work(
-                &*fabric as *const DisplayFabric as *mut DisplayFabric,
-            );
-            kernel::bindings::cancel_delayed_work_sync(
-                work.cast::<kernel::bindings::delayed_work>(),
-            );
-        }
+        // Cancel any pending fabric work items before dropping the card or
+        // unloading the module text.
+        cancel_fabric_works(&fabric);
         let (debugfs, kms_handle, engines, ports) = {
             let mut st = fabric.state.lock();
             let dbg = st.debugfs.take();
@@ -340,22 +373,46 @@ pub(crate) fn register_engine(engine: Arc<DcpEngine>) -> Result<()> {
 
 /// Unregisters a Layer-1 [`DcpEngine`] on driver remove.
 ///
-/// Releases any active route held by the engine, notifies DRM hotplug so
-/// userspace can re-modeset onto another engine, and offers remaining engines
+/// Acquires the routed port's `PortLock`, tears down and requeues the orphaned
+/// route via `fail_route()`, notifies DRM hotplug, and offers remaining engines
 /// to waiting ports.
 pub(crate) fn unregister_engine(id: EngineId) {
     if let Some(f) = fabric() {
-        let (released_port, kms_ref) = {
+        let routed_port = {
             let mut st = f.state.lock();
-            let pid = st.xbar.port_for_engine(id).inspect(|&p| {
-                let _ = st.xbar.release_route(p);
-            });
             if let Some(idx) = st.engines.iter().position(|e| e.id == id) {
                 let _ = st.engines.remove(idx);
             }
-            (pid, KmsRef::from_state(&st))
+            st.xbar.port_for_engine(id).and_then(|pid| {
+                let lock = st
+                    .ports
+                    .iter()
+                    .find(|p| p.port.id() == pid)
+                    .map(|p| p.lock.clone())?;
+                Some((pid, lock))
+            })
         };
-        if let Some(pid) = released_port {
+        if let Some((pid, port_lock)) = routed_port {
+            let kms_ref = {
+                let _guard = port_lock.lock();
+                let snap = {
+                    let st = f.state.lock();
+                    if st.xbar.port_for_engine(id) == Some(pid) {
+                        st.ports.iter().find(|p| p.port.id() == pid).map(|rp| {
+                            (rp.port.clone(), rp.active_max_lanes, KmsRef::from_state(&st))
+                        })
+                    } else {
+                        None
+                    }
+                };
+                if let Some((port, lanes, kms)) = snap {
+                    let requeue = port.link_state().hpd || lanes != 0;
+                    fail_route(&f, pid, &port, None, lanes, requeue);
+                    kms
+                } else {
+                    None
+                }
+            };
             if let Some(kms) = kms_ref {
                 // SAFETY: `kms` holds a `drm_dev_get()` ref; schedules async hotplug work.
                 unsafe { shim::appledrm_kms_hotplug_event(kms.as_ptr(), pid.0) };
@@ -577,6 +634,49 @@ pub(crate) fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_max_la
     dispatch_port_event(&f, port_id, event);
 }
 
+/// Returns `true` if `eid` currently has no active crossbar route.
+fn is_engine_unrouted(f: &DisplayFabric, eid: EngineId) -> bool {
+    f.state.lock().xbar.port_for_engine(eid).is_none()
+}
+
+/// Cleans up a failed or orphaned route while holding `port_id`'s `PortLock`:
+/// releases the crossbar route, sleeps the port's PHY, retires `engine` if
+/// unrouted (under `power_lock`), and optionally requeues `(port_id, max_lanes)`
+/// on `pending_hpd`.
+fn fail_route(
+    f: &DisplayFabric,
+    port_id: PortId,
+    port: &Arc<dyn OutputPort>,
+    engine: Option<&Arc<DcpEngine>>,
+    max_lanes: u32,
+    requeue: bool,
+) {
+    {
+        let mut st = f.state.lock();
+        let _ = st.xbar.release_route(port_id);
+        if let Some(rp) = st.ports.iter_mut().find(|p| p.port.id() == port_id) {
+            rp.active_max_lanes = 0;
+        }
+        if requeue
+            && st.ports.iter().any(|p| p.port.id() == port_id)
+            && !st.pending_hpd.iter().any(|(pid, _)| *pid == port_id)
+        {
+            let _ = st.pending_hpd.push((port_id, max_lanes), GFP_KERNEL);
+        }
+    }
+    let _ = port.sleep_phy();
+    if let Some(eng) = engine {
+        let eid = eng.id;
+        if let Err(e) = eng.retire_if(|| is_engine_unrouted(f, eid)) {
+            pr_warn!(
+                "appledrm: engine {} retire on failed route failed: {:?}\n",
+                eid.0,
+                e
+            );
+        }
+    }
+}
+
 /// Dispatches a typed [`PortEvent`] serialized strictly by that port's own
 /// [`PortLock`], never blocking flips or hotplugs on other ports.
 fn dispatch_port_event(f: &DisplayFabric, port_id: PortId, event: PortEvent) {
@@ -585,14 +685,20 @@ fn dispatch_port_event(f: &DisplayFabric, port_id: PortId, event: PortEvent) {
     };
     let _guard = port_lock.lock();
     match event {
-        PortEvent::Plug { max_lanes } => handle_port_plug(f, port_id, max_lanes),
+        PortEvent::Plug { max_lanes } => {
+            let should_reconcile = handle_port_plug(f, port_id, max_lanes);
+            drop(_guard);
+            if should_reconcile {
+                reconcile_waiting_ports(f);
+            }
+        }
         PortEvent::Unplug => {
             let freed_engine = handle_port_unplug(f, port_id);
             drop(_guard);
             if let Some(eid) = freed_engine {
                 if !reconcile_waiting_ports(f) {
                     if let Some(eng) = get_engine(eid) {
-                        if let Err(e) = eng.retire() {
+                        if let Err(e) = eng.retire_if(|| is_engine_unrouted(f, eid)) {
                             pr_warn!(
                                 "appledrm: engine {} retire on unplug failed: {:?}\n",
                                 eid.0,
@@ -603,27 +709,41 @@ fn dispatch_port_event(f: &DisplayFabric, port_id: PortId, event: PortEvent) {
                 }
             }
         }
-        PortEvent::HpdIrq => handle_port_hpd_irq(f, port_id),
+        PortEvent::HpdIrq => {
+            let should_reconcile = handle_port_hpd_irq(f, port_id);
+            drop(_guard);
+            if should_reconcile {
+                reconcile_waiting_ports(f);
+            }
+        }
         PortEvent::LaneConfigChanged { max_lanes } => {
-            handle_port_lane_change(f, port_id, max_lanes)
+            let should_reconcile = handle_port_lane_change(f, port_id, max_lanes);
+            drop(_guard);
+            if should_reconcile {
+                reconcile_waiting_ports(f);
+            }
         }
     }
 }
 
-fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
+/// Attempts to claim an engine, wake PHY, select xbar mux, and boot the engine
+/// for `port_id` (caller holds `port_id`'s `PortLock`). Returns `true` if a
+/// claimed route failed and was cleaned up via `fail_route()` (so the caller
+/// may run `reconcile_waiting_ports()` after dropping `PortLock`).
+fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) -> bool {
     let claim = {
         let mut st = f.state.lock();
         if let Some(pos) = st.pending_hpd.iter().position(|(pid, _)| *pid == port_id) {
             let _ = st.pending_hpd.remove(pos);
         }
         let Some(rp) = st.ports.iter().find(|p| p.port.id() == port_id) else {
-            return;
+            return false;
         };
         let port = rp.port.clone();
         let phy = rp.phy.clone();
         let kms_ref = KmsRef::from_state(&st);
         if st.xbar.engine_for_port(port_id).is_some() {
-            return;
+            return false;
         }
         // Only prefer an iBoot-lit engine while it is still awaiting initial boot handoff.
         let preferred_engine = st
@@ -662,8 +782,8 @@ fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
         Ok((port, phy, kms_ref, route, eng)) => {
             if let Err(e) = port.wake_phy() {
                 pr_err!("appledrm: port {} wake_phy failed: {:?}\n", port_id.0, e);
-                let _ = f.state.lock().xbar.release_route(port_id);
-                return;
+                fail_route(f, port_id, &port, eng.as_ref(), max_lanes, true);
+                return true;
             }
             if let Err(e) = port.select_xbar_mux(route.ufp_index) {
                 pr_err!(
@@ -672,14 +792,12 @@ fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
                     route.ufp_index,
                     e
                 );
-                let _ = f.state.lock().xbar.release_route(port_id);
-                let _ = port.sleep_phy();
-                return;
+                fail_route(f, port_id, &port, eng.as_ref(), max_lanes, true);
+                return true;
             }
             let Some(eng) = eng else {
-                let _ = f.state.lock().xbar.release_route(port_id);
-                let _ = port.sleep_phy();
-                return;
+                fail_route(f, port_id, &port, None, max_lanes, true);
+                return true;
             };
             if let Err(e) = eng.wake_and_boot_with_phy(phy.map(|p| (p, route.ufp_index))) {
                 pr_err!(
@@ -687,9 +805,8 @@ fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
                     route.engine.0,
                     e
                 );
-                let _ = f.state.lock().xbar.release_route(port_id);
-                let _ = port.sleep_phy();
-                return;
+                fail_route(f, port_id, &port, Some(&eng), max_lanes, true);
+                return true;
             }
             {
                 let mut st = f.state.lock();
@@ -702,12 +819,14 @@ fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
                 // schedules async work (never takes DRM modeset locks).
                 unsafe { shim::appledrm_kms_hotplug_event(kms.as_ptr(), port_id.0) };
             }
+            false
         }
         Err(e) if e == EBUSY => {
             pr_info!(
                 "appledrm: port {} queued in pending-HPD wait list (all engines busy)\n",
                 port_id.0
             );
+            false
         }
         Err(e) => {
             pr_warn!(
@@ -715,18 +834,18 @@ fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
                 port_id.0,
                 e
             );
+            false
         }
     }
 }
 
-fn handle_port_hpd_irq(f: &DisplayFabric, port_id: PortId) {
+fn handle_port_hpd_irq(f: &DisplayFabric, port_id: PortId) -> bool {
     let Some(eng) = engine_for_port(port_id) else {
         // Short pulse on an unrouted port: treat as plug attempt.
         let lanes = get_port(port_id)
             .map(|p| p.link_state().dp_max_lanes)
             .unwrap_or(0);
-        handle_port_plug(f, port_id, lanes);
-        return;
+        return handle_port_plug(f, port_id, lanes);
     };
     if let (Some(dptx), Some(ep)) = (
         eng.dptx.as_ref(),
@@ -741,9 +860,10 @@ fn handle_port_hpd_irq(f: &DisplayFabric, port_id: PortId) {
             );
         }
     }
+    false
 }
 
-fn handle_port_lane_change(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
+fn handle_port_lane_change(f: &DisplayFabric, port_id: PortId, max_lanes: u32) -> bool {
     if let Some(eng) = engine_for_port(port_id) {
         pr_info!(
             "appledrm: port {} DP max lanes changed (-> {}), reconnecting engine {}\n",
@@ -790,8 +910,9 @@ fn handle_port_lane_change(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
             // SAFETY: `kms` holds a `drm_dev_get()` ref; schedules async hotplug work.
             unsafe { shim::appledrm_kms_hotplug_event(kms.as_ptr(), port_id.0) };
         }
+        false
     } else {
-        handle_port_plug(f, port_id, max_lanes);
+        handle_port_plug(f, port_id, max_lanes)
     }
 }
 
@@ -840,10 +961,14 @@ fn handle_port_unplug(f: &DisplayFabric, port_id: PortId) -> Option<EngineId> {
 }
 
 /// Offers any newly free/healthy engines to ports waiting in `pending_hpd`.
-/// Runs iteratively (never recursively) and acquires each waiting port's
-/// `PortLock` outside `f.state`. Returns `true` if at least one port was promoted.
+/// Runs iteratively (never recursively), attempts each waiting port at most
+/// once per pass (preventing spin loops on persistently failing mux/PHY), and
+/// acquires each waiting port's `PortLock` outside `f.state`. Returns `true`
+/// if at least one port was promoted onto an engine.
 fn reconcile_waiting_ports(f: &DisplayFabric) -> bool {
     let mut promoted_any = false;
+    let mut attempted = [None::<PortId>; MAX_PORTS];
+    let mut attempted_len = 0usize;
     loop {
         let candidate = {
             let mut st = f.state.lock();
@@ -857,6 +982,10 @@ fn reconcile_waiting_ports(f: &DisplayFabric) -> bool {
             let mut idx = 0usize;
             while idx < pending_hpd.len() {
                 let (wpid, wlanes) = pending_hpd[idx];
+                if attempted[..attempted_len].contains(&Some(wpid)) {
+                    idx += 1;
+                    continue;
+                }
                 let has_free_eng = engines.iter().any(|e| {
                     xbar.can_route(wpid, e.id)
                         && xbar.port_for_engine(e.id).is_none()
@@ -874,9 +1003,19 @@ fn reconcile_waiting_ports(f: &DisplayFabric) -> bool {
         let Some((wpid, wlanes)) = candidate else {
             break;
         };
+        if attempted_len < MAX_PORTS {
+            attempted[attempted_len] = Some(wpid);
+            attempted_len += 1;
+        }
+        let Some(port_lock) = port_lock_handle(wpid) else {
+            continue;
+        };
         pr_info!("appledrm: promoting waiting port {}\n", wpid.0);
-        dispatch_port_event(f, wpid, PortEvent::Plug { max_lanes: wlanes });
-        promoted_any = true;
+        let _guard = port_lock.lock();
+        let failed = handle_port_plug(f, wpid, wlanes);
+        if !failed {
+            promoted_any = true;
+        }
     }
     promoted_any
 }
@@ -1244,30 +1383,136 @@ pub(crate) fn notify_engine_endpoint_dead(engine_id: EngineId) {
     notify_engine_crashed(engine_id);
 }
 
-/// Standard KMS recovery on mid-scanout engine crash:
-/// 1. Drain any stuck pending flip event and reset the virtual CRTC's vblank grid.
-/// 2. Set the routed connector's `link-status = BAD` and emit a hotplug event
-///    so userspace triggers a clean `disable -> enable` re-modeset onto a
-///    healthy failover engine on the same virtual CRTC.
+/// Standard KMS recovery on mid-scanout engine crash (safe to call from
+/// `txn` / `power_lock` / `PortLock` / RTKit callback contexts):
+/// 1. Immediately drain any stuck pending flip event and unsync the CRTC's
+///    vblank grid (keeping the hrtimer free-running).
+/// 2. Queue the asynchronous `crash_recovery_work` item on `DisplayFabric` to
+///    acquire `PortLock`, release the failed route, failover onto a healthy
+///    engine (with PHY attached!), and emit `link-status = BAD` on transition.
 pub(crate) fn notify_engine_crashed(engine_id: EngineId) {
     let Some(f) = fabric() else {
         return;
     };
     let (kms_ref, port_id) = {
-        let st = f.state.lock();
+        let mut st = f.state.lock();
         let pid = st.xbar.port_for_engine(engine_id);
+        if !st.pending_crash_engines.contains(&engine_id) {
+            let _ = st.pending_crash_engines.push(engine_id, GFP_KERNEL);
+        }
         (KmsRef::from_state(&st), pid)
     };
     let crtc_idx = port_id.and_then(|pid| crtc_for_port(&f, pid));
-    if let Some(kms) = kms_ref {
-        if let Some(cidx) = crtc_idx {
-            // SAFETY: `kms` holds a `drm_dev_get()` ref and C shim guards with `drm_dev_enter`.
-            unsafe { shim::appledrm_kms_crtc_crashed(kms.as_ptr(), cidx) };
+    if let (Some(kms), Some(cidx)) = (kms_ref, crtc_idx) {
+        // SAFETY: `kms` holds a `drm_dev_get()` ref and C shim guards with `drm_dev_enter`.
+        unsafe { shim::appledrm_kms_crtc_crashed(kms.as_ptr(), cidx) };
+    }
+    let _ = workqueue::system_dfl().enqueue::<_, 1>(f);
+}
+
+/// Asynchronous coordinator-owned crash failover worker.
+fn run_crash_recovery(f: &DisplayFabric) {
+    loop {
+        let engine_id = {
+            let mut st = f.state.lock();
+            if st.pending_crash_engines.is_empty() {
+                break;
+            }
+            match st.pending_crash_engines.remove(0) {
+                Ok(eid) => eid,
+                Err(_) => break,
+            }
+        };
+
+        let target = {
+            let st = f.state.lock();
+            let eng = st.engines.iter().find(|e| e.id == engine_id).cloned();
+            let port_info = st.xbar.port_for_engine(engine_id).and_then(|pid| {
+                let lock = st
+                    .ports
+                    .iter()
+                    .find(|p| p.port.id() == pid)
+                    .map(|p| p.lock.clone())?;
+                Some((pid, lock))
+            });
+            (eng, port_info)
+        };
+
+        let (eng, Some((pid, port_lock))) = target else {
+            continue;
+        };
+
+        let (kms_ref, rerouted_eng) = {
+            let _guard = port_lock.lock();
+            let snap = {
+                let mut st = f.state.lock();
+                if st.xbar.port_for_engine(engine_id) != Some(pid) {
+                    None
+                } else {
+                    let _ = st.xbar.release_route(pid);
+                    let mut max_lanes = 0u32;
+                    let mut port_arc = None;
+                    if let Some(rp) = st.ports.iter_mut().find(|p| p.port.id() == pid) {
+                        max_lanes = rp.active_max_lanes;
+                        rp.active_max_lanes = 0;
+                        port_arc = Some(rp.port.clone());
+                    }
+                    port_arc.map(|p| (p, max_lanes, KmsRef::from_state(&st)))
+                }
+            };
+            let Some((port, max_lanes, kms)) = snap else {
+                continue;
+            };
+
+            let _ = port.sleep_phy();
+            if let Some(ref e) = eng {
+                e.disable_output();
+                e.detach_dptx_phy();
+                e.iomfb.mark_disconnected();
+            }
+
+            // Re-run plug path: prefers any healthy idle engine (with PHY attached!),
+            // falling back to a recoverable engine only if no healthy one is free.
+            let _ = handle_port_plug(f, pid, max_lanes);
+            let new_eng = f.state.lock().xbar.engine_for_port(pid);
+            (kms, new_eng)
+        };
+
+        // Retire/recover the failed engine now that its route has been released
+        // (unless the port re-claimed the exact same engine for single-engine recovery).
+        if let Some(ref e) = eng {
+            if rerouted_eng != Some(engine_id) {
+                if let Err(err) = e.retire_if(|| is_engine_unrouted(f, engine_id)) {
+                    pr_warn!(
+                        "appledrm: crashed engine {} retire/recover failed: {:?}\n",
+                        engine_id.0,
+                        err
+                    );
+                }
+            }
         }
-        if let Some(pid) = port_id {
-            // SAFETY: marks connector `link-status = BAD` and schedules async hotplug work.
-            unsafe { shim::appledrm_kms_set_link_status_bad(kms.as_ptr(), pid.0) };
+
+        if let Some(kms) = kms_ref {
+            if let Some(new_eid) = rerouted_eng {
+                pr_info!(
+                    "appledrm: engine {} crashed on port {}; routed to engine {}, setting link-status BAD\n",
+                    engine_id.0,
+                    pid.0,
+                    new_eid.0
+                );
+                // SAFETY: marks connector `link-status = BAD` on transition and emits uevent.
+                unsafe { shim::appledrm_kms_set_link_status_bad(kms.as_ptr(), pid.0) };
+            } else {
+                pr_warn!(
+                    "appledrm: engine {} crashed on port {}; no usable failover engine available\n",
+                    engine_id.0,
+                    pid.0
+                );
+                // SAFETY: notifies connector status change without entering a BAD modeset loop.
+                unsafe { shim::appledrm_kms_hotplug_event(kms.as_ptr(), pid.0) };
+            }
         }
+        reconcile_waiting_ports(f);
     }
 }
 
@@ -1384,15 +1629,13 @@ fn retire_idle_engines(f: &DisplayFabric) {
         .as_mut_slice()
         .sort_unstable_by_key(|e| (e.cfg.boot_retire_rank, e.id.0));
     for eng in idle_engines.iter() {
-        // Re-check before retiring in case a hotplug claimed this engine meanwhile.
-        let still_idle = f.state.lock().xbar.port_for_engine(eng.id).is_none();
-        if !still_idle {
-            continue;
-        }
-        if let Err(e) = eng.retire() {
+        let eid = eng.id;
+        // Re-check atomically under `eng.power_lock` in case a hotplug claimed
+        // this engine meanwhile.
+        if let Err(e) = eng.retire_if(|| is_engine_unrouted(f, eid)) {
             pr_warn!(
                 "appledrm: boot retirement of idle engine {} failed: {:?}\n",
-                eng.id.0,
+                eid.0,
                 e
             );
         }
@@ -1617,16 +1860,7 @@ impl platform::Driver for DisplayFabricDriver {
 impl Drop for DisplayFabricDriver {
     fn drop(&mut self) {
         if let Some(f) = fabric() {
-            // SAFETY: `boot_retire_work` is initialized in-place inside `DisplayFabric`.
-            unsafe {
-                let work =
-                    <DisplayFabric as kernel::workqueue::HasWork<DisplayFabric>>::raw_get_work(
-                        &*f as *const DisplayFabric as *mut DisplayFabric,
-                    );
-                kernel::bindings::cancel_delayed_work_sync(
-                    work.cast::<kernel::bindings::delayed_work>(),
-                );
-            }
+            cancel_fabric_works(&f);
             let (debugfs, kms_handle) = {
                 let mut st = f.state.lock();
                 let dbg = st.debugfs.take();

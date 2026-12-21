@@ -982,7 +982,7 @@ impl IomfbCore {
             if remaining == 0 {
                 // The frame stays on the call stack and firmware may still
                 // answer it later: mark offline + crashed and escalate to
-                // engine Failed(RpcTimeout) recovery.
+                // engine Dead(RpcTimeout) escalation.
                 st.offline = true;
                 self.crashed.store(true, Ordering::Release);
                 drop(st);

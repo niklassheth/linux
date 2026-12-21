@@ -37,7 +37,7 @@ use kernel::{
 
 use crate::config::PlaneCaps;
 use crate::engine::{
-    lifecycle::{EngineState, EngineUsability, FailKind},
+    lifecycle::{EngineState, FailKind},
     DcpEngine,
 };
 use crate::kms;
@@ -761,8 +761,8 @@ fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) -> bool 
             engines
                 .iter()
                 .find(|e| e.id == eid)
-                .map(|e| e.usability())
-                .unwrap_or(EngineUsability::Dead)
+                .map(|e| e.is_usable())
+                .unwrap_or(false)
         }) {
             Ok(route) => {
                 let eng = engines.iter().find(|e| e.id == route.engine).cloned();
@@ -989,7 +989,7 @@ fn reconcile_waiting_ports(f: &DisplayFabric) -> bool {
                 let has_free_eng = engines.iter().any(|e| {
                     xbar.can_route(wpid, e.id)
                         && xbar.port_for_engine(e.id).is_none()
-                        && e.usability() != EngineUsability::Dead
+                        && e.is_usable()
                 });
                 if has_free_eng {
                     found = Some((wpid, wlanes));
@@ -1367,7 +1367,7 @@ pub(crate) fn notify_engine_swap_complete(
     }
 }
 
-/// Escalates an IOMFB RPC timeout into engine `Failed(RpcTimeout)` state.
+/// Escalates an IOMFB RPC timeout into engine `Dead(RpcTimeout)` state.
 pub(crate) fn notify_engine_rpc_timeout(engine_id: EngineId) {
     if let Some(eng) = get_engine(engine_id) {
         eng.record_async_failure(FailKind::RpcTimeout);
@@ -1375,7 +1375,7 @@ pub(crate) fn notify_engine_rpc_timeout(engine_id: EngineId) {
     notify_engine_crashed(engine_id);
 }
 
-/// Escalates a terminal AFK endpoint failure into engine `Failed(EndpointDead)` state.
+/// Escalates a terminal AFK endpoint failure into engine `Dead(EndpointDead)` state.
 pub(crate) fn notify_engine_endpoint_dead(engine_id: EngineId) {
     if let Some(eng) = get_engine(engine_id) {
         eng.record_async_failure(FailKind::EndpointDead);
@@ -1471,20 +1471,19 @@ fn run_crash_recovery(f: &DisplayFabric) {
                 e.iomfb.mark_disconnected();
             }
 
-            // Re-run plug path: prefers any healthy idle engine (with PHY attached!),
-            // falling back to a recoverable engine only if no healthy one is free.
+            // Re-run plug path to fail over onto any remaining healthy idle engine
+            // (with PHY attached!).
             let _ = handle_port_plug(f, pid, max_lanes);
             let new_eng = f.state.lock().xbar.engine_for_port(pid);
             (kms, new_eng)
         };
 
-        // Retire/recover the failed engine now that its route has been released
-        // (unless the port re-claimed the exact same engine for single-engine recovery).
+        // Power down the dead engine cleanly now that its route has been released.
         if let Some(ref e) = eng {
-            if rerouted_eng != Some(engine_id) {
-                if let Err(err) = e.retire_if(|| is_engine_unrouted(f, engine_id)) {
+            if let Err(err) = e.retire_if(|| is_engine_unrouted(f, engine_id)) {
+                if err != EIO {
                     pr_warn!(
-                        "appledrm: crashed engine {} retire/recover failed: {:?}\n",
+                        "appledrm: crashed engine {} teardown failed: {:?}\n",
                         engine_id.0,
                         err
                     );
@@ -2012,7 +2011,7 @@ fn handle_debug_port_hpd(reader: &mut UserSliceReader) -> Result {
 }
 
 /// Engine lifecycle/fault-injection control (`/sys/kernel/debug/appledrm/engine_ctl`):
-/// `<engine_id> <wake|park|fault|recover>`.
+/// `<engine_id> <wake|park|fault>`.
 #[cfg(CONFIG_DRM_APPLE_DEBUG)]
 fn handle_debug_engine_ctl(reader: &mut UserSliceReader) -> Result {
     let mut kbuf = [0u8; 32];
@@ -2027,13 +2026,6 @@ fn handle_debug_engine_ctl(reader: &mut UserSliceReader) -> Result {
         "wake" => eng.wake_and_boot(),
         "park" => eng.retire(),
         "fault" => eng.force_fault_for_test(),
-        "recover" => {
-            eng.recover()?;
-            if let Some(f) = fabric() {
-                reconcile_waiting_ports(&f);
-            }
-            Ok(())
-        }
         _ => Err(EINVAL),
     }
 }

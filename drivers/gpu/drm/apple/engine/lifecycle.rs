@@ -9,18 +9,7 @@
 
 use kernel::prelude::*;
 
-/// Maximum consecutive recovery attempts (`Failed -> ColdOff -> Booting`) before
-/// an engine is treated as permanently unusable until driver rebind.
-///
-/// Currently `0`: on M4 (`t8132`), dropping `RtKit`/`apple_mbox` and
-/// power-gating `disp*_fe` after an unparked ASC crash allows ASC to restart,
-/// but firmware immediately crashes on `L2C_ERR_ADR` accessing its own text DVA
-/// (`0x10001c4c000`) because iBoot/TZ does not re-establish the firmware
-/// mapping. Treating `Failed(_)` as immediately `Dead` ensures the coordinator
-/// fails over directly to a healthy engine without wasting slow boot timeouts.
-pub(crate) const MAX_RECOVERY_ATTEMPTS: u32 = 0;
-
-/// Reason an engine entered [`EngineState::Failed`].
+/// Reason an engine entered [`EngineState::Dead`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum FailKind {
     /// Coprocessor reported an RTKit crash.
@@ -83,26 +72,16 @@ pub(crate) enum EngineState {
     Parked,
     /// Retained resume in progress (`rearm_retained` -> `boot_retained` -> AFK resume).
     Resuming,
-    /// Recoverable failure; `recover_to_cold_off_locked()` forces ASC stop,
-    /// drops votes, resets RTKit/AFK/IOMFB, and returns to `ColdOff`.
-    Failed(FailKind),
-}
-
-/// Suitability of an engine for crossbar route selection.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub(crate) enum EngineUsability {
-    /// Engine is healthy (`Unadopted`, `ColdOff`, `Parked`, `Running`).
-    Healthy,
-    /// Engine is in `Failed(_)` but still has recovery budget remaining.
-    Recoverable,
-    /// Engine has exhausted its recovery budget and must not be routed.
-    Dead,
+    /// Terminal failure: on Apple Silicon, restarting an ASC after an unparked
+    /// crash faults on `L2C_ERR_ADR` because iBoot/TZ does not re-establish the
+    /// firmware text mapping. A `Dead` engine is cleanly powered down on retire
+    /// and permanently excluded from routing until driver rebind.
+    Dead(FailKind),
 }
 
 /// Single authoritative power and lifecycle state owned by `DcpEngine::power_lock`.
 pub(crate) struct EnginePower {
     pub(crate) state: EngineState,
-    pub(crate) recovery_attempts: u32,
     pub(crate) fe_pm_held: bool,
     pub(crate) cpu_pm_held: bool,
     pub(crate) pmp_pm_held: bool,
@@ -124,7 +103,6 @@ impl EnginePower {
             state: EngineState::Unadopted {
                 asc_running: iboot_active,
             },
-            recovery_attempts: 0,
             fe_pm_held,
             cpu_pm_held,
             pmp_pm_held,
@@ -143,12 +121,6 @@ impl EnginePower {
             || self.dev_rpm_held
             || self.shared_pmgr_held
             || !self.dart_streams_disabled
-    }
-
-    /// Returns whether the engine has remaining recovery budget.
-    #[inline]
-    pub(crate) fn can_recover(&self) -> bool {
-        self.recovery_attempts < MAX_RECOVERY_ATTEMPTS
     }
 
     /// Transitions `Unadopted { .. } | ColdOff -> Booting`.
@@ -173,12 +145,11 @@ impl EnginePower {
         }
     }
 
-    /// Transitions `Booting | Resuming -> Running` and resets the recovery budget.
+    /// Transitions `Booting | Resuming -> Running`.
     pub(crate) fn finish_running(&mut self) -> Result<()> {
         match self.state {
             EngineState::Booting | EngineState::Resuming => {
                 self.state = EngineState::Running;
-                self.recovery_attempts = 0;
                 Ok(())
             }
             _ => Err(EINVAL),
@@ -207,13 +178,10 @@ impl EnginePower {
         }
     }
 
-    /// Transitions `Unadopted { .. } | Failed(_) | Parking | ColdOff -> ColdOff`.
+    /// Transitions `Unadopted { .. } | Parking | ColdOff -> ColdOff`.
     pub(crate) fn finish_cold_off(&mut self) -> Result<()> {
         match self.state {
-            EngineState::Unadopted { .. }
-            | EngineState::Failed(_)
-            | EngineState::Parking
-            | EngineState::ColdOff => {
+            EngineState::Unadopted { .. } | EngineState::Parking | EngineState::ColdOff => {
                 self.state = EngineState::ColdOff;
                 Ok(())
             }
@@ -221,8 +189,8 @@ impl EnginePower {
         }
     }
 
-    /// Moves the engine to `Failed(kind)` from any state.
-    pub(crate) fn mark_failed(&mut self, kind: FailKind) {
-        self.state = EngineState::Failed(kind);
+    /// Moves the engine to terminal `Dead(kind)` from any state.
+    pub(crate) fn mark_dead(&mut self, kind: FailKind) {
+        self.state = EngineState::Dead(kind);
     }
 }

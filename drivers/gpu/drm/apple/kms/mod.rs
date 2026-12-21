@@ -18,7 +18,6 @@ use kernel::prelude::*;
 use crate::config::BlankPolicy;
 use crate::coordinator;
 use crate::engine::iomfb::SwapSubmission;
-use crate::engine::lifecycle::EngineUsability;
 use crate::hw::wire_common::SWAP_SURFACES;
 use crate::engine::os_parser::ParsedTimingMode;
 use crate::iface::{ModeSelection, Rect};
@@ -400,7 +399,7 @@ unsafe extern "C" fn appledrm_rs_crtc_enable(
             port_id,
             e
         );
-        if eng.usability() == EngineUsability::Dead {
+        if !eng.is_usable() {
             return ENODEV.to_errno();
         }
         return e.to_errno();

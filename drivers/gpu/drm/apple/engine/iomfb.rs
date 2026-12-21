@@ -18,7 +18,7 @@ use kernel::prelude::*;
 use kernel::sync::{Arc, CondVar, Mutex};
 use kernel::time::{delay::fsleep, msecs_to_jiffies, Delta};
 
-use crate::common::mem::{MemEntryKind, MemTable, PhysRange, IOMMU_PAGE_SIZE};
+use crate::common::mem::{DcpBuffer, MemTable, PhysRange, IOMMU_PAGE_SIZE};
 use crate::common::parser::{parse_m3_timing_params, parse_refresh_intervals};
 use crate::common::swap::SwapTracker;
 use crate::config::{BacklightModel, ChipConfig, IomfbAbi};
@@ -69,17 +69,6 @@ impl Default for SwapSubmission {
     }
 }
 
-/// Coherent DMA allocation record tracked alongside `MemTable` for safe cleanup.
-#[derive(Copy, Clone)]
-struct DmaAllocRecord {
-    cpu_ptr: *mut u8,
-    dva: u64,
-    size: usize,
-}
-
-// SAFETY: `cpu_ptr` is only freed once when its `MemDescId` is released or dropped.
-unsafe impl Send for DmaAllocRecord {}
-
 /// Non-blocking nested startup continuation triggered by `D121`/`D120` (`boot_1`)
 /// on the RTKit thread without ever blocking the mailbox worker.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -108,7 +97,6 @@ const MAX_RESP_LEN: usize = 256;
 /// the same time through ordinary disjoint borrows.
 struct CbState {
     mem: MemTable,
-    dma_ptrs: [Option<DmaAllocRecord>; crate::common::mem::MAX_MAPPINGS],
     swaps: SwapTracker,
     /// Chunked property reassembly buffer (`D127`..`D129` on M4; `D126`..`D128` on M5).
     prop_buf: KVec<u8>,
@@ -162,7 +150,6 @@ impl IomfbState {
                 channels <- pin_init::init_array_from_fn(|_| ChannelStack::new()),
                 cb <- try_init!(CbState {
                     mem <- MemTable::init(),
-                    dma_ptrs <- pin_init::init_array_from_fn(|_| None),
                     swaps: SwapTracker::new(),
                     prop_buf: KVec::new(),
                     timing_modes: KVec::new(),
@@ -202,7 +189,7 @@ impl IomfbState {
 /// plus the host hooks, borrowed for the duration of one dispatch.
 struct CbHost<'a> {
     cfg: &'static ChipConfig,
-    ops: &'a EngineTransportBridge,
+    ops: &'a Arc<EngineTransportBridge>,
     st: &'a mut CbState,
     deferred_hotplug: Option<bool>,
     deferred_swap: Option<(u32, u64, u64)>,
@@ -385,6 +372,7 @@ impl IomfbCore {
             for ch in st.channels.iter_mut() {
                 *ch = ChannelStack::new();
             }
+            st.cb.mem.clear();
             st.cb.boot_step = BootStep::Idle;
             st.cb.boot_1_seen = false;
             st.cb.connected = false;
@@ -732,7 +720,7 @@ impl IomfbCore {
             let (res, hotplug, swap_done, timing_update) = {
                 let mut host = CbHost {
                     cfg: self.cfg,
-                    ops: &*self.ops,
+                    ops: &self.ops,
                     st: &mut st.cb,
                     deferred_hotplug: None,
                     deferred_swap: None,
@@ -1266,11 +1254,8 @@ impl IomfbCore {
 impl PinnedDrop for IomfbCore {
     fn drop(self: Pin<&mut Self>) {
         let mut st = self.state.lock();
-        for i in 0..crate::common::mem::MAX_MAPPINGS {
-            if let Some(rec) = st.cb.dma_ptrs[i].take() {
-                self.ops.dma_free_dcp(rec.cpu_ptr, rec.dva, rec.size);
-            }
-        }
+        // Unmap any active PIODMA mappings before freeing coherent DMA buffers.
+        st.cb.mem.clear();
         if !st.shmem_cpu.is_null() {
             self.ops
                 .dma_free_dcp(st.shmem_cpu, st.shmem_dva, SHMEM_SIZE);
@@ -1557,24 +1542,9 @@ fn cb_allocate_buffer(
         .checked_next_multiple_of(IOMMU_PAGE_SIZE)
         .ok_or(EINVAL)?;
 
-    let (cpu_ptr, dva) = host.ops.dma_alloc_dcp(mapped_size as usize)?;
-    let id = match host.st.mem.insert(MemEntryKind::DmaBuffer {
-        dva,
-        logical_size,
-        mapped_size,
-        piodma_mapped: false,
-    }) {
-        Ok(id) => id,
-        Err(e) => {
-            host.ops.dma_free_dcp(cpu_ptr, dva, mapped_size as usize);
-            return Err(e);
-        }
-    };
-    host.st.dma_ptrs[id.0 as usize] = Some(DmaAllocRecord {
-        cpu_ptr,
-        dva,
-        size: mapped_size as usize,
-    });
+    let buf = DcpBuffer::alloc(host.ops.clone(), mapped_size)?;
+    let dva = buf.dva();
+    let id = host.st.mem.insert(buf)?;
 
     match host.cfg.iomfb_abi {
         IomfbAbi::V27_3M5 => {
@@ -1643,19 +1613,7 @@ fn cb_release_mem_desc(
     let mut ok = 0u8;
     if raw_in.len() >= 4 {
         let id = u32::from_le_bytes([raw_in[0], raw_in[1], raw_in[2], raw_in[3]]);
-        if let Ok(entry) = host.st.mem.release(id) {
-            let MemEntryKind::DmaBuffer {
-                dva,
-                mapped_size,
-                piodma_mapped,
-                ..
-            } = entry;
-            if piodma_mapped {
-                host.ops.piodma_unmap(dva, mapped_size as usize);
-            }
-            if let Some(rec) = host.st.dma_ptrs[id as usize].take() {
-                host.ops.dma_free_dcp(rec.cpu_ptr, rec.dva, rec.size);
-            }
+        if host.st.mem.release(id).is_ok() {
             ok = 1;
         }
     }
@@ -1674,13 +1632,7 @@ fn cb_map_piodma(
     let req = MapBufReq::read_from_slice(
         &raw_in[..core::mem::size_of::<MapBufReq>().min(raw_in.len())],
     )?;
-    let (id, dva, mapped_size) = host.st.mem.validate_piodma_map(req.buffer.get())?;
-    let cpu_ptr = host.st.dma_ptrs[id.0 as usize]
-        .as_ref()
-        .map(|r| r.cpu_ptr)
-        .ok_or(EINVAL)?;
-    let (iova, mapped) = host.ops.piodma_map(cpu_ptr, dva, mapped_size as usize)?;
-    host.st.mem.set_piodma_mapped(id, mapped);
+    let (id, iova) = host.st.mem.map_piodma(req.buffer.get())?;
     let resp = MapBufRespV26 {
         buffer: Le32::new(id.0),
         dva: Le64::new(iova),
@@ -1698,19 +1650,15 @@ fn cb_unmap_piodma_v26(
     raw_in: &[u8],
     _raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
-    if raw_in.len() >= core::mem::size_of::<UnmapPiodmaReqV26>() {
-        let req = UnmapPiodmaReqV26::read_from_slice(
-            &raw_in[..core::mem::size_of::<UnmapPiodmaReqV26>()],
-        )?;
-        if let Ok((id, mapped_size)) = host
-            .st
-            .mem
-            .validate_piodma_unmap(req.buffer.get(), req.dva.get())
-        {
-            host.ops.piodma_unmap(req.dva.get(), mapped_size as usize);
-            host.st.mem.set_piodma_mapped(id, false);
-        }
+    if raw_in.len() < core::mem::size_of::<UnmapPiodmaReqV26>() {
+        return Err(EINVAL);
     }
+    let req = UnmapPiodmaReqV26::read_from_slice(
+        &raw_in[..core::mem::size_of::<UnmapPiodmaReqV26>()],
+    )?;
+    host.st
+        .mem
+        .unmap_piodma(req.buffer.get(), req.dva.get())?;
     Ok(CallbackAction::AckNow)
 }
 

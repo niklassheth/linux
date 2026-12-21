@@ -90,10 +90,25 @@ void appledrm_subsys_rtkit_unmap_iova(void *cpu_ptr)
 		memunmap(cpu_ptr);
 }
 
+static void appledrm_piodma_destroy_action(void *data)
+{
+	struct device *piodma_dev = data;
+
+	of_platform_device_destroy(piodma_dev, NULL);
+}
+
+static void appledrm_piodma_put_action(void *data)
+{
+	struct device *piodma_dev = data;
+
+	put_device(piodma_dev);
+}
+
 struct device *appledrm_subsys_get_piodma_dev(struct device *dev)
 {
 	struct device_node *np;
 	struct platform_device *pdev;
+	bool created = false;
 	int ret;
 
 	if (!dev || !dev->of_node)
@@ -112,6 +127,7 @@ struct device *appledrm_subsys_get_piodma_dev(struct device *dev)
 			of_node_put(np);
 			return NULL;
 		}
+		created = true;
 		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(42));
 		if (ret) {
 			of_platform_device_destroy(&pdev->dev, NULL);
@@ -126,6 +142,14 @@ struct device *appledrm_subsys_get_piodma_dev(struct device *dev)
 		}
 	}
 	of_node_put(np);
+
+	ret = devm_add_action_or_reset(dev,
+				       created ? appledrm_piodma_destroy_action
+					       : appledrm_piodma_put_action,
+				       &pdev->dev);
+	if (ret)
+		return NULL;
+
 	return &pdev->dev;
 }
 
@@ -162,8 +186,13 @@ int appledrm_subsys_piodma_map(struct device *piodma_dev, struct device *dcp_dev
 	mapped = iommu_map_sgtable(pio_dom, (unsigned long)dva, &sgt,
 				   IOMMU_READ | IOMMU_WRITE);
 	sg_free_table(&sgt);
-	if (mapped < 0 || (size_t)mapped != size)
-		return mapped < 0 ? (int)mapped : -EIO;
+	if (mapped < 0)
+		return (int)mapped;
+	if ((size_t)mapped != size) {
+		if (mapped > 0)
+			iommu_unmap(pio_dom, (unsigned long)dva, mapped);
+		return -EIO;
+	}
 
 	*iova_out = dva;
 	*mapped_out = true;

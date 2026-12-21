@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) The Gravity Linux Contributors
 
-//! Zero-trust DCP memory descriptor table and display-register allowlist.
+//! DCP memory descriptor table and display-register allowlist.
 //!
-//! Firmware never receives real kernel virtual addresses. Every allocation or
-//! register mapping is tracked behind an opaque [`MemDescId`] (`0..128`) and
-//! every physical-mapping request from firmware is bounds-checked against the
-//! DT-declared display register windows using overflow-safe arithmetic.
+//! Firmware never receives real kernel virtual addresses. Every allocation is
+//! owned by an RAII [`DcpBuffer`] inside [`MemTable`] behind an opaque
+//! [`MemDescId`] (`1..128`), guaranteeing PIODMA unmap-before-free on release,
+//! cold reset, and teardown.
+
+use core::ptr::NonNull;
 
 use kernel::prelude::*;
+use kernel::sync::Arc;
+
+use crate::engine::EngineTransportBridge;
 
 /// Maximum concurrent DCP memory descriptors (matches `DCP_MAX_MAPPINGS`).
 pub(crate) const MAX_MAPPINGS: usize = 128;
@@ -40,25 +45,85 @@ impl PhysRange {
     }
 }
 
-/// Kind of resource owned by an occupied [`MemTable`] slot.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub(crate) enum MemEntryKind {
-    /// Coherent DMA buffer allocated via `D451` (`allocate_buffer`).
-    DmaBuffer {
-        /// DVA assigned by the display DART.
-        dva: u64,
-        /// Requested size aligned to 4 KiB.
-        logical_size: u64,
-        /// Actual 16 KiB-aligned allocation size.
-        mapped_size: u64,
-        /// Whether currently mapped into the PIODMA IOMMU domain.
-        piodma_mapped: bool,
-    },
+/// RAII coherent DMA buffer allocated on behalf of DCP firmware (`D451`).
+///
+/// Dropping a `DcpBuffer` unmaps any active PIODMA IOMMU mapping *before*
+/// freeing the underlying coherent DMA allocation.
+pub(crate) struct DcpBuffer {
+    bridge: Arc<EngineTransportBridge>,
+    cpu_ptr: NonNull<u8>,
+    dva: u64,
+    mapped_size: u64,
+    piodma_mapped: bool,
 }
 
-/// Zero-trust slot table and display-register allowlist shared by all chips.
+// SAFETY: `DcpBuffer` uniquely owns its coherent DMA allocation and is only
+// accessed under `IomfbCore::state`.
+unsafe impl Send for DcpBuffer {}
+
+impl DcpBuffer {
+    /// Allocates a coherent DMA buffer of `mapped_size` bytes for DCP firmware.
+    pub(crate) fn alloc(bridge: Arc<EngineTransportBridge>, mapped_size: u64) -> Result<Self> {
+        let size = usize::try_from(mapped_size).map_err(|_| EINVAL)?;
+        let (raw, dva) = bridge.dma_alloc_dcp(size)?;
+        let cpu_ptr = NonNull::new(raw).ok_or(ENOMEM)?;
+        Ok(Self {
+            bridge,
+            cpu_ptr,
+            dva,
+            mapped_size,
+            piodma_mapped: false,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn cpu_ptr(&self) -> *mut u8 {
+        self.cpu_ptr.as_ptr()
+    }
+
+    #[inline]
+    pub(crate) fn dva(&self) -> u64 {
+        self.dva
+    }
+
+    #[inline]
+    pub(crate) fn mapped_size(&self) -> u64 {
+        self.mapped_size
+    }
+
+    /// Maps this buffer into the PIODMA IOMMU domain if not already mapped.
+    pub(crate) fn map_piodma(&mut self) -> Result<u64> {
+        if self.piodma_mapped {
+            return Ok(self.dva);
+        }
+        let (iova, mapped) =
+            self.bridge
+                .piodma_map(self.cpu_ptr.as_ptr(), self.dva, self.mapped_size as usize)?;
+        self.piodma_mapped = mapped;
+        Ok(iova)
+    }
+
+    /// Unmaps this buffer from the PIODMA IOMMU domain if currently mapped.
+    pub(crate) fn unmap_piodma(&mut self) {
+        if self.piodma_mapped {
+            self.bridge
+                .piodma_unmap(self.dva, self.mapped_size as usize);
+            self.piodma_mapped = false;
+        }
+    }
+}
+
+impl Drop for DcpBuffer {
+    fn drop(&mut self) {
+        self.unmap_piodma();
+        self.bridge
+            .dma_free_dcp(self.cpu_ptr.as_ptr(), self.dva, self.mapped_size as usize);
+    }
+}
+
+/// Single-owner slot table and display-register allowlist shared by all chips.
 pub(crate) struct MemTable {
-    slots: [Option<MemEntryKind>; MAX_MAPPINGS],
+    slots: [Option<DcpBuffer>; MAX_MAPPINGS],
     disp_regs: [Option<PhysRange>; MAX_DISP_REGISTERS],
     nr_disp_regs: usize,
 }
@@ -95,64 +160,60 @@ impl MemTable {
     }
 
     /// Reserves the lowest free non-zero [`MemDescId`] slot (`1..MAX_MAPPINGS`)
-    /// and stores `entry`. Slot `0` is reserved because DCP firmware treats
+    /// and stores `buf`. Slot `0` is reserved because DCP firmware treats
     /// `mem_desc_id == 0` as an allocation failure.
-    pub(crate) fn insert(&mut self, entry: MemEntryKind) -> Result<MemDescId> {
+    pub(crate) fn insert(&mut self, buf: DcpBuffer) -> Result<MemDescId> {
         for (i, slot) in self.slots.iter_mut().enumerate().skip(1) {
             if slot.is_none() {
-                *slot = Some(entry);
+                *slot = Some(buf);
                 return Ok(MemDescId(i as u32));
             }
         }
         Err(ENOSPC)
     }
 
-    /// Updates whether a `DmaBuffer` slot is currently mapped in the PIODMA IOMMU.
-    pub(crate) fn set_piodma_mapped(&mut self, id: MemDescId, mapped: bool) {
-        if let Some(Some(MemEntryKind::DmaBuffer { piodma_mapped, .. })) =
-            self.slots.get_mut(id.0 as usize)
-        {
-            *piodma_mapped = mapped;
-        }
-    }
-
-    /// Validates a firmware-supplied `buffer` ID for PIODMA mapping (`D201`).
-    pub(crate) fn validate_piodma_map(&self, raw_id: u64) -> Result<(MemDescId, u64, u64)> {
+    /// Maps the buffer identified by `raw_id` into PIODMA (`D201`).
+    pub(crate) fn map_piodma(&mut self, raw_id: u64) -> Result<(MemDescId, u64)> {
         let idx = usize::try_from(raw_id).map_err(|_| EINVAL)?;
         if idx == 0 {
             return Err(EINVAL);
         }
-        let entry = self.slots.get(idx).and_then(|s| *s).ok_or(EINVAL)?;
-        let MemEntryKind::DmaBuffer {
-            dva, mapped_size, ..
-        } = entry;
-        Ok((MemDescId(idx as u32), dva, mapped_size))
+        let buf = self.slots.get_mut(idx).and_then(|s| s.as_mut()).ok_or(EINVAL)?;
+        let iova = buf.map_piodma()?;
+        Ok((MemDescId(idx as u32), iova))
     }
 
-    /// Validates a firmware-supplied `(buffer, dva)` pair for PIODMA unmap (`D202`).
-    pub(crate) fn validate_piodma_unmap(&self, raw_id: u64, expected_dva: u64) -> Result<(MemDescId, u64)> {
+    /// Validates `(raw_id, expected_dva)` and unmaps it from PIODMA (`D202`).
+    pub(crate) fn unmap_piodma(&mut self, raw_id: u64, expected_dva: u64) -> Result<()> {
         let idx = usize::try_from(raw_id).map_err(|_| EINVAL)?;
         if idx == 0 {
             return Err(EINVAL);
         }
-        let entry = self.slots.get(idx).and_then(|s| *s).ok_or(EINVAL)?;
-        let MemEntryKind::DmaBuffer {
-            dva, mapped_size, ..
-        } = entry;
-        if dva != expected_dva {
+        let buf = self.slots.get_mut(idx).and_then(|s| s.as_mut()).ok_or(EINVAL)?;
+        if buf.dva() != expected_dva {
             return Err(EINVAL);
         }
-        Ok((MemDescId(idx as u32), mapped_size))
+        buf.unmap_piodma();
+        Ok(())
     }
 
-    /// Releases a firmware-supplied `mem_desc_id` (`D454`/`D456`), guarding
-    /// against out-of-range IDs and double-frees.
-    pub(crate) fn release(&mut self, raw_id: u32) -> Result<MemEntryKind> {
+    /// Releases a firmware-supplied `mem_desc_id` (`D454`/`D456`), unmapping
+    /// PIODMA and freeing the coherent DMA allocation via `DcpBuffer::drop`.
+    pub(crate) fn release(&mut self, raw_id: u32) -> Result<()> {
         let idx = usize::try_from(raw_id).map_err(|_| EINVAL)?;
         if idx == 0 {
             return Err(EINVAL);
         }
         let slot = self.slots.get_mut(idx).ok_or(EINVAL)?;
-        slot.take().ok_or(ENOENT)
+        let buf = slot.take().ok_or(ENOENT)?;
+        drop(buf);
+        Ok(())
+    }
+
+    /// Releases every firmware-allocated buffer (called on cold reset/teardown).
+    pub(crate) fn clear(&mut self) {
+        for slot in self.slots.iter_mut() {
+            let _ = slot.take();
+        }
     }
 }

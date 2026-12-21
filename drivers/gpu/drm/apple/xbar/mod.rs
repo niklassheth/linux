@@ -88,16 +88,18 @@ impl DisplayXbar {
         Ok(())
     }
 
-    /// Returns a bitmask of `EngineId`s that can drive `port` (for DRM `possible_crtcs`).
-    pub(crate) fn possible_engines_mask(&self, port: PortId) -> u32 {
-        let inner = self.inner.lock();
-        let mut mask = 0u32;
-        for edge in inner.edges.iter() {
-            if edge.port == port && edge.engine.0 < 32 {
-                mask |= 1u32 << edge.engine.0;
-            }
-        }
-        mask
+    /// Returns whether `port` has at least one hardware crossbar edge.
+    pub(crate) fn has_edges_for_port(&self, port: PortId) -> bool {
+        self.inner.lock().edges.iter().any(|e| e.port == port)
+    }
+
+    /// Returns whether `engine` can drive `port` via a registered crossbar edge.
+    pub(crate) fn can_route(&self, port: PortId, engine: EngineId) -> bool {
+        self.inner
+            .lock()
+            .edges
+            .iter()
+            .any(|e| e.port == port && e.engine == engine)
     }
 
     /// Claims an idle reachable engine for `port`, preferring healthy engines over
@@ -116,6 +118,10 @@ impl DisplayXbar {
 
         if let Some(existing) = inner.active.iter().find(|r| r.port == port) {
             return Ok(*existing);
+        }
+
+        if !inner.edges.iter().any(|e| e.port == port) {
+            return Err(ENODEV);
         }
 
         if inner.max_active_displays > 0

@@ -125,6 +125,7 @@ struct appledrm_kms_handle {
 	struct drm_device drm;
 	struct work_struct hpd_work;
 	unsigned long hpd_port_mask;
+	unsigned long bad_link_port_mask;
 	struct resource scanout_pool;
 	bool scanout_pool_attached;
 	u32 nr_crtcs;
@@ -137,8 +138,18 @@ static void appledrm_hpd_work_fn(struct work_struct *work)
 {
 	struct appledrm_kms_handle *kms =
 		container_of(work, struct appledrm_kms_handle, hpd_work);
+	unsigned long bad_mask = xchg(&kms->bad_link_port_mask, 0);
 	unsigned long mask = xchg(&kms->hpd_port_mask, 0);
 	unsigned int i;
+
+	if (bad_mask) {
+		drm_modeset_lock(&kms->drm.mode_config.connection_mutex, NULL);
+		for_each_set_bit(i, &bad_mask, kms->nr_ports)
+			drm_connector_set_link_status_property(&kms->conns[i].base,
+							       DRM_MODE_LINK_STATUS_BAD);
+		drm_modeset_unlock(&kms->drm.mode_config.connection_mutex);
+		mask |= bad_mask;
+	}
 
 	for_each_set_bit(i, &mask, kms->nr_ports)
 		drm_connector_helper_hpd_irq_event(&kms->conns[i].base);
@@ -1211,8 +1222,7 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 		ac->width_mm = pi->width_mm;
 		ac->height_mm = pi->height_mm;
 
-		ac->encoder.possible_crtcs = pi->possible_crtcs ? pi->possible_crtcs
-								: GENMASK(topo->nr_crtcs - 1, 0);
+		ac->encoder.possible_crtcs = pi->possible_crtcs;
 		ret = drmm_encoder_init(&kms->drm, &ac->encoder, NULL, DRM_MODE_ENCODER_TMDS,
 					"dcp-enc-%u", pi->port_id);
 		if (ret)
@@ -1471,6 +1481,8 @@ void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, 
 
 void appledrm_kms_crtc_crashed(struct appledrm_kms_handle *kms, u32 crtc_idx)
 {
+	struct appledrm_crtc *ac;
+	unsigned long flags;
 	int idx;
 
 	if (!kms || crtc_idx >= kms->nr_crtcs)
@@ -1478,6 +1490,30 @@ void appledrm_kms_crtc_crashed(struct appledrm_kms_handle *kms, u32 crtc_idx)
 	if (!drm_dev_enter(&kms->drm, &idx))
 		return;
 
-	appledrm_crtc_drain_pending_event(&kms->crtcs[crtc_idx]);
+	ac = &kms->crtcs[crtc_idx];
+	appledrm_crtc_drain_pending_event(ac);
+	hrtimer_cancel(&ac->vblank_timer);
+	spin_lock_irqsave(&ac->vblank_lock, flags);
+	ac->vblank_period = 0;
+	ac->vblank_last_ts = 0;
+	spin_unlock_irqrestore(&ac->vblank_lock, flags);
+	drm_dev_exit(idx);
+}
+
+void appledrm_kms_set_link_status_bad(struct appledrm_kms_handle *kms, u32 port_id)
+{
+	int idx;
+	u32 i;
+
+	if (!kms || !drm_dev_enter(&kms->drm, &idx))
+		return;
+
+	for (i = 0; i < kms->nr_ports; i++) {
+		if (kms->conns[i].port_id == port_id) {
+			set_bit(i, &kms->bad_link_port_mask);
+			schedule_work(&kms->hpd_work);
+			break;
+		}
+	}
 	drm_dev_exit(idx);
 }

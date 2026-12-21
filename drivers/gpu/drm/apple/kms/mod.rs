@@ -4,6 +4,9 @@
 //! Rust DRM KMS bridge: handles every atomic check, modeset, multi-plane swap
 //! flush, CTM upload, connector detection, mode list population, and 24 MHz
 //! hardware-timestamp vblank conversion called by `shim/kms_shim.c`.
+//!
+//! KMS talks exclusively in `(crtc_idx, PortId)`; DCP engine assignment and
+//! failover are owned internally by [`crate::coordinator`].
 
 pub(crate) mod color;
 pub(crate) mod plane;
@@ -20,7 +23,6 @@ use crate::kms::color::{build_ctm_matrix_req, select_color_mode};
 use crate::kms::plane::{build_surface, validate_planes, PlaneFrameDesc};
 use crate::port::PortId;
 use crate::shim::{self, KmsModeDesc, KmsPlaneDesc};
-use crate::xbar::EngineId;
 
 /// Apple Silicon DCP firmware timebase frequency (`S3_4_C15_C10_6`: 24 MHz).
 const APPLE_FW_CLOCK_HZ: u64 = 24_000_000;
@@ -173,8 +175,10 @@ unsafe extern "C" fn appledrm_rs_connector_get_modes(
     limit as c_int
 }
 
-/// CRTC `atomic_check` hook validating connector->engine routing and all active
-/// planes against `ChipConfig::plane_caps`.
+/// CRTC `atomic_check` hook validating active planes against `PlaneCaps`.
+///
+/// Virtual CRTC slots (`0..nr_crtcs`) bind dynamically to any advertised port;
+/// `atomic_check` never rejects a compositor's choice of an advertised CRTC.
 #[no_mangle]
 unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
     crtc_idx: u32,
@@ -182,19 +186,22 @@ unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
     planes: *const KmsPlaneDesc,
     nr_planes: u32,
 ) -> c_int {
-    let target_eid = EngineId(crtc_idx);
-    let Some(eng) = coordinator::get_engine(target_eid) else {
-        return -19; // -ENODEV
-    };
-    if port_id != u32::MAX {
-        match coordinator::engine_for_port(PortId(port_id)) {
-            Some(routed) if routed.id == target_eid => {}
-            _ => return -22, // -EINVAL: port is not currently routed to this CRTC
-        }
+    if crtc_idx >= coordinator::nr_crtcs() {
+        return EINVAL.to_errno();
     }
     if nr_planes == 0 || planes.is_null() {
         return 0;
     }
+    let caps = if port_id != u32::MAX {
+        coordinator::engine_for_port(PortId(port_id))
+            .map(|e| e.cfg.plane_caps)
+            .or_else(coordinator::default_plane_caps)
+    } else {
+        coordinator::default_plane_caps()
+    };
+    let Some(caps) = caps else {
+        return ENODEV.to_errno();
+    };
     let count = (nr_planes as usize).min(SWAP_SURFACES);
     // SAFETY: caller passes a valid array of `nr_planes` descriptors.
     let raw_slice = unsafe { core::slice::from_raw_parts(planes, count) };
@@ -216,13 +223,14 @@ unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
     for i in 0..count {
         parsed[i] = convert_plane_desc(&raw_slice[i]);
     }
-    match validate_planes(&eng.cfg.plane_caps, &parsed[..count]) {
+    match validate_planes(&caps, &parsed[..count]) {
         Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
 }
 
-/// CRTC `atomic_enable` hook selecting matching timing + color mode and powering output on.
+/// CRTC `atomic_enable` hook binding virtual `crtc_idx <-> PortId(port_id)`,
+/// selecting matching timing + color mode, and powering output on.
 #[no_mangle]
 extern "C" fn appledrm_rs_crtc_enable(
     crtc_idx: u32,
@@ -231,14 +239,18 @@ extern "C" fn appledrm_rs_crtc_enable(
     vdisplay: u32,
     vrefresh_hz: u32,
 ) {
-    let Some(fab) = coordinator::routed_fabric() else {
+    let pid = PortId(port_id);
+    coordinator::bind_crtc(crtc_idx, pid);
+
+    let Some(port_lock) = coordinator::port_lock_handle(pid) else {
         return;
     };
-    let _route = fab.lock();
-    let Some(eng) = routed_engine(crtc_idx, port_id) else {
+    let _guard = port_lock.lock();
+
+    let Some(eng) = coordinator::engine_for_port(pid) else {
         return;
     };
-    let port = coordinator::get_port(PortId(port_id));
+    let port = coordinator::get_port(pid);
     let notch = port.as_ref().map(|p| p.panel_notch_height()).unwrap_or(0);
     let hw_vdisplay = vdisplay.saturating_add(notch);
 
@@ -249,7 +261,7 @@ extern "C" fn appledrm_rs_crtc_enable(
                 pr_warn!("appledrm: port {} wake_phy failed: {:?}\n", port_id, e);
             }
             if let Err(e) = eng.wake_and_boot() {
-                pr_err!("appledrm: engine {} wake failed: {:?}\n", crtc_idx, e);
+                pr_err!("appledrm: crtc {} port {} wake failed: {:?}\n", crtc_idx, port_id, e);
                 return;
             }
         }
@@ -290,8 +302,9 @@ extern "C" fn appledrm_rs_crtc_enable(
     let (color_id, boot_color_id) = select_color_mode(color_slice).unwrap_or((0, None));
     if let Some(cm) = color_slice.iter().find(|c| c.id == color_id) {
         pr_info!(
-            "appledrm: engine {} mode {}x{}@{}Hz timing={} color={} (enc={} depth={} eotf={} range={} col={} boot={:?})\n",
+            "appledrm: crtc {} port {} mode {}x{}@{}Hz timing={} color={} (enc={} depth={} eotf={} range={} col={} boot={:?})\n",
             crtc_idx,
+            port_id,
             tm.h.active,
             tm.v.active,
             tm.vrefresh_hz(),
@@ -313,7 +326,12 @@ extern "C" fn appledrm_rs_crtc_enable(
         mode_vrr: tm.is_vrr(),
     };
     if let Err(e) = eng.enable_output(sel) {
-        pr_warn!("appledrm: engine {} enable_output failed: {:?}\n", crtc_idx, e);
+        pr_warn!(
+            "appledrm: crtc {} port {} enable_output failed: {:?}\n",
+            crtc_idx,
+            port_id,
+            e
+        );
     } else {
         let (lead_nclks, period_nclks) = eng.iomfb.timing_params();
         if lead_nclks != 0 || period_nclks != 0 {
@@ -322,42 +340,37 @@ extern "C" fn appledrm_rs_crtc_enable(
     }
 }
 
-/// CRTC `atomic_disable` hook aborting swaps and powering down display pipe.
+/// CRTC `atomic_disable` hook aborting swaps, powering down display pipe,
+/// and unbinding virtual `crtc_idx <-> PortId(port_id)`.
 #[no_mangle]
 extern "C" fn appledrm_rs_crtc_disable(crtc_idx: u32, port_id: u32) {
-    let Some(fab) = coordinator::routed_fabric() else {
-        return;
-    };
-    let _route = fab.lock();
-    // An engine whose port went away was already shut off by the unplug.
-    let Some(eng) = routed_engine(crtc_idx, port_id) else {
-        return;
-    };
-    eng.disable_output();
-    if let Some(port) = coordinator::get_port(PortId(port_id)) {
-        if port.has_fixed_sink() && eng.cfg.park_on_blank {
-            if let Err(e) = eng.park() {
-                pr_warn!("appledrm: engine {} park failed: {:?}\n", crtc_idx, e);
+    let pid = PortId(port_id);
+    if let Some(port_lock) = coordinator::port_lock_handle(pid) {
+        let _guard = port_lock.lock();
+        // An engine whose port went away was already shut off by the unplug.
+        if let Some(eng) = coordinator::engine_for_port(pid) {
+            eng.disable_output();
+            if let Some(port) = coordinator::get_port(pid) {
+                if port.has_fixed_sink() && eng.cfg.park_on_blank {
+                    if let Err(e) = eng.park() {
+                        pr_warn!(
+                            "appledrm: crtc {} port {} park failed: {:?}\n",
+                            crtc_idx,
+                            port_id,
+                            e
+                        );
+                    }
+                    let _ = port.sleep_phy();
+                }
             }
-            let _ = port.sleep_phy();
         }
     }
-}
-
-/// Returns the engine behind CRTC `crtc_idx` if `port_id` is routed to it.
-/// Only stable while the caller holds the fabric's routing lock.
-fn routed_engine(crtc_idx: u32, port_id: u32) -> Option<kernel::sync::Arc<crate::engine::DcpEngine>> {
-    let eng = coordinator::engine_for_port(PortId(port_id))?;
-    if eng.id == EngineId(crtc_idx) {
-        Some(eng)
-    } else {
-        None
-    }
+    coordinator::unbind_crtc(crtc_idx, pid);
 }
 
 /// CRTC `atomic_flush` hook submitting up to 4 planes + optional CTM + staged
-/// panel brightness to firmware. Returns the id of the submitted swap, or a
-/// negative errno if no swap was submitted.
+/// panel brightness to firmware. Lock-free with respect to other ports and
+/// hotplugs: clones the port's routed engine snapshot and submits directly.
 #[no_mangle]
 unsafe extern "C" fn appledrm_rs_crtc_flush(
     crtc_idx: u32,
@@ -367,12 +380,9 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
     has_ctm: bool,
     ctm9: *const u64,
 ) -> i64 {
-    let Some(fab) = coordinator::routed_fabric() else {
-        return ENODEV.to_errno() as i64;
-    };
-    let _route = fab.lock();
-    // The port may have been unplugged since the commit was checked.
-    let Some(eng) = routed_engine(crtc_idx, port_id) else {
+    let pid = PortId(port_id);
+    // Short snapshot lookup: never holds any fabric/routing lock across RPCs.
+    let Some(eng) = coordinator::engine_for_port(pid) else {
         return ENODEV.to_errno() as i64;
     };
 
@@ -385,7 +395,7 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
 
     let mut sub = SwapSubmission::default();
     let mut notch = 0u32;
-    let port = coordinator::get_port(PortId(port_id));
+    let port = coordinator::get_port(pid);
     if let Some(port) = port.as_ref() {
         sub.brightness_nits = port.take_pending_nits();
         sub.max_nits = port.panel_max_nits();
@@ -414,7 +424,12 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
     match eng.submit_swap(&sub) {
         Ok(swap_id) => swap_id as i64,
         Err(e) => {
-            pr_warn!("appledrm: engine {} submit_swap failed: {:?}\n", crtc_idx, e);
+            pr_warn!(
+                "appledrm: crtc {} port {} submit_swap failed: {:?}\n",
+                crtc_idx,
+                port_id,
+                e
+            );
             if sub.brightness_nits.is_some() {
                 if let Some(port) = port.as_ref() {
                     port.restage_nits();

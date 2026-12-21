@@ -151,6 +151,15 @@ fn timing_mode_to_kms_desc(m: &ParsedTimingMode, notch: u32) -> KmsModeDesc {
     }
 }
 
+fn timing_mode_allowed(m: &ParsedTimingMode, skip_fractional: bool) -> bool {
+    if !skip_fractional || m.v.precise_sync_rate <= 0 {
+        return true;
+    }
+    let rate = m.v.precise_sync_rate as u64;
+    let nearest_int = (rate + 0x8000) & !0xffffu64;
+    rate.abs_diff(nearest_int) < 0x0400
+}
+
 /// Resolves a DRM display mode back to the exact firmware `TimingMode`.
 ///
 /// First matches all 9 timing fields identically (distinguishing fractional
@@ -162,8 +171,12 @@ fn match_timing_mode<'a>(
     modes: &'a [ParsedTimingMode],
     req: &KmsModeDesc,
     notch: u32,
+    skip_fractional: bool,
 ) -> Option<&'a ParsedTimingMode> {
     if let Some(exact) = modes.iter().find(|m| {
+        if !timing_mode_allowed(m, skip_fractional) {
+            return false;
+        }
         let d = timing_mode_to_kms_desc(m, notch);
         d.clock_khz == req.clock_khz
             && d.hdisplay == req.hdisplay
@@ -180,6 +193,9 @@ fn match_timing_mode<'a>(
 
     let mut best: Option<(&ParsedTimingMode, u32)> = None;
     for m in modes {
+        if !timing_mode_allowed(m, skip_fractional) {
+            continue;
+        }
         let d = timing_mode_to_kms_desc(m, notch);
         let v_matches = d.vdisplay == req.vdisplay || m.v.active == req.vdisplay as u32;
         if d.hdisplay != req.hdisplay || !v_matches {
@@ -215,14 +231,22 @@ unsafe extern "C" fn appledrm_rs_connector_get_modes(
     let Ok(modes) = eng.iomfb.timing_modes() else {
         return 0;
     };
+    let skip_fractional = eng.cfg.skip_fractional_refresh_modes;
 
-    let limit = modes.len().min(max_modes as usize);
     // SAFETY: caller guarantees `out_modes` has space for `max_modes` elements.
-    let out_slice = unsafe { core::slice::from_raw_parts_mut(out_modes, limit) };
-    for i in 0..limit {
-        out_slice[i] = timing_mode_to_kms_desc(&modes[i], notch);
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out_modes, max_modes as usize) };
+    let mut written = 0usize;
+    for m in modes.iter() {
+        if written >= out_slice.len() {
+            break;
+        }
+        if !timing_mode_allowed(m, skip_fractional) {
+            continue;
+        }
+        out_slice[written] = timing_mode_to_kms_desc(m, notch);
+        written += 1;
     }
-    limit as c_int
+    written as c_int
 }
 
 /// CRTC `atomic_check` hook validating active mode and planes against `PlaneCaps`.
@@ -251,7 +275,14 @@ unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
                         .unwrap_or(0);
                     // SAFETY: `mode` is non-null and valid for the duration of this call.
                     let req = unsafe { &*mode };
-                    if match_timing_mode(&modes, req, notch).is_none() {
+                    if match_timing_mode(
+                        &modes,
+                        req,
+                        notch,
+                        eng.cfg.skip_fractional_refresh_modes,
+                    )
+                    .is_none()
+                    {
                         return EINVAL.to_errno();
                     }
                 }
@@ -346,7 +377,12 @@ unsafe extern "C" fn appledrm_rs_crtc_enable(
         Ok(m) => m,
         Err(e) => return e.to_errno(),
     };
-    let Some(tm) = match_timing_mode(&modes, req, notch) else {
+    let Some(tm) = match_timing_mode(
+        &modes,
+        req,
+        notch,
+        eng.cfg.skip_fractional_refresh_modes,
+    ) else {
         pr_err!(
             "appledrm: crtc {} port {} requested mode {}x{} ({} kHz) does not match any firmware mode\n",
             crtc_idx,

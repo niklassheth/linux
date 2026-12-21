@@ -35,6 +35,9 @@ pub(crate) enum BlankPolicy {
     /// Clear surfaces, power down the display pipe via `SetPowerState(0)`,
     /// and (for fixed-sink panels) park the coprocessor and drop its PHY.
     PowerOffAndPark,
+    /// Clear surfaces and power down the display link via `SetPowerState(0)`,
+    /// keeping the coprocessor and PHY online for fast `SetPowerState(1)` wake.
+    PowerOffLink,
     /// Keep the live panel link up without calling `SetPowerState(0)`
     /// (used where link re-bringup after `SetPowerState(0)` requires
     /// exclave/calibration state); blank by clearing surfaces and driving
@@ -148,6 +151,10 @@ pub(crate) struct ChipConfig {
     pub(crate) blank_policy: BlankPolicy,
     /// Display power-on RPC behavior.
     pub(crate) power_on_policy: PowerOnPolicy,
+    /// Omit duplicate fractional refresh-rate timing modes (e.g. 59.94 / 47.95 Hz
+    /// alongside 60 / 48 Hz) whose fractional `precise_sync_rate` is unsupported
+    /// by the panel's APT/PTUC mode table.
+    pub(crate) skip_fractional_refresh_modes: bool,
     /// Order in which unrouted engines are retired after boot: lower ranks
     /// first, engine index within a rank. The primary engine goes last.
     pub(crate) boot_retire_rank: u8,
@@ -172,6 +179,7 @@ impl ChipConfig {
         abort_swaps_on_blank: true,
         blank_policy: BlankPolicy::PowerOffAndPark,
         power_on_policy: PowerOnPolicy::STANDARD,
+        skip_fractional_refresh_modes: false,
         boot_retire_rank: 0,
     };
 
@@ -200,6 +208,7 @@ impl ChipConfig {
         abort_swaps_on_blank: true,
         blank_policy: BlankPolicy::PowerOffAndPark,
         power_on_policy: PowerOnPolicy::STANDARD,
+        skip_fractional_refresh_modes: false,
         boot_retire_rank: 0,
     };
 
@@ -246,6 +255,7 @@ impl ChipConfig {
         abort_swaps_on_blank: false,
         blank_policy: BlankPolicy::PowerOffAndPark,
         power_on_policy: PowerOnPolicy::STANDARD,
+        skip_fractional_refresh_modes: false,
         boot_retire_rank: 0,
     };
 
@@ -273,8 +283,9 @@ impl ChipConfig {
         num_dptx_ports: 0,
         backlight_model: BacklightModel::OledPanel,
         audio_cmds: None,
-        blank_policy: BlankPolicy::KeepLinkZeroNits,
+        blank_policy: BlankPolicy::PowerOffLink,
         power_on_policy: PowerOnPolicy::OOB_RESTORE_MODE,
+        skip_fractional_refresh_modes: true,
         ..Self::T8142_EXT
     };
 }

@@ -1097,10 +1097,10 @@ impl IomfbCore {
 
     fn prepare_retained_sleep_locked(&self, txn: &TxnGuard<'_>) -> Result<()> {
         let abi = self.cfg.iomfb_abi.table();
-        let (ever_used, was_powered) = {
+        let (ever_used, need_power_off) = {
             let mut st = self.state.lock();
             let used = st.ever_powered_on;
-            let pwr = st.power_state != 0;
+            let pwr = st.power_state != 0 || st.cb.connected;
             st.ever_powered_on = false;
             st.active_mode = None;
             st.surfaces_cleared = false;
@@ -1108,8 +1108,8 @@ impl IomfbCore {
             st.last_max_nits = 0;
             (used, pwr)
         };
-        if ever_used {
-            if self.cfg.quiesce_device_before_retained_sleep {
+        if ever_used || need_power_off {
+            if ever_used && self.cfg.quiesce_device_before_retained_sleep {
                 if let Some(tag) = abi.set_display_device {
                     let _ = self.call_typed::<Le32, Le32>(
                         txn,
@@ -1120,7 +1120,7 @@ impl IomfbCore {
                     );
                 }
             }
-            if was_powered {
+            if need_power_off {
                 let _ = self.set_power_state_locked(txn, false);
             }
             // Brief settle between display-off and retained sleep RPC.
@@ -1274,8 +1274,11 @@ impl IomfbCore {
     /// pipe off, as one transaction.
     pub(crate) fn blank(&self) {
         let mut txn = self.txn.lock();
-        if self.state.lock().power_state == 0 {
-            return;
+        {
+            let st = self.state.lock();
+            if st.power_state == 0 && !st.cb.connected {
+                return;
+            }
         }
         let keep_link = self.cfg.blank_policy == BlankPolicy::KeepLinkZeroNits;
         let _ = self.submit_swap_locked(

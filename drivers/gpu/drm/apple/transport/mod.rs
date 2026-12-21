@@ -15,6 +15,8 @@ pub(crate) mod system;
 pub(crate) mod endpoints {
     /// System / powerlog AFK endpoint.
     pub(crate) const SYSTEM: u8 = 0x20;
+    /// Firmware test-service AFK endpoint (`test-service`).
+    pub(crate) const TEST: u8 = 0x21;
     /// DCP expert / diagnostics AFK endpoint.
     pub(crate) const DCP_EXPERT: u8 = 0x22;
     /// Internal iBoot `disp0-service` AFK endpoint.
@@ -29,14 +31,18 @@ pub(crate) mod endpoints {
     pub(crate) const DPDEV: u8 = 0x27;
     /// DP/HDMI AV service (EDID) AFK endpoint (`dcpav-service-epic`).
     pub(crate) const DPAVSERV: u8 = 0x28;
-    /// DP/HDMI audio & CEC AFK endpoint (`dcpav-audio-interface-epic`).
+    /// DP/HDMI audio & CEC AFK endpoint (`dcpav-audio-interface-epic` or `dcpav-device-epic`).
     pub(crate) const AV: u8 = 0x29;
+    /// Auxiliary compact endpoint 0x2a (DPTX on `t8132`/`t6040`/`t8142`, `dcpav-service-epic` on internal panel).
+    pub(crate) const EPIC2A: u8 = 0x2a;
     /// HDCP interface AFK endpoint (`dcpdptx-hdcp-interface`).
     pub(crate) const HDCP: u8 = 0x2b;
-    /// Auxiliary compact endpoint 0x2c (or DPTX on `t6041-dcpext`).
+    /// Auxiliary compact endpoint 0x2c (or DPTX on `t6041`/`t6050` external engines).
     pub(crate) const EPIC2C: u8 = 0x2c;
     /// Remote allocator AFK endpoint.
     pub(crate) const REMOTE_ALLOC: u8 = 0x2d;
+    /// Metadata / display manager AFK endpoint (`md-manager` on internal PROLED DCP).
+    pub(crate) const MD_MANAGER: u8 = 0x31;
     /// IOMFB 6-context shared-memory RPC endpoint.
     pub(crate) const IOMFB: u8 = 0x37;
 }

@@ -49,9 +49,10 @@ use crate::transport::{
     endpoints::{
         AV as AV_ENDPOINT, DCP_EXPERT as EXPERT_ENDPOINT, DISP0 as DISP0_ENDPOINT,
         DPAVCTRL as DPAVCTRL_ENDPOINT, DPAVSERV as DPAVSERV_ENDPOINT, DPDEV as DPDEV_ENDPOINT,
-        DPSAC as DPSAC_ENDPOINT, EPIC25 as EPIC25_ENDPOINT, EPIC2C as EPIC2C_ENDPOINT,
-        HDCP as HDCP_ENDPOINT, IOMFB as IOMFB_ENDPOINT, REMOTE_ALLOC as REMOTEALLOC_ENDPOINT,
-        SYSTEM as SYSTEM_ENDPOINT,
+        DPSAC as DPSAC_ENDPOINT, EPIC25 as EPIC25_ENDPOINT, EPIC2A as EPIC2A_ENDPOINT,
+        EPIC2C as EPIC2C_ENDPOINT, HDCP as HDCP_ENDPOINT, IOMFB as IOMFB_ENDPOINT,
+        MD_MANAGER as MD_MANAGER_ENDPOINT, REMOTE_ALLOC as REMOTEALLOC_ENDPOINT,
+        SYSTEM as SYSTEM_ENDPOINT, TEST as TEST_ENDPOINT,
     },
     system::{AuxEndpointHandler, IbootEndpointHandler, SystemEndpointHandler},
 };
@@ -1544,16 +1545,20 @@ impl platform::Driver for DcpEngineDriver {
         }
         let aux = Arc::new(AuxEndpointHandler, GFP_KERNEL)?;
         for &aux_ep in &[
+            TEST_ENDPOINT,
             EXPERT_ENDPOINT,
             DPAVCTRL_ENDPOINT,
             EPIC25_ENDPOINT,
             DPSAC_ENDPOINT,
             DPDEV_ENDPOINT,
+            AV_ENDPOINT,
+            EPIC2A_ENDPOINT,
             HDCP_ENDPOINT,
             EPIC2C_ENDPOINT,
             REMOTEALLOC_ENDPOINT,
+            MD_MANAGER_ENDPOINT,
         ] {
-            if aux_ep != cfg.dptx_endpoint {
+            if !afk_eps.iter().any(|(ep, _)| *ep == aux_ep) {
                 afk_eps.push(
                     (
                         aux_ep,
@@ -1568,7 +1573,7 @@ impl platform::Driver for DcpEngineDriver {
                 )?;
             }
         }
-        // Keep `afk_eps` sorted ascending (`0x20..0x2d`) so `iter()` walks
+        // Keep `afk_eps` sorted ascending (`0x20..0x31`) so `iter()` walks
         // ascending on wake and `iter().rev()` walks descending on retire!
         afk_eps.as_mut_slice().sort_unstable_by_key(|(ep, _)| *ep);
 

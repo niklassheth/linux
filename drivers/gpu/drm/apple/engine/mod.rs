@@ -19,19 +19,19 @@ pub(crate) mod os_parser;
 
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use kernel::{
     c_str,
     clk::OptionalClk,
-    device::Core,
+    device::{Core, Device},
     dma::{Device as DmaDevice, DmaMask},
     io::{mem::DevresExclusiveIoMem, Io, IoSysMap, Region, SysMem},
     of,
     platform,
     prelude::*,
     soc::apple::rtkit,
-    sync::{Arc, ArcBorrow, Mutex, SpinLock},
+    sync::{aref::ARef, Arc, ArcBorrow, Mutex, SpinLock},
     time::{delay::fsleep, Delta},
 };
 
@@ -194,6 +194,10 @@ impl EngineTransportBridge {
 
     pub(crate) fn on_rpc_timeout(&self) {
         coordinator::notify_engine_rpc_timeout(self.engine_id);
+    }
+
+    pub(crate) fn on_endpoint_dead(&self) {
+        coordinator::notify_engine_endpoint_dead(self.engine_id);
     }
 
     pub(crate) fn send_rtkit(&self, ep: u8, msg: u64) -> Result<()> {
@@ -368,6 +372,8 @@ pub(crate) struct DcpEngine {
     pub(crate) cfg: &'static ChipConfig,
     /// DT phandle of this engine node (`0` if absent), used for `apple,display-routes`.
     of_phandle: u32,
+    /// Refcounted platform `struct device` for RTKit recreation during cold recovery.
+    dev: ARef<Device>,
     /// Bound `struct device *` for DMA/OF/PM shims.
     dev_raw: *mut c_void,
     /// Power domain & PMP report handles.
@@ -375,10 +381,13 @@ pub(crate) struct DcpEngine {
     /// Single authoritative engine power/lifecycle state and domain hold flags.
     #[pin]
     power_lock: Mutex<EnginePower>,
-    /// Leaf shadow of `EnginePower::state` for lock-free/non-blocking readers
-    /// (debugfs, xbar usability, and RTKit crash / RPC timeout callbacks).
+    /// Leaf shadow of `EnginePower::state` for lock-free/non-blocking readers.
     #[pin]
     state_shadow: SpinLock<EngineState>,
+    /// Sticky pending asynchronous failure (`0` = none, `FailKind::to_u8()`),
+    /// written by `record_async_failure` and consumed only by `sync_async_failure`
+    /// so `publish_state` can never overwrite a concurrent crash.
+    pending_async_fail: AtomicU8,
     /// Shadow of `EnginePower::recovery_attempts` for non-blocking xbar checks.
     recovery_attempts_shadow: AtomicU32,
     /// Coprocessor ASC MMIO mapping (`ASC_CPU_CONTROL` at `+0x44`), devm-revoked on unbind.
@@ -433,12 +442,15 @@ impl DcpEngine {
 
     /// Returns current lifecycle state snapshot without blocking on `power_lock`.
     pub(crate) fn state(&self) -> EngineState {
+        if let Some(kind) = FailKind::from_u8(self.pending_async_fail.load(Ordering::Acquire)) {
+            return EngineState::Failed(kind);
+        }
         *self.state_shadow.lock()
     }
 
     /// Returns whether this engine is healthy, recoverable, or dead for xbar routing.
     pub(crate) fn usability(&self) -> EngineUsability {
-        match *self.state_shadow.lock() {
+        match self.state() {
             EngineState::Failed(_) => {
                 if self.recovery_attempts_shadow.load(Ordering::Acquire) < MAX_RECOVERY_ATTEMPTS {
                     EngineUsability::Recoverable
@@ -450,21 +462,29 @@ impl DcpEngine {
         }
     }
 
-    /// Records an asynchronous failure (RTKit crash or IOMFB RPC timeout) without
-    /// taking `power_lock`, and immediately wakes all IOMFB and AFK waiters.
+    /// Records an asynchronous failure (RTKit crash, IOMFB RPC timeout, or dead AFK
+    /// endpoint) without taking `power_lock`, and immediately wakes all IOMFB and
+    /// AFK waiters. Stored in its own sticky atomic so `publish_state` cannot lose it.
     pub(crate) fn record_async_failure(&self, kind: FailKind) {
-        *self.state_shadow.lock() = EngineState::Failed(kind);
+        let _ = self.pending_async_fail.compare_exchange(
+            0,
+            kind.to_u8(),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
         self.iomfb.mark_crashed();
         for (_, afk) in self.afk_eps.iter() {
             afk.mark_dead();
         }
     }
 
-    /// Synchronizes any asynchronous failure from `state_shadow` into `pwr`.
+    /// Consumes any sticky asynchronous failure into `pwr` under `power_lock`.
     fn sync_async_failure(&self, pwr: &mut EnginePower) {
-        if let EngineState::Failed(kind) = *self.state_shadow.lock() {
+        let raw = self.pending_async_fail.swap(0, Ordering::AcqRel);
+        if let Some(kind) = FailKind::from_u8(raw) {
             if !matches!(pwr.state, EngineState::Failed(_)) {
                 pwr.mark_failed(kind);
+                self.publish_state(pwr);
             }
         }
     }
@@ -616,7 +636,7 @@ impl DcpEngine {
     ///   wakes RTKit, starts IOMFB & AFK endpoints, optionally attaches `phy`
     ///   before `SET_SHMEM`, and runs IOMFB startup.
     pub(crate) fn wake_and_boot_with_phy(
-        &self,
+        self: &Arc<Self>,
         phy: Option<(Arc<dyn DptxPhyOps>, u32)>,
     ) -> Result<()> {
         let mut pwr = self.power_lock.lock();
@@ -624,21 +644,29 @@ impl DcpEngine {
     }
 
     /// Forces a fault on this engine for hardware crash-recovery testing: stops
-    /// the ASC CPU, marks IOMFB crashed and AFK endpoints dead, and transitions
-    /// to `Failed(RtkitCrash)`.
+    /// the ASC CPU, marks IOMFB crashed and AFK endpoints dead, transitions to
+    /// `Failed(RtkitCrash)`, and escalates through `coordinator::notify_engine_crashed`.
     pub(crate) fn force_fault_for_test(&self) -> Result<()> {
-        let mut pwr = self.power_lock.lock();
-        self.sync_async_failure(&mut pwr);
-        pr_warn!(
-            "appledrm: engine {} ({}) injecting test fault from {:?}\n",
-            self.id.0,
-            self.cfg.name,
-            pwr.state
-        );
-        self.record_async_failure(FailKind::RtkitCrash);
-        let _ = self.set_asc_cpu_run(false);
-        pwr.mark_failed(FailKind::RtkitCrash);
-        self.publish_state(&pwr);
+        {
+            let mut pwr = self.power_lock.lock();
+            self.sync_async_failure(&mut pwr);
+            pr_warn!(
+                "appledrm: engine {} ({}) injecting test fault from {:?}\n",
+                self.id.0,
+                self.cfg.name,
+                pwr.state
+            );
+            self.record_async_failure(FailKind::RtkitCrash);
+            // Only write coproc MMIO if FE/CPU are currently powered; if already
+            // parked/cold-off, ASC is already stopped.
+            if pwr.fe_pm_held && pwr.cpu_pm_held {
+                let _ = self.set_asc_cpu_run(false);
+            }
+            self.sync_async_failure(&mut pwr);
+            pwr.mark_failed(FailKind::RtkitCrash);
+            self.publish_state(&pwr);
+        }
+        coordinator::notify_engine_crashed(self.id);
         Ok(())
     }
 
@@ -653,7 +681,7 @@ impl DcpEngine {
     }
 
     fn wake_and_boot_locked(
-        &self,
+        self: &Arc<Self>,
         pwr: &mut EnginePower,
         phy: Option<(Arc<dyn DptxPhyOps>, u32)>,
     ) -> Result<()> {
@@ -741,22 +769,56 @@ impl DcpEngine {
         Ok(())
     }
 
+    /// Powers on FE, device runtime-PM, CPU (mailbox), PMP vote, shared display
+    /// PMGR, and DART retained streams around teardown operations (ASC stop,
+    /// RTKit/mbox shutdown, AFK/IOMFB DMA/PIODMA unmap), then drops all votes
+    /// and domains cleanly. Prevents SErrors from accessing coproc/mailbox MMIO
+    /// or unmapping DART pages while the fabric is power-gated.
+    fn with_teardown_power(&self, pwr: &mut EnginePower, f: impl FnOnce()) {
+        let _ = self.power_fe(pwr, true);
+        let _ = self.dev_rpm_power(pwr, true);
+        let _ = self.power_cpu(pwr, true);
+        let _ = self.pmp_report(pwr, true);
+        let _ = self.shared_pmgr(pwr, true);
+        let _ = self.dart_retained_streams(pwr, true);
+
+        f();
+
+        let _ = self.dart_retained_streams(pwr, false);
+        let _ = self.shared_pmgr_write(pwr, false);
+        let _ = self.pmp_report(pwr, false);
+        let _ = self.power_cpu(pwr, false);
+        let _ = self.dev_rpm_power(pwr, false);
+        let _ = self.power_fe(pwr, false);
+    }
+
     fn recover_to_cold_off_locked(&self, pwr: &mut EnginePower) -> Result<()> {
         if !pwr.can_recover() {
             return Err(EIO);
         }
         pwr.recovery_attempts += 1;
-        self.detach_dptx_phy();
-        if let Some(dptx) = self.dptx.as_ref() {
-            dptx.reset_for_cold_boot();
-        }
-        self.iomfb.reset_for_cold_boot();
-        for (_, afk) in self.afk_eps.iter() {
-            afk.reset_for_cold_boot();
-        }
-        // Best-effort force stop + power drop so the next cold boot starts clean.
-        let _ = self.power_down_cold_locked(pwr);
-        pwr.needs_rtkit_reinit = true;
+        // Stop ASC first under teardown power before tearing down RTKit (so
+        // apple_mbox releases its pm_runtime ref on disp*_fe) and before
+        // resetting IOMFB/AFK/DPTX and freeing firmware DMA buffers.
+        self.with_teardown_power(pwr, || {
+            self.iomfb.set_offline();
+            for (_, afk) in self.afk_eps.iter() {
+                afk.mark_dead();
+            }
+            let _ = self.set_asc_cpu_run(false);
+            self.bridge.set_rtkit(ptr::null());
+            let rtk = self.rtkit.lock().take();
+            drop(rtk);
+
+            self.detach_dptx_phy();
+            if let Some(dptx) = self.dptx.as_ref() {
+                dptx.reset_for_cold_boot();
+            }
+            self.iomfb.reset_for_cold_boot();
+            for (_, afk) in self.afk_eps.iter() {
+                afk.reset_for_cold_boot();
+            }
+        });
         pwr.finish_cold_off()?;
         self.publish_state(pwr);
         pr_info!(
@@ -799,7 +861,7 @@ impl DcpEngine {
     }
 
     fn cold_boot_locked(
-        &self,
+        self: &Arc<Self>,
         pwr: &mut EnginePower,
         phy: Option<(Arc<dyn DptxPhyOps>, u32)>,
     ) -> Result<()> {
@@ -810,11 +872,16 @@ impl DcpEngine {
         self.shared_pmgr(pwr, true)?;
         self.dart_retained_streams(pwr, true)?;
 
-        if pwr.needs_rtkit_reinit {
-            let mut rtk_guard = self.rtkit.lock();
-            let rtk = (*rtk_guard).as_mut().ok_or(ENODEV)?;
-            rtk.as_mut().reinit()?;
-            pwr.needs_rtkit_reinit = false;
+        // Recreate RTKit client if recovery tore it down to release apple_mbox's
+        // pm_runtime hold on disp*_fe.
+        if self.rtkit.lock().is_none() {
+            let rtk = KBox::pin(
+                rtkit::RtKit::<DcpRtkitOps>::new(&self.dev, None, 0, self.clone())?,
+                GFP_KERNEL,
+            )?;
+            let rtk_raw: *const rtkit::RtKit<DcpRtkitOps> = &*rtk;
+            *self.rtkit.lock() = Some(rtk);
+            self.bridge.set_rtkit(rtk_raw);
         }
 
         self.set_asc_cpu_run(true)?;
@@ -886,7 +953,7 @@ impl DcpEngine {
     }
 
     /// Wakes the engine from `ColdOff` / `Parked` without attaching a new PHY.
-    pub(crate) fn wake_and_boot(&self) -> Result<()> {
+    pub(crate) fn wake_and_boot(self: &Arc<Self>) -> Result<()> {
         self.wake_and_boot_with_phy(None)
     }
 
@@ -919,20 +986,31 @@ impl DcpEngine {
 
     /// Retires an unrouted engine after its sink went away: the cached sink
     /// state is dropped and the coprocessor is parked (see [`Self::park`]).
-    pub(crate) fn retire(&self) -> Result<()> {
+    pub(crate) fn retire(self: &Arc<Self>) -> Result<()> {
         let mut pwr = self.power_lock.lock();
+        self.park_locked(&mut pwr, false)
+    }
+
+    /// Atomically checks `should_retire` under `self.power_lock` and retires
+    /// the engine only if the predicate holds (e.g. still unrouted in the
+    /// crossbar), closing the race between retirement and a concurrent claim.
+    pub(crate) fn retire_if(self: &Arc<Self>, should_retire: impl FnOnce() -> bool) -> Result<()> {
+        let mut pwr = self.power_lock.lock();
+        if !should_retire() {
+            return Ok(());
+        }
         self.park_locked(&mut pwr, false)
     }
 
     /// Parks the engine while its sink stays attached (panel blanking): the
     /// connection state and mode catalog are kept for the following wake.
-    pub(crate) fn park(&self) -> Result<()> {
+    pub(crate) fn park(self: &Arc<Self>) -> Result<()> {
         let mut pwr = self.power_lock.lock();
         self.park_locked(&mut pwr, true)
     }
 
     /// Powers the engine down in the captured order.
-    fn park_locked(&self, pwr: &mut EnginePower, keep_sink: bool) -> Result<()> {
+    fn park_locked(self: &Arc<Self>, pwr: &mut EnginePower, keep_sink: bool) -> Result<()> {
         self.sync_async_failure(pwr);
 
         match pwr.state {
@@ -1080,7 +1158,7 @@ impl DcpEngine {
     /// Stops the engine for driver unbind: no further calls or messages are
     /// sent, the coprocessor is parked or stopped cleanly, all votes/domains
     /// are dropped, and the RTKit client is destroyed.
-    pub(crate) fn shutdown(&self) {
+    pub(crate) fn shutdown(self: &Arc<Self>) {
         let mut pwr = self.power_lock.lock();
         self.sync_async_failure(&mut pwr);
         match pwr.state {
@@ -1108,37 +1186,21 @@ impl DcpEngine {
         }
         self.bridge.set_rtkit(ptr::null());
 
-        // Power on FE, device runtime-PM, CPU (mailbox), PMP vote, shared
-        // display PMGR, and DART retained streams before tearing down RTKit,
-        // AFK rings, and IOMFB DMA/PIODMA buffers; accessing the mailbox or
-        // unmapping DART pages while the fabric is power-gated triggers an SError.
-        let _ = self.power_fe(&mut pwr, true);
-        let _ = self.dev_rpm_power(&mut pwr, true);
-        let _ = self.power_cpu(&mut pwr, true);
-        let _ = self.pmp_report(&mut pwr, true);
-        let _ = self.shared_pmgr(&mut pwr, true);
-        let _ = self.dart_retained_streams(&mut pwr, true);
+        self.with_teardown_power(&mut pwr, || {
+            // Callbacks still queued are flushed by the client's destructor; they
+            // find the send side closed. Drop it outside the `rtkit` lock.
+            let rtk = self.rtkit.lock().take();
+            drop(rtk);
 
-        // Callbacks still queued are flushed by the client's destructor; they
-        // find the send side closed. Drop it outside the `rtkit` lock.
-        let rtk = self.rtkit.lock().take();
-        drop(rtk);
-
-        for (_, afk) in self.afk_eps.iter() {
-            afk.reset_for_cold_boot();
-        }
-        self.iomfb.free_all_dma();
-
-        let _ = self.dart_retained_streams(&mut pwr, false);
-        let _ = self.shared_pmgr(&mut pwr, false);
-        let _ = self.pmp_report(&mut pwr, false);
-        let _ = self.power_cpu(&mut pwr, false);
-        let _ = self.dev_rpm_power(&mut pwr, false);
-        let _ = self.power_fe(&mut pwr, false);
+            for (_, afk) in self.afk_eps.iter() {
+                afk.reset_for_cold_boot();
+            }
+            self.iomfb.free_all_dma();
+        });
     }
 
     /// Programs display mode & enables display power on this engine.
-    pub(crate) fn enable_output(&self, sel: ModeSelection) -> Result<()> {
+    pub(crate) fn enable_output(self: &Arc<Self>, sel: ModeSelection) -> Result<()> {
         self.wake_and_boot()?;
         self.iomfb.set_power_state(true)?;
         // A mode can only be set on a sink the firmware has announced.
@@ -1609,10 +1671,12 @@ impl platform::Driver for DcpEngineDriver {
                 id: engine_id,
                 cfg,
                 of_phandle,
+                dev: pdev.as_ref().into(),
                 dev_raw,
                 pm,
                 power_lock <- kernel::new_mutex!(initial_power, "dcp_pwr"),
                 state_shadow <- kernel::new_spinlock!(initial_state, "dcp_state_shadow"),
+                pending_async_fail: AtomicU8::new(0),
                 recovery_attempts_shadow: AtomicU32::new(0),
                 asc_mmio,
                 bridge,

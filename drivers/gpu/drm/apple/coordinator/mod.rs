@@ -1236,6 +1236,14 @@ pub(crate) fn notify_engine_rpc_timeout(engine_id: EngineId) {
     notify_engine_crashed(engine_id);
 }
 
+/// Escalates a terminal AFK endpoint failure into engine `Failed(EndpointDead)` state.
+pub(crate) fn notify_engine_endpoint_dead(engine_id: EngineId) {
+    if let Some(eng) = get_engine(engine_id) {
+        eng.record_async_failure(FailKind::EndpointDead);
+    }
+    notify_engine_crashed(engine_id);
+}
+
 /// Standard KMS recovery on mid-scanout engine crash:
 /// 1. Drain any stuck pending flip event and reset the virtual CRTC's vblank grid.
 /// 2. Set the routed connector's `link-status = BAD` and emit a hotplug event

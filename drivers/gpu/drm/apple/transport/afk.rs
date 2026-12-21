@@ -343,6 +343,14 @@ impl AfkEndpoint {
         self.waitq.notify_all();
     }
 
+    /// Wakes waiters and escalates an internally-detected terminal AFK endpoint
+    /// failure to the owning `DcpEngine` (`FailKind::EndpointDead`). Must be
+    /// called with `self.state` and `self.tx_lock` released.
+    fn escalate_dead(&self) {
+        self.waitq.notify_all();
+        self.tx.on_endpoint_dead();
+    }
+
     /// Resets the endpoint back to `Down` while the coprocessor is stopped,
     /// freeing any previous ring allocation so a fresh cold boot can re-handshake.
     pub(crate) fn reset_for_cold_boot(&self) {
@@ -630,7 +638,7 @@ impl AfkEndpoint {
                     );
                     st.mark_dead();
                     drop(st);
-                    self.waitq.notify_all();
+                    self.escalate_dead();
                     return Err(EPROTO);
                 }
                 if rptr == wptr {
@@ -639,7 +647,7 @@ impl AfkEndpoint {
                 if rptr > rx.data_size.saturating_sub(size_of::<QeHeader>()) {
                     st.mark_dead();
                     drop(st);
-                    self.waitq.notify_all();
+                    self.escalate_dead();
                     return Err(EPROTO);
                 }
                 fence(Ordering::SeqCst);
@@ -657,7 +665,7 @@ impl AfkEndpoint {
                     );
                     st.mark_dead();
                     drop(st);
-                    self.waitq.notify_all();
+                    self.escalate_dead();
                     return Err(EPROTO);
                 }
                 let mut payload_len = qeh.size.get() as usize;
@@ -676,7 +684,7 @@ impl AfkEndpoint {
                         );
                         st.mark_dead();
                         drop(st);
-                        self.waitq.notify_all();
+                        self.escalate_dead();
                         return Err(EPROTO);
                     }
                     payload_len = qeh.size.get() as usize;
@@ -692,7 +700,7 @@ impl AfkEndpoint {
                     );
                     st.mark_dead();
                     drop(st);
-                    self.waitq.notify_all();
+                    self.escalate_dead();
                     return Err(EMSGSIZE);
                 }
 
@@ -1237,6 +1245,8 @@ impl AfkEndpoint {
                         e
                     );
                     self.mark_dead();
+                    drop(_tx_guard);
+                    self.tx.on_endpoint_dead();
                 }
                 return Err(e);
             }
@@ -1252,6 +1262,8 @@ impl AfkEndpoint {
                         e
                     );
                     self.mark_dead();
+                    drop(_tx_guard);
+                    self.tx.on_endpoint_dead();
                     return Err(e);
                 }
             }
@@ -1305,7 +1317,7 @@ impl AfkEndpoint {
             if rptr >= tx.data_size || (rptr % tx.block_size) != 0 {
                 st.mark_dead();
                 drop(st);
-                self.waitq.notify_all();
+                self.escalate_dead();
                 return Err(EPROTO);
             }
             if rptr == st.tx_wptr {
@@ -1360,7 +1372,7 @@ impl AfkEndpoint {
                 );
                 st.mark_dead();
                 drop(st);
-                self.waitq.notify_all();
+                self.escalate_dead();
                 return Err(EPROTO);
             }
 

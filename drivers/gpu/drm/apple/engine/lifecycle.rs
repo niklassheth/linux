@@ -26,6 +26,37 @@ pub(crate) enum FailKind {
     ParkFailed,
     /// Retained resume failed part-way.
     ResumeFailed,
+    /// An AFK endpoint entered terminal `Dead` state (ring corruption or TX failure).
+    EndpointDead,
+}
+
+impl FailKind {
+    /// Encodes `self` into a non-zero `u8` for the sticky `pending_async_fail` atomic.
+    #[inline]
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            Self::RtkitCrash => 1,
+            Self::RpcTimeout => 2,
+            Self::BootFailed => 3,
+            Self::ParkFailed => 4,
+            Self::ResumeFailed => 5,
+            Self::EndpointDead => 6,
+        }
+    }
+
+    /// Decodes a `u8` from `pending_async_fail` (`0` = no pending failure).
+    #[inline]
+    pub(crate) const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::RtkitCrash),
+            2 => Some(Self::RpcTimeout),
+            3 => Some(Self::BootFailed),
+            4 => Some(Self::ParkFailed),
+            5 => Some(Self::ResumeFailed),
+            6 => Some(Self::EndpointDead),
+            _ => None,
+        }
+    }
 }
 
 /// Lifecycle state of one Layer-1 `DcpEngine`.
@@ -65,7 +96,6 @@ pub(crate) enum EngineUsability {
 pub(crate) struct EnginePower {
     pub(crate) state: EngineState,
     pub(crate) recovery_attempts: u32,
-    pub(crate) needs_rtkit_reinit: bool,
     pub(crate) fe_pm_held: bool,
     pub(crate) cpu_pm_held: bool,
     pub(crate) pmp_pm_held: bool,
@@ -88,7 +118,6 @@ impl EnginePower {
                 asc_running: iboot_active,
             },
             recovery_attempts: 0,
-            needs_rtkit_reinit: false,
             fe_pm_held,
             cpu_pm_held,
             pmp_pm_held,

@@ -923,8 +923,15 @@ int appledrm_subsys_phy_dp_caps(struct phy *phy, u32 *max_rate_mbps, u32 *max_la
 int appledrm_subsys_mux_get_optional(struct device *dev, const char *name,
 				     struct mux_control **out)
 {
-	struct mux_control *mux = devm_mux_control_get(dev, name);
+	struct mux_control *mux;
 
+	if (!dev->of_node || !of_property_present(dev->of_node, "mux-controls") ||
+	    (name && of_property_match_string(dev->of_node, "mux-control-names", name) < 0)) {
+		*out = NULL;
+		return 0;
+	}
+
+	mux = devm_mux_control_get(dev, name);
 	if (IS_ERR(mux)) {
 		int err = PTR_ERR(mux);
 

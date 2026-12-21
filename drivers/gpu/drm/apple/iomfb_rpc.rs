@@ -24,7 +24,7 @@ pub(crate) const PACKET_ALIGNMENT: usize = 0x40;
 pub(crate) const MAX_CALL_DEPTH: usize = 8;
 
 /// Size of each half-region inside `SHMEM_SIZE` (`0x8000` bytes).
-const REGION_SIZE: usize = 0x8000;
+pub(crate) const REGION_SIZE: usize = 0x8000;
 
 /// IOMFB RTKit endpoint message types (bits 3..0).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -574,15 +574,20 @@ pub(crate) fn lookup_callback<H>(table: &[CallbackEntry<H>], tag: u16) -> Option
 }
 
 /// Dispatches one incoming firmware callback against `table` with full bounds
-/// validation and optional output-buffer zeroing.
+/// validation, bounce-buffered input snapshot, and optional output-buffer zeroing.
 ///
+/// The incoming payload is copied out of coprocessor-visible shmem via
+/// `read_volatile` into `bounce_in` before invoking the handler so handlers
+/// operate on a CPU-private `&[u8]` slice that cannot be mutated concurrently.
 /// The output payload is cleared before the handler lookup, so a callback
 /// without a handler is acknowledged with an all-zero reply.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_rx_callback<H>(
     host: &mut H,
     table: &[CallbackEntry<H>],
     quirks: RpcQuirks,
     shmem: &mut [u8],
+    bounce_in: &mut KVec<u8>,
     channels: &mut [ChannelStack; 6],
     ctx: ContextId,
     offset: u16,
@@ -605,6 +610,16 @@ pub(crate) fn dispatch_rx_callback<H>(
         return Err(ENOENT);
     };
 
+    bounce_in.clear();
+    if pkt.in_len > 0 {
+        bounce_in.resize(pkt.in_len, 0u8, GFP_KERNEL)?;
+        let src_ptr = shmem.as_ptr().wrapping_add(pkt.in_offset);
+        for i in 0..pkt.in_len {
+            // SAFETY: `validate_rx_packet` guarantees `pkt.in_offset + pkt.in_len <= shmem.len()`.
+            bounce_in[i] = unsafe { core::ptr::read_volatile(src_ptr.add(i)) };
+        }
+    }
+
     let ch = &mut channels[ctx.idx()];
     let _depth = ch.push(CallFrame {
         tag: reverse_tag(pkt.wire_tag),
@@ -613,13 +628,8 @@ pub(crate) fn dispatch_rx_callback<H>(
         expected_out_len: pkt.out_len,
     })?;
 
-    // Split shmem safely into non-overlapping input and output slices.
-    let action = {
-        let (before_out, out_and_after) = shmem.split_at_mut(pkt.out_offset);
-        let raw_in = &before_out[pkt.in_offset..pkt.in_offset + pkt.in_len];
-        let raw_out = &mut out_and_after[..pkt.out_len];
-        (entry.invoke)(host, tag, raw_in, raw_out)
-    };
+    let raw_out = &mut shmem[pkt.out_offset..pkt.out_offset + pkt.out_len];
+    let action = (entry.invoke)(host, tag, bounce_in.as_slice(), raw_out);
 
     match action {
         Ok(CallbackAction::AckNow) => {

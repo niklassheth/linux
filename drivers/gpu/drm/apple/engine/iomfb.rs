@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use kernel::prelude::*;
 use kernel::sync::{Arc, CondVar, Mutex};
 use kernel::time::{delay::fsleep, msecs_to_jiffies, Delta};
+use kernel::workqueue::{self, impl_has_work, new_work, Work, WorkItem};
 
 use crate::common::mem::{DcpBuffer, MemTable, PhysRange, IOMMU_PAGE_SIZE};
 use crate::common::parser::{parse_m3_timing_params, parse_refresh_intervals};
@@ -40,8 +41,8 @@ use crate::hw::wire_common::{
 use crate::iface::{M3TimingParams, ModeSelection, Rect, RefreshIntervals};
 use crate::iomfb_rpc::{
     const_cb_false, const_cb_nop, const_cb_true, const_cb_zero, dispatch_rx_callback,
-    prepare_tx_raw, prepare_tx_typed, raw_cb, resolve_rx_ack, shmem_as_mut_slice, shmem_as_slice,
-    CallbackAction, CallbackEntry, ChannelStack, ContextId, IomfbRtkitMsg, SHMEM_SIZE,
+    prepare_tx_raw, raw_cb, resolve_rx_ack, shmem_as_mut_slice, shmem_as_slice, CallbackAction,
+    CallbackEntry, ChannelStack, ContextId, IomfbRtkitMsg, REGION_SIZE, SHMEM_SIZE,
 };
 use crate::transport::endpoints::IOMFB as IOMFB_ENDPOINT;
 use crate::wire::{Le32, Le64, WireRead, WireWrite};
@@ -69,26 +70,27 @@ impl Default for SwapSubmission {
     }
 }
 
-/// Non-blocking nested startup continuation triggered by `D121`/`D120` (`boot_1`)
-/// on the RTKit thread without ever blocking the mailbox worker.
+/// Kind of deferred callback work to execute on a sleepable worker thread
+/// before acknowledging the firmware callback frame.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-enum BootStep {
-    Idle,
-    AfterSetCreateDfb,
-    AfterCreateDefaultFb,
-    AfterSetupVideoLimits,
-    AfterFlushSupportsPower,
-    AfterLateInitSignal,
-    AfterSetDisplayRefreshProps,
-    AfterUpdateNotifyClients,
+enum DeferredCbKind {
+    /// `D121`/`D120` (`boot_1`) nested startup RPC chain.
+    Boot1,
+}
+
+/// Queued deferred callback waiting for completion on [`IomfbCore::deferred_work`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+struct DeferredCallback {
+    ctx: ContextId,
+    kind: DeferredCbKind,
 }
 
 /// How long a synchronous IOMFB call may stay unanswered before the RPC
 /// channel is declared dead.
 const RPC_TIMEOUT_MS: u32 = 10_000;
 
-/// Largest response payload a synchronous call can return.
-const MAX_RESP_LEN: usize = 256;
+/// Largest response payload a synchronous call can return (one shmem context region).
+const MAX_RESP_LEN: usize = REGION_SIZE;
 
 /// The part of the IOMFB state that firmware callback handlers work on.
 ///
@@ -106,8 +108,6 @@ struct CbState {
     attrs: ParsedDisplayAttrs,
     refresh_intervals: RefreshIntervals,
     m3_timing: M3TimingParams,
-    /// Non-blocking nested `D121`/`D120` `boot_1` continuation state.
-    boot_step: BootStep,
     boot_1_seen: bool,
     connected: bool,
 }
@@ -117,15 +117,17 @@ struct IomfbState {
     shmem_cpu: *mut u8,
     shmem_dva: u64,
     channels: [ChannelStack; 6],
+    /// CPU-private bounce buffer for incoming callback payloads read out of shmem.
+    cb_bounce_in: KVec<u8>,
     cb: CbState,
-    /// Synchronous outbound call completion slot. Outbound transactions are
-    /// serialized by [`IomfbCore::txn`], so there is one outstanding caller.
-    ack_seq: u64,
-    last_ack_len: usize,
-    last_ack_buf: [u8; MAX_RESP_LEN],
+    /// Per-context synchronous call completion counters (`CMD`, `CB`, `OOBCMD`, ...).
+    ack_seq: [u64; 6],
+    /// Per-context dynamically sized ACK payload buffers (up to `REGION_SIZE`, no silent truncation).
+    last_ack_buf: [KVec<u8>; 6],
     /// The coprocessor is parked or powered down and takes no calls.
     offline: bool,
-    boot_cb_ctx: Option<ContextId>,
+    /// Pending deferred callback to run on [`IomfbCore::deferred_work`].
+    pending_deferred: Option<DeferredCallback>,
     /// Boot handshake completion flag (`Initialized`).
     fw_initialized: bool,
     surfaces_cleared: bool,
@@ -148,6 +150,7 @@ impl IomfbState {
                 shmem_cpu: core::ptr::null_mut(),
                 shmem_dva: 0,
                 channels <- pin_init::init_array_from_fn(|_| ChannelStack::new()),
+                cb_bounce_in: KVec::new(),
                 cb <- try_init!(CbState {
                     mem <- MemTable::init(),
                     swaps: SwapTracker::new(),
@@ -157,15 +160,13 @@ impl IomfbState {
                     attrs: ParsedDisplayAttrs::default(),
                     refresh_intervals: RefreshIntervals::default(),
                     m3_timing: M3TimingParams::default(),
-                    boot_step: BootStep::Idle,
                     boot_1_seen: false,
                     connected: false,
                 }),
-                ack_seq: 0,
-                last_ack_len: 0,
-                last_ack_buf <- pin_init::init_array_from_fn(|_| 0u8),
+                ack_seq: [0; 6],
+                last_ack_buf <- pin_init::init_array_from_fn(|_| KVec::new()),
                 offline: false,
-                boot_cb_ctx: None,
+                pending_deferred: None,
                 fw_initialized: false,
                 surfaces_cleared: false,
                 active_surface_mask: 0,
@@ -194,6 +195,7 @@ struct CbHost<'a> {
     deferred_hotplug: Option<bool>,
     deferred_swap: Option<(u32, u64, u64)>,
     deferred_timing: Option<(u64, u64)>,
+    deferred_cb: Option<DeferredCbKind>,
 }
 
 /// Pre-allocated swap request scratch buffer owned by [`IomfbCore::txn`] so
@@ -427,13 +429,56 @@ pub(crate) struct IomfbCore {
     /// Serializes whole outbound transactions (a modeset, a power change, a
     /// `swap_start` + `swap_submit` pair, the retirement notification) and
     /// owns the pre-allocated swap scratch buffer.
-    /// Taken before `state`; never taken on the RTKit receive path.
+    /// Taken before `state`; never taken on the RTKit receive path or deferred
+    /// callback worker.
     #[pin]
     txn: Mutex<SwapScratch>,
     #[pin]
     state: Mutex<KBox<IomfbState>>,
     #[pin]
     ack_wq: CondVar,
+    /// Dedicated work item executing deferred firmware callbacks (e.g. `D121`/`D120`
+    /// `boot_1` nested RPCs or future sleepable BICS/FDR callbacks) outside the
+    /// RTKit receive thread.
+    #[pin]
+    deferred_work: Work<IomfbCore>,
+}
+
+impl_has_work! {
+    impl HasWork<Self> for IomfbCore { self.deferred_work }
+}
+
+impl WorkItem for IomfbCore {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        let Some(job) = this.state.lock().pending_deferred.take() else {
+            return;
+        };
+        match job.kind {
+            DeferredCbKind::Boot1 => {
+                let res = this.run_boot_1_chain();
+                let reply: [u8; 1] = match res {
+                    Ok(()) => [1],
+                    Err(e) => {
+                        pr_err!(
+                            "appledrm: engine {} IOMFB boot_1 deferred chain failed: {:?}\n",
+                            this.ops.engine_id().0,
+                            e
+                        );
+                        [0]
+                    }
+                };
+                if let Err(e) = this.complete_deferred_callback(job.ctx, &reply) {
+                    pr_err!(
+                        "appledrm: engine {} IOMFB boot_1 deferred ACK failed: {:?}\n",
+                        this.ops.engine_id().0,
+                        e
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl IomfbCore {
@@ -456,15 +501,36 @@ impl IomfbCore {
                 txn <- kernel::new_mutex!(scratch, "dcp_iomfb_txn"),
                 state <- kernel::new_mutex!(st, "dcp_iomfb"),
                 ack_wq <- kernel::new_condvar!("dcp_iomfb_wq"),
+                deferred_work <- new_work!("dcp_iomfb_deferred"),
             }),
             GFP_KERNEL,
         )
+    }
+
+    fn cancel_deferred_work_sync(&self) {
+        // SAFETY: `self` is pinned inside `Arc<IomfbCore>` and `deferred_work`
+        // was initialized via `new_work!`. Called without holding `txn` or `state`.
+        unsafe {
+            let work = <Self as kernel::workqueue::HasWork<Self>>::raw_get_work(
+                core::ptr::from_ref(self).cast_mut(),
+            );
+            kernel::bindings::cancel_work_sync(work.cast());
+        }
     }
 
     /// Unmaps all PIODMA buffers and frees all firmware DMA buffers plus the
     /// IOMFB shmem window. Must be called while the engine's DART/PIODMA
     /// power domains are active (e.g. during `DcpEngine::shutdown`).
     pub(crate) fn free_all_dma(&self) {
+        self.crashed.store(true, Ordering::Release);
+        {
+            let mut st = self.state.lock();
+            st.offline = true;
+            st.pending_deferred = None;
+        }
+        self.ack_wq.notify_all();
+        self.cancel_deferred_work_sync();
+
         let _txn = self.txn.lock();
         let mut st = self.state.lock();
         st.offline = true;
@@ -487,6 +553,15 @@ impl IomfbCore {
     /// Resets IOMFB protocol state while the coprocessor is stopped so a fresh
     /// cold boot can re-establish `SET_SHMEM` and run startup from scratch.
     pub(crate) fn reset_for_cold_boot(&self) {
+        self.crashed.store(true, Ordering::Release);
+        {
+            let mut st = self.state.lock();
+            st.offline = true;
+            st.pending_deferred = None;
+        }
+        self.ack_wq.notify_all();
+        self.cancel_deferred_work_sync();
+
         let _txn = self.txn.lock();
         self.crashed.store(false, Ordering::Release);
         self.connected_flag.store(false, Ordering::Release);
@@ -494,14 +569,15 @@ impl IomfbCore {
             let mut st = self.state.lock();
             st.offline = true;
             st.fw_initialized = false;
-            st.boot_cb_ctx = None;
-            st.ack_seq = 0;
-            st.last_ack_len = 0;
+            st.pending_deferred = None;
+            st.ack_seq = [0; 6];
+            for buf in st.last_ack_buf.iter_mut() {
+                buf.clear();
+            }
             for ch in st.channels.iter_mut() {
                 *ch = ChannelStack::new();
             }
             st.cb.mem.clear();
-            st.cb.boot_step = BootStep::Idle;
             st.cb.boot_1_seen = false;
             st.cb.connected = false;
             st.cb.timing_modes.clear();
@@ -621,7 +697,7 @@ impl IomfbCore {
     }
 
     /// Dispatches one incoming 64-bit RTKit message received on `IOMFB_ENDPOINT` (`0x37`).
-    pub(crate) fn handle_rtkit_msg(&self, raw: u64) -> Result<()> {
+    pub(crate) fn handle_rtkit_msg(self: &Arc<Self>, raw: u64) -> Result<()> {
         let msg = IomfbRtkitMsg::decode(raw)?;
         match msg {
             IomfbRtkitMsg::Initialized => {
@@ -653,7 +729,7 @@ impl IomfbCore {
     }
 
     fn handle_ack(&self, ctx: ContextId, offset: u16, length: u32) -> Result<()> {
-        let next_doorbell: Option<u64> = {
+        {
             let mut st = self.state.lock();
             if st.shmem_cpu.is_null() {
                 return Err(ENODEV);
@@ -669,141 +745,69 @@ impl IomfbCore {
                 offset,
                 length,
             )?;
-            let copy_len = out.len().min(st.last_ack_buf.len());
-            st.last_ack_buf[..copy_len].copy_from_slice(&out[..copy_len]);
-            st.last_ack_len = copy_len;
-
-            if st.cb.boot_step != BootStep::Idle {
-                match self.advance_boot_step(&mut st) {
-                    Ok(next) => next,
-                    Err(e) => {
-                        pr_err!("IOMFB boot_1 continuation failed: {:?}\n", e);
-                        Some(Self::abort_boot_chain(&mut st))
-                    }
+            let cidx = ctx.idx();
+            st.last_ack_buf[cidx].clear();
+            if !out.is_empty() {
+                st.last_ack_buf[cidx].resize(out.len(), 0u8, GFP_KERNEL)?;
+                let src_ptr = out.as_ptr();
+                for i in 0..out.len() {
+                    // SAFETY: `out` is a validated slice inside `shmem_ro`.
+                    st.last_ack_buf[cidx][i] = unsafe { core::ptr::read_volatile(src_ptr.add(i)) };
                 }
-            } else {
-                st.ack_seq = st.ack_seq.wrapping_add(1);
-                None
             }
-        };
-
-        if let Some(msg) = next_doorbell {
-            self.ops.rtkit_send(IOMFB_ENDPOINT, msg)?;
-        } else {
-            self.ack_wq.notify_all();
+            st.ack_seq[cidx] = st.ack_seq[cidx].wrapping_add(1);
         }
+
+        self.ack_wq.notify_all();
         Ok(())
     }
 
-    /// Ends the nested `boot_1` chain early: the deferred callback is
-    /// acknowledged with its zeroed (failure) reply so the outer
-    /// `StartSignal` call still completes. Returns the ACK word to send.
-    fn abort_boot_chain(st: &mut IomfbState) -> u64 {
-        st.cb.boot_step = BootStep::Idle;
-        let cb_ctx = st.boot_cb_ctx.take().unwrap_or(ContextId::Cb);
-        let _ = st.channels[cb_ctx.idx()].pop();
-        IomfbRtkitMsg::encode_ack(cb_ctx)
-    }
-
-    /// Advances the non-blocking nested `D121`/`D120` `boot_1` RPC chain on the
-    /// RTKit thread and returns the next RTKit mailbox word to transmit.
-    fn advance_boot_step(&self, st: &mut IomfbState) -> Result<Option<u64>> {
-        let shmem_ptr = st.shmem_cpu;
-        // SAFETY: `shmem_ptr` is exclusively accessed under `self.state`.
-        let shmem = unsafe { shmem_as_mut_slice(shmem_ptr) };
-        let abi = self.cfg.iomfb_abi.table();
-
-        let next = match st.cb.boot_step {
-            BootStep::Idle => return Ok(None),
-            BootStep::AfterSetCreateDfb => {
-                st.cb.boot_step = BootStep::AfterCreateDefaultFb;
-                let (c, off, len, _) = prepare_tx_typed::<(), Le32>(
-                    shmem,
-                    &mut st.channels,
-                    false,
-                    abi.create_default_fb,
-                    &(),
-                )?;
-                IomfbRtkitMsg::encode_msg(c, len, off)
+    /// Completes a previously deferred firmware callback by popping its frame
+    /// from `cb_ctx`, writing `reply_bytes` into its shmem output buffer, and
+    /// sending the RTKit ACK word.
+    fn complete_deferred_callback(&self, cb_ctx: ContextId, reply_bytes: &[u8]) -> Result<()> {
+        let ack_word = {
+            let mut st = self.state.lock();
+            if st.shmem_cpu.is_null() {
+                return Err(ENODEV);
             }
-            BootStep::AfterCreateDefaultFb => {
-                st.cb.boot_step = BootStep::AfterSetupVideoLimits;
-                let (c, off, len, _) = prepare_tx_typed::<(), ()>(
-                    shmem,
-                    &mut st.channels,
-                    false,
-                    abi.setup_video_limits,
-                    &(),
-                )?;
-                IomfbRtkitMsg::encode_msg(c, len, off)
-            }
-            BootStep::AfterSetupVideoLimits => {
-                st.cb.boot_step = BootStep::AfterFlushSupportsPower;
-                let arg = abi.bool_arg(true);
-                let (c, off, len, _) = prepare_tx_typed::<[u8; 4], ()>(
-                    shmem,
-                    &mut st.channels,
-                    false,
-                    abi.flush_supports_power,
-                    &arg,
-                )?;
-                IomfbRtkitMsg::encode_msg(c, len, off)
-            }
-            BootStep::AfterFlushSupportsPower => {
-                st.cb.boot_step = BootStep::AfterLateInitSignal;
-                let arg = abi.bool_arg(true);
-                let (c, off, len, _) = prepare_tx_typed::<[u8; 4], Le32>(
-                    shmem,
-                    &mut st.channels,
-                    false,
-                    abi.late_init_signal,
-                    &arg,
-                )?;
-                IomfbRtkitMsg::encode_msg(c, len, off)
-            }
-            BootStep::AfterLateInitSignal => {
-                st.cb.boot_step = BootStep::AfterSetDisplayRefreshProps;
-                let (c, off, len, _) = prepare_tx_typed::<(), Le32>(
-                    shmem,
-                    &mut st.channels,
-                    false,
-                    abi.set_display_refresh_properties,
-                    &(),
-                )?;
-                IomfbRtkitMsg::encode_msg(c, len, off)
-            }
-            BootStep::AfterSetDisplayRefreshProps => {
-                st.cb.boot_step = BootStep::AfterUpdateNotifyClients;
-                let mut notifs = [0u8; 108];
-                for idx in [6usize, 7, 8, 10, 11, 12, 25, 26] {
-                    notifs[idx * 4] = 1;
+            let shmem_ptr = st.shmem_cpu;
+            // SAFETY: `shmem_ptr` is exclusively accessed under `self.state`.
+            let shmem = unsafe { shmem_as_mut_slice(shmem_ptr) };
+            if let Ok(frame) = st.channels[cb_ctx.idx()].pop() {
+                let copy_len = reply_bytes.len().min(frame.expected_out_len);
+                let end = frame.output_shmem_offset.saturating_add(copy_len);
+                if copy_len > 0 && end <= shmem.len() {
+                    shmem[frame.output_shmem_offset..end]
+                        .copy_from_slice(&reply_bytes[..copy_len]);
                 }
-                let (c, off, len, _) = prepare_tx_typed::<[u8; 108], ()>(
-                    shmem,
-                    &mut st.channels,
-                    false,
-                    abi.update_notify_clients,
-                    &notifs,
-                )?;
-                IomfbRtkitMsg::encode_msg(c, len, off)
             }
-            BootStep::AfterUpdateNotifyClients => {
-                st.cb.boot_step = BootStep::Idle;
-                let cb_ctx = st.boot_cb_ctx.take().unwrap_or(ContextId::Cb);
-                // Pop the deferred `D121`/`D120` callback frame and write `1` to its output.
-                if let Ok(frame) = st.channels[cb_ctx.idx()].pop() {
-                    if frame.expected_out_len > 0 && frame.output_shmem_offset < shmem.len() {
-                        shmem[frame.output_shmem_offset] = 1;
-                    }
-                }
-                IomfbRtkitMsg::encode_ack(cb_ctx)
-            }
+            IomfbRtkitMsg::encode_ack(cb_ctx)
         };
-        Ok(Some(next))
+        self.ops.rtkit_send(IOMFB_ENDPOINT, ack_word)
     }
 
-    fn handle_callback(&self, ctx: ContextId, offset: u16, length: u32) -> Result<()> {
-        let (doorbell, hotplug, swap_done, timing_update) = {
+    /// Executes the 7-call nested startup RPC sequence required inside the
+    /// `D121`/`D120` (`boot_1`) callback from a sleepable workqueue context.
+    fn run_boot_1_chain(&self) -> Result<()> {
+        let abi = self.cfg.iomfb_abi.table();
+        let bool_true = abi.bool_arg(true);
+        let mut notifs = [0u8; 108];
+        for idx in [6usize, 7, 8, 10, 11, 12, 25, 26] {
+            notifs[idx * 4] = 1;
+        }
+        let _ = self.call_nested_typed::<(), ()>(abi.set_create_dfb, "IOMFB::set_create_dfb", &())?;
+        let _ = self.call_nested_typed::<(), Le32>(abi.create_default_fb, "IOMFB::create_default_fb", &())?;
+        let _ = self.call_nested_typed::<(), ()>(abi.setup_video_limits, "IOMFB::setup_video_limits", &())?;
+        let _ = self.call_nested_typed::<[u8; 4], ()>(abi.flush_supports_power, "IOMFB::flush_supports_power", &bool_true)?;
+        let _ = self.call_nested_typed::<[u8; 4], Le32>(abi.late_init_signal, "IOMFB::late_init_signal", &bool_true)?;
+        let _ = self.call_nested_typed::<(), Le32>(abi.set_display_refresh_properties, "IOMFB::set_display_refresh_properties", &())?;
+        let _ = self.call_nested_typed::<[u8; 108], ()>(abi.update_notify_clients, "IOMFB::update_notify_clients", &notifs)?;
+        Ok(())
+    }
+
+    fn handle_callback(self: &Arc<Self>, ctx: ContextId, offset: u16, length: u32) -> Result<()> {
+        let (doorbell, enqueue_deferred, hotplug, swap_done, timing_update) = {
             let mut guard = self.state.lock();
             let st: &mut IomfbState = &mut guard;
             if st.shmem_cpu.is_null() {
@@ -813,7 +817,7 @@ impl IomfbCore {
             // and is not part of `IomfbState` itself.
             let shmem = unsafe { shmem_as_mut_slice(st.shmem_cpu) };
 
-            let (res, hotplug, swap_done, timing_update) = {
+            let (res, hotplug, swap_done, timing_update, deferred_cb) = {
                 let mut host = CbHost {
                     cfg: self.cfg,
                     ops: &self.ops,
@@ -821,6 +825,7 @@ impl IomfbCore {
                     deferred_hotplug: None,
                     deferred_swap: None,
                     deferred_timing: None,
+                    deferred_cb: None,
                 };
                 let table = match self.cfg.iomfb_abi {
                     IomfbAbi::V26_6M4 => CbHost::CB_M4_V26_6,
@@ -831,12 +836,19 @@ impl IomfbCore {
                     table,
                     self.cfg.rpc_quirks,
                     shmem,
+                    &mut st.cb_bounce_in,
                     &mut st.channels,
                     ctx,
                     offset,
                     length,
                 );
-                (res, host.deferred_hotplug, host.deferred_swap, host.deferred_timing)
+                (
+                    res,
+                    host.deferred_hotplug,
+                    host.deferred_swap,
+                    host.deferred_timing,
+                    host.deferred_cb,
+                )
             };
 
             let action = match res {
@@ -847,32 +859,24 @@ impl IomfbCore {
                 }
             };
 
-            let doorbell = match action {
-                CallbackAction::AckNow => Some(IomfbRtkitMsg::encode_ack(ctx)),
-                CallbackAction::DeferAck if st.cb.boot_step == BootStep::AfterSetCreateDfb => {
-                    st.boot_cb_ctx = Some(ctx);
-                    let abi = self.cfg.iomfb_abi.table();
-                    let tx = prepare_tx_typed::<(), ()>(
-                        shmem,
-                        &mut st.channels,
-                        false,
-                        abi.set_create_dfb,
-                        &(),
-                    );
-                    match tx {
-                        Ok((c, off, len, _)) => Some(IomfbRtkitMsg::encode_msg(c, len, off)),
-                        Err(e) => {
-                            pr_err!("IOMFB boot_1 could not start its call chain: {:?}\n", e);
-                            Some(Self::abort_boot_chain(st))
-                        }
+            let (doorbell, enqueue_deferred) = match action {
+                CallbackAction::AckNow => (Some(IomfbRtkitMsg::encode_ack(ctx)), false),
+                CallbackAction::DeferAck => {
+                    if let Some(kind) = deferred_cb {
+                        st.pending_deferred = Some(DeferredCallback { ctx, kind });
+                        (None, true)
+                    } else {
+                        (None, false)
                     }
                 }
-                CallbackAction::DeferAck => None,
             };
 
-            (doorbell, hotplug, swap_done, timing_update)
+            (doorbell, enqueue_deferred, hotplug, swap_done, timing_update)
         };
 
+        if enqueue_deferred {
+            let _ = workqueue::system_dfl().enqueue(Arc::clone(self));
+        }
         if let Some(msg) = doorbell {
             self.ops.rtkit_send(IOMFB_ENDPOINT, msg)?;
         }
@@ -892,6 +896,22 @@ impl IomfbCore {
         Ok(())
     }
 
+    /// Performs a synchronous nested outbound RPC call from a deferred
+    /// callback worker (without taking `self.txn`, which is held by the
+    /// outer call that triggered the callback).
+    fn call_nested_typed<Req: WireWrite, Resp: WireRead>(
+        &self,
+        tag: &[u8; 4],
+        name: &'static str,
+        req: &Req,
+    ) -> Result<Resp> {
+        let in_len = core::mem::size_of::<Req>();
+        // SAFETY: `Req: WireWrite` guarantees all bytes are initialized wire data.
+        let in_bytes =
+            unsafe { core::slice::from_raw_parts((req as *const Req).cast::<u8>(), in_len) };
+        self.call_raw_txn_held::<Resp>(false, tag, name, in_bytes)
+    }
+
     /// Performs a synchronous outbound typed RPC call using an explicit ABI
     /// method tag and waits for its ACK. The caller holds the transaction lock.
     fn call_typed<Req: WireWrite, Resp: WireRead>(
@@ -909,7 +929,8 @@ impl IomfbCore {
         self.call_raw_txn_held::<Resp>(oob, tag, name, in_bytes)
     }
 
-    /// Inner synchronous raw-bytes RPC helper; caller must hold `self.txn`.
+    /// Inner synchronous raw-bytes RPC helper; caller must hold `self.txn`
+    /// (or be running inside a deferred callback triggered by the `self.txn` holder).
     fn call_raw_txn_held<Resp: WireRead>(
         &self,
         oob: bool,
@@ -929,13 +950,14 @@ impl IomfbCore {
             return Err(EIO);
         }
         let shmem_ptr = st.shmem_cpu;
-        let expected_seq = st.ack_seq.wrapping_add(1);
 
         let (ctx, offset, len, _depth) = {
             // SAFETY: `shmem_ptr` is exclusively accessed under `self.state`.
             let shmem = unsafe { shmem_as_mut_slice(shmem_ptr) };
             prepare_tx_raw(shmem, &mut st.channels, oob, tag, in_bytes, resp_len)?
         };
+        let cidx = ctx.idx();
+        let expected_seq = st.ack_seq[cidx].wrapping_add(1);
         drop(st);
 
         if let Err(e) = self
@@ -943,13 +965,13 @@ impl IomfbCore {
             .rtkit_send(IOMFB_ENDPOINT, IomfbRtkitMsg::encode_msg(ctx, len, offset))
         {
             // Nothing reached firmware: unwind the frame pushed above.
-            let _ = self.state.lock().channels[ctx.idx()].pop();
+            let _ = self.state.lock().channels[cidx].pop();
             return Err(e);
         }
 
         let mut remaining = msecs_to_jiffies(RPC_TIMEOUT_MS);
         let mut st = self.state.lock();
-        while st.ack_seq != expected_seq {
+        while st.ack_seq[cidx] != expected_seq {
             if self.crashed.load(Ordering::Acquire) || st.shmem_cpu.is_null() {
                 return Err(ENODEV);
             }
@@ -972,8 +994,8 @@ impl IomfbCore {
         }
         if resp_len == 0 {
             Resp::read_from_slice(&[])
-        } else if st.last_ack_len >= resp_len {
-            Resp::read_from_slice(&st.last_ack_buf[..resp_len])
+        } else if st.last_ack_buf[cidx].len() >= resp_len {
+            Resp::read_from_slice(&st.last_ack_buf[cidx][..resp_len])
         } else {
             Err(EPROTO)
         }
@@ -1405,7 +1427,7 @@ fn cb_boot_1(
     _raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
     host.st.boot_1_seen = true;
-    host.st.boot_step = BootStep::AfterSetCreateDfb;
+    host.deferred_cb = Some(DeferredCbKind::Boot1);
     Ok(CallbackAction::DeferAck)
 }
 

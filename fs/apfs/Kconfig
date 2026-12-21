@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config APFS_FS
+	tristate "Apple File System (APFS) support"
+	depends on BLOCK
+	select BUFFER_HEAD
+	select ZLIB_INFLATE
+	help
+	  Apple File System (APFS) driver supporting read-only and read-write
+	  access to APFS containers and volumes.
+
+	  To compile this file system support as a module, choose M here: the
+	  module will be called apfs.

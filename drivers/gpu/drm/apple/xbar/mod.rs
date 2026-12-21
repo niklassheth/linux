@@ -8,7 +8,6 @@
 //! two ports ever select the same crossbar UFP or mux control simultaneously.
 
 use kernel::prelude::*;
-use kernel::sync::{Arc, Mutex};
 
 use crate::engine::lifecycle::EngineUsability;
 use crate::port::PortId;
@@ -39,65 +38,46 @@ pub(crate) struct ActiveRoute {
     pub(crate) ufp_index: u32,
 }
 
-struct XbarInner {
+/// Display crossbar routing table owned directly by [`FabricState`] under
+/// `DisplayFabric::state` (no separate mutex, eliminating `xbar <-> fabric`
+/// lock inversion).
+pub(crate) struct DisplayXbar {
     edges: KVec<XbarEdge>,
     active: KVec<ActiveRoute>,
     affinity: KVec<(PortId, EngineId)>,
     max_active_displays: u32,
 }
 
-/// Thread-safe display crossbar routing table.
-#[pin_data]
-pub(crate) struct DisplayXbar {
-    #[pin]
-    inner: Mutex<XbarInner>,
-}
-
 impl DisplayXbar {
     /// Creates an empty crossbar router.
-    pub(crate) fn new() -> Result<Arc<Self>> {
-        let inner = XbarInner {
+    pub(crate) fn new() -> Self {
+        Self {
             edges: KVec::new(),
             active: KVec::new(),
             affinity: KVec::new(),
             max_active_displays: 0,
-        };
-        Arc::pin_init(
-            try_pin_init!(Self {
-                inner <- kernel::new_mutex!(inner, "dcp_xbar"),
-            }),
-            GFP_KERNEL,
-        )
+        }
     }
 
     /// Sets an optional global cap on simultaneously active display routes (`0` = unlimited).
-    pub(crate) fn set_max_active_displays(&self, max_displays: u32) {
-        self.inner.lock().max_active_displays = max_displays;
+    pub(crate) fn set_max_active_displays(&mut self, max_displays: u32) {
+        self.max_active_displays = max_displays;
     }
 
     /// Registers a hardware-reachable `(engine, port, ufp_index)` crossbar edge.
-    pub(crate) fn add_edge(&self, edge: XbarEdge) -> Result<()> {
-        let mut inner = self.inner.lock();
-        if !inner.edges.iter().any(|e| *e == edge) {
-            inner.edges.push(edge, GFP_KERNEL)?;
-            inner
-                .edges
+    pub(crate) fn add_edge(&mut self, edge: XbarEdge) -> Result<()> {
+        if !self.edges.iter().any(|e| *e == edge) {
+            self.edges.push(edge, GFP_KERNEL)?;
+            self.edges
                 .as_mut_slice()
                 .sort_unstable_by_key(|e| (e.port.0, e.engine.0));
         }
         Ok(())
     }
 
-    /// Returns whether `port` has at least one hardware crossbar edge.
-    pub(crate) fn has_edges_for_port(&self, port: PortId) -> bool {
-        self.inner.lock().edges.iter().any(|e| e.port == port)
-    }
-
     /// Returns whether `engine` can drive `port` via a registered crossbar edge.
     pub(crate) fn can_route(&self, port: PortId, engine: EngineId) -> bool {
-        self.inner
-            .lock()
-            .edges
+        self.edges
             .iter()
             .any(|e| e.port == port && e.engine == engine)
     }
@@ -109,28 +89,26 @@ impl DisplayXbar {
     /// 3. the lowest-ID idle reachable healthy engine,
     /// 4. only if no healthy engine is reachable/free, a `Recoverable` idle engine.
     pub(crate) fn claim_route(
-        &self,
+        &mut self,
         port: PortId,
         preferred: Option<EngineId>,
         usability: impl Fn(EngineId) -> EngineUsability,
     ) -> Result<ActiveRoute> {
-        let mut inner = self.inner.lock();
-
-        if let Some(existing) = inner.active.iter().find(|r| r.port == port) {
+        if let Some(existing) = self.active.iter().find(|r| r.port == port) {
             return Ok(*existing);
         }
 
-        if !inner.edges.iter().any(|e| e.port == port) {
+        if !self.edges.iter().any(|e| e.port == port) {
             return Err(ENODEV);
         }
 
-        if inner.max_active_displays > 0
-            && (inner.active.len() as u32) >= inner.max_active_displays
+        if self.max_active_displays > 0
+            && (self.active.len() as u32) >= self.max_active_displays
         {
             return Err(EBUSY);
         }
 
-        let affinity_eng = inner
+        let affinity_eng = self
             .affinity
             .iter()
             .find(|(p, _)| *p == port)
@@ -143,13 +121,13 @@ impl DisplayXbar {
             if usability(candidate) != EngineUsability::Healthy {
                 continue;
             }
-            if let Some(edge) = inner
+            if let Some(edge) = self
                 .edges
                 .iter()
                 .find(|e| e.port == port && e.engine == candidate)
                 .copied()
             {
-                if !inner.active.iter().any(|r| r.engine == edge.engine) {
+                if !self.active.iter().any(|r| r.engine == edge.engine) {
                     chosen_edge = Some(edge);
                     break;
                 }
@@ -157,13 +135,13 @@ impl DisplayXbar {
         }
 
         if chosen_edge.is_none() {
-            chosen_edge = inner
+            chosen_edge = self
                 .edges
                 .iter()
                 .find(|e| {
                     e.port == port
                         && usability(e.engine) == EngineUsability::Healthy
-                        && !inner.active.iter().any(|r| r.engine == e.engine)
+                        && !self.active.iter().any(|r| r.engine == e.engine)
                 })
                 .copied();
         }
@@ -172,13 +150,13 @@ impl DisplayXbar {
         // so single-engine ports (e.g. internal panel or fixed HDMI) can recover.
         let chosen = match chosen_edge {
             Some(e) => e,
-            None => inner
+            None => self
                 .edges
                 .iter()
                 .find(|e| {
                     e.port == port
                         && usability(e.engine) == EngineUsability::Recoverable
-                        && !inner.active.iter().any(|r| r.engine == e.engine)
+                        && !self.active.iter().any(|r| r.engine == e.engine)
                 })
                 .copied()
                 .ok_or(EBUSY)?,
@@ -189,27 +167,24 @@ impl DisplayXbar {
             port,
             ufp_index: chosen.ufp_index,
         };
-        inner.active.push(route, GFP_KERNEL)?;
-        if let Some(entry) = inner.affinity.iter_mut().find(|(p, _)| *p == port) {
+        self.active.push(route, GFP_KERNEL)?;
+        if let Some(entry) = self.affinity.iter_mut().find(|(p, _)| *p == port) {
             entry.1 = chosen.engine;
         } else {
-            let _ = inner.affinity.push((port, chosen.engine), GFP_KERNEL);
+            let _ = self.affinity.push((port, chosen.engine), GFP_KERNEL);
         }
         Ok(route)
     }
 
     /// Releases the active route owned by `port`, returning the freed `ActiveRoute`.
-    pub(crate) fn release_route(&self, port: PortId) -> Option<ActiveRoute> {
-        let mut inner = self.inner.lock();
-        let idx = inner.active.iter().position(|r| r.port == port)?;
-        Some(inner.active.swap_remove(idx))
+    pub(crate) fn release_route(&mut self, port: PortId) -> Option<ActiveRoute> {
+        let idx = self.active.iter().position(|r| r.port == port)?;
+        Some(self.active.swap_remove(idx))
     }
 
     /// Looks up the engine currently routed to `port`, if any.
     pub(crate) fn engine_for_port(&self, port: PortId) -> Option<EngineId> {
-        let inner = self.inner.lock();
-        inner
-            .active
+        self.active
             .iter()
             .find(|r| r.port == port)
             .map(|r| r.engine)
@@ -217,9 +192,7 @@ impl DisplayXbar {
 
     /// Looks up the port currently driven by `engine`, if any.
     pub(crate) fn port_for_engine(&self, engine: EngineId) -> Option<PortId> {
-        let inner = self.inner.lock();
-        inner
-            .active
+        self.active
             .iter()
             .find(|r| r.engine == engine)
             .map(|r| r.port)

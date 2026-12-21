@@ -190,7 +190,7 @@ struct FabricState {
     engines: KVec<Arc<DcpEngine>>,
     ports: KVec<RegisteredPort>,
     pending_hpd: KVec<(PortId, u32)>,
-    xbar: Option<Arc<DisplayXbar>>,
+    xbar: DisplayXbar,
     max_active_displays: u32,
     kms_handle: *mut c_void,
     parent_dev: *mut c_void,
@@ -202,9 +202,9 @@ unsafe impl Send for FabricState {}
 
 /// Singleton coordinator handle initialized at module load.
 ///
-/// Lock order: DRM modeset locks -> `PortLock` -> `DisplayFabric::state` ->
-/// `DisplayXbar::inner` -> `DisplayFabric::crtc_ports` (leaf spinlock).
-/// `DisplayFabric::state` is never held across firmware I/O.
+/// Lock order: DRM modeset locks -> `PortLock` -> `DcpEngine::power_lock` ->
+/// `DisplayFabric::state` -> `DisplayFabric::crtc_ports` (leaf spinlock).
+/// `DisplayFabric::state` is never held across firmware I/O or `power_lock`.
 #[pin_data]
 pub(crate) struct DisplayFabric {
     #[pin]
@@ -244,7 +244,6 @@ kernel::sync::global_lock! {
 pub(crate) fn init_fabric() -> Result<()> {
     // SAFETY: Called exactly once in `AppleDrmModule::init` before any driver registers.
     unsafe { GLOBAL_FABRIC.init() };
-    let xbar = DisplayXbar::new()?;
     let fabric = Arc::pin_init(
         try_pin_init!(DisplayFabric {
             state <- kernel::new_mutex!(
@@ -252,7 +251,7 @@ pub(crate) fn init_fabric() -> Result<()> {
                     engines: KVec::new(),
                     ports: KVec::new(),
                     pending_hpd: KVec::new(),
-                    xbar: Some(xbar),
+                    xbar: DisplayXbar::new(),
                     max_active_displays: 0,
                     kms_handle: core::ptr::null_mut(),
                     parent_dev: core::ptr::null_mut(),
@@ -325,8 +324,9 @@ pub(crate) fn register_engine(engine: Arc<DcpEngine>) -> Result<()> {
     st.engines.as_mut_slice().sort_unstable_by_key(|e| e.id.0);
 
     // Wire crossbar edges to all already-registered ports matching DT routing constraints.
-    if let Some(xbar) = st.xbar.as_ref().cloned() {
-        for p in st.ports.iter() {
+    {
+        let FabricState { ports, xbar, .. } = &mut *st;
+        for p in ports.iter() {
             if let Some(edge) = edge_for(&engine, p) {
                 let _ = xbar.add_edge(edge);
             }
@@ -347,10 +347,8 @@ pub(crate) fn unregister_engine(id: EngineId) {
     if let Some(f) = fabric() {
         let (released_port, kms_ref) = {
             let mut st = f.state.lock();
-            let pid = st.xbar.as_ref().and_then(|x| {
-                let p = x.port_for_engine(id)?;
-                let _ = x.release_route(p);
-                Some(p)
+            let pid = st.xbar.port_for_engine(id).inspect(|&p| {
+                let _ = st.xbar.release_route(p);
             });
             if let Some(idx) = st.engines.iter().position(|e| e.id == id) {
                 let _ = st.engines.remove(idx);
@@ -390,9 +388,16 @@ pub(crate) fn register_port(
     )?;
     let rp_idx = st.ports.len() - 1;
 
-    if let Some(xbar) = st.xbar.as_ref().cloned() {
-        for e in st.engines.iter() {
-            if let Some(edge) = edge_for(e, &st.ports[rp_idx]) {
+    {
+        let FabricState {
+            engines,
+            ports,
+            xbar,
+            ..
+        } = &mut *st;
+        let rp = &ports[rp_idx];
+        for e in engines.iter() {
+            if let Some(edge) = edge_for(e, rp) {
                 let _ = xbar.add_edge(edge);
             }
         }
@@ -506,10 +511,7 @@ fn crtc_for_port(f: &DisplayFabric, port_id: PortId) -> Option<u32> {
 
 /// Resolves `engine_id -> routed port -> active virtual CRTC index`.
 fn crtc_for_engine(f: &DisplayFabric, engine_id: EngineId) -> Option<(PortId, u32)> {
-    let pid = {
-        let st = f.state.lock();
-        st.xbar.as_ref()?.port_for_engine(engine_id)?
-    };
+    let pid = f.state.lock().xbar.port_for_engine(engine_id)?;
     let crtc_idx = crtc_for_port(f, pid)?;
     Some((pid, crtc_idx))
 }
@@ -535,7 +537,7 @@ pub(crate) fn get_port(id: PortId) -> Option<Arc<dyn OutputPort>> {
 pub(crate) fn engine_for_port(port_id: PortId) -> Option<Arc<DcpEngine>> {
     let f = fabric()?;
     let st = f.state.lock();
-    let eid = st.xbar.as_ref()?.engine_for_port(port_id)?;
+    let eid = st.xbar.engine_for_port(port_id)?;
     st.engines.iter().find(|e| e.id == eid).cloned()
 }
 
@@ -551,11 +553,7 @@ pub(crate) fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_max_la
     } else {
         let already_routed_mode = {
             let st = f.state.lock();
-            let routed = st
-                .xbar
-                .as_ref()
-                .and_then(|x| x.engine_for_port(port_id))
-                .is_some();
+            let routed = st.xbar.engine_for_port(port_id).is_some();
             let prev = st
                 .ports
                 .iter()
@@ -612,50 +610,59 @@ fn dispatch_port_event(f: &DisplayFabric, port_id: PortId, event: PortEvent) {
     }
 }
 
-fn port_snapshot(
-    f: &DisplayFabric,
-    port_id: PortId,
-) -> Option<(
-    Arc<dyn OutputPort>,
-    Option<Arc<dyn DptxPhyOps>>,
-    Arc<DisplayXbar>,
-    Option<KmsRef>,
-    Option<EngineId>,
-)> {
-    let mut st = f.state.lock();
-    if let Some(pos) = st.pending_hpd.iter().position(|(pid, _)| *pid == port_id) {
-        let _ = st.pending_hpd.remove(pos);
-    }
-    let rp = st.ports.iter().find(|p| p.port.id() == port_id)?;
-    let port = rp.port.clone();
-    let phy = rp.phy.clone();
-    let xbar = st.xbar.clone()?;
-    // Only prefer an iBoot-lit engine while it is still awaiting initial boot handoff.
-    let pref = st
-        .engines
-        .iter()
-        .find(|e| matches!(e.state(), EngineState::Unadopted { asc_running: true }))
-        .map(|e| e.id);
-    Some((port, phy, xbar, KmsRef::from_state(&st), pref))
-}
-
 fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
-    let Some((port, phy, xbar, kms_ref, preferred_engine)) = port_snapshot(f, port_id) else {
-        return;
+    let claim = {
+        let mut st = f.state.lock();
+        if let Some(pos) = st.pending_hpd.iter().position(|(pid, _)| *pid == port_id) {
+            let _ = st.pending_hpd.remove(pos);
+        }
+        let Some(rp) = st.ports.iter().find(|p| p.port.id() == port_id) else {
+            return;
+        };
+        let port = rp.port.clone();
+        let phy = rp.phy.clone();
+        let kms_ref = KmsRef::from_state(&st);
+        if st.xbar.engine_for_port(port_id).is_some() {
+            return;
+        }
+        // Only prefer an iBoot-lit engine while it is still awaiting initial boot handoff.
+        let preferred_engine = st
+            .engines
+            .iter()
+            .find(|e| matches!(e.state(), EngineState::Unadopted { asc_running: true }))
+            .map(|e| e.id);
+        let FabricState {
+            engines,
+            xbar,
+            pending_hpd,
+            ..
+        } = &mut *st;
+        match xbar.claim_route(port_id, preferred_engine, |eid| {
+            engines
+                .iter()
+                .find(|e| e.id == eid)
+                .map(|e| e.usability())
+                .unwrap_or(EngineUsability::Dead)
+        }) {
+            Ok(route) => {
+                let eng = engines.iter().find(|e| e.id == route.engine).cloned();
+                Ok((port, phy, kms_ref, route, eng))
+            }
+            Err(e) if e == EBUSY => {
+                if !pending_hpd.iter().any(|(pid, _)| *pid == port_id) {
+                    let _ = pending_hpd.push((port_id, max_lanes), GFP_KERNEL);
+                }
+                Err(EBUSY)
+            }
+            Err(e) => Err(e),
+        }
     };
-    if xbar.engine_for_port(port_id).is_some() {
-        return;
-    }
 
-    match xbar.claim_route(port_id, preferred_engine, |eid| {
-        get_engine(eid)
-            .map(|e| e.usability())
-            .unwrap_or(EngineUsability::Dead)
-    }) {
-        Ok(route) => {
+    match claim {
+        Ok((port, phy, kms_ref, route, eng)) => {
             if let Err(e) = port.wake_phy() {
                 pr_err!("appledrm: port {} wake_phy failed: {:?}\n", port_id.0, e);
-                let _ = xbar.release_route(port_id);
+                let _ = f.state.lock().xbar.release_route(port_id);
                 return;
             }
             if let Err(e) = port.select_xbar_mux(route.ufp_index) {
@@ -665,12 +672,12 @@ fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
                     route.ufp_index,
                     e
                 );
-                let _ = xbar.release_route(port_id);
+                let _ = f.state.lock().xbar.release_route(port_id);
                 let _ = port.sleep_phy();
                 return;
             }
-            let Some(eng) = get_engine(route.engine) else {
-                let _ = xbar.release_route(port_id);
+            let Some(eng) = eng else {
+                let _ = f.state.lock().xbar.release_route(port_id);
                 let _ = port.sleep_phy();
                 return;
             };
@@ -680,7 +687,7 @@ fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
                     route.engine.0,
                     e
                 );
-                let _ = xbar.release_route(port_id);
+                let _ = f.state.lock().xbar.release_route(port_id);
                 let _ = port.sleep_phy();
                 return;
             }
@@ -697,10 +704,6 @@ fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
             }
         }
         Err(e) if e == EBUSY => {
-            let mut st = f.state.lock();
-            if !st.pending_hpd.iter().any(|(pid, _)| *pid == port_id) {
-                let _ = st.pending_hpd.push((port_id, max_lanes), GFP_KERNEL);
-            }
             pr_info!(
                 "appledrm: port {} queued in pending-HPD wait list (all engines busy)\n",
                 port_id.0
@@ -794,7 +797,7 @@ fn handle_port_lane_change(f: &DisplayFabric, port_id: PortId, max_lanes: u32) {
 
 /// Tears down an active route on unplug and returns the freed `EngineId`, if any.
 fn handle_port_unplug(f: &DisplayFabric, port_id: PortId) -> Option<EngineId> {
-    let (port, xbar, kms_ref) = {
+    let (port, old_route, kms_ref) = {
         let mut st = f.state.lock();
         if let Some(pos) = st.pending_hpd.iter().position(|(pid, _)| *pid == port_id) {
             let _ = st.pending_hpd.remove(pos);
@@ -807,13 +810,13 @@ fn handle_port_unplug(f: &DisplayFabric, port_id: PortId) -> Option<EngineId> {
             .iter()
             .find(|p| p.port.id() == port_id)
             .map(|p| p.port.clone());
-        (port, st.xbar.clone(), KmsRef::from_state(&st))
+        let old_route = st.xbar.release_route(port_id);
+        (port, old_route, KmsRef::from_state(&st))
     };
-    let (Some(port), Some(xbar)) = (port, xbar) else {
+    let Some(port) = port else {
         return None;
     };
 
-    let old_route = xbar.release_route(port_id);
     if let Some(old_route) = old_route {
         // Deselect `dpxbar` BEFORE disabling output / retiring engine.
         let _ = port.sleep_phy();
@@ -844,21 +847,24 @@ fn reconcile_waiting_ports(f: &DisplayFabric) -> bool {
     loop {
         let candidate = {
             let mut st = f.state.lock();
-            let Some(xbar) = st.xbar.as_ref().cloned() else {
-                return promoted_any;
-            };
+            let FabricState {
+                engines,
+                pending_hpd,
+                xbar,
+                ..
+            } = &mut *st;
             let mut found = None;
             let mut idx = 0usize;
-            while idx < st.pending_hpd.len() {
-                let (wpid, wlanes) = st.pending_hpd[idx];
-                let has_free_eng = st.engines.iter().any(|e| {
+            while idx < pending_hpd.len() {
+                let (wpid, wlanes) = pending_hpd[idx];
+                let has_free_eng = engines.iter().any(|e| {
                     xbar.can_route(wpid, e.id)
                         && xbar.port_for_engine(e.id).is_none()
                         && e.usability() != EngineUsability::Dead
                 });
                 if has_free_eng {
                     found = Some((wpid, wlanes));
-                    let _ = st.pending_hpd.remove(idx);
+                    let _ = pending_hpd.remove(idx);
                     break;
                 }
                 idx += 1;
@@ -1124,8 +1130,7 @@ pub(crate) fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
         let st = f.state.lock();
         let pid = st
             .xbar
-            .as_ref()
-            .and_then(|x| x.port_for_engine(engine_id))
+            .port_for_engine(engine_id)
             .map(|p| p.0)
             .unwrap_or(u32::MAX);
         (KmsRef::from_state(&st), pid)
@@ -1242,10 +1247,7 @@ pub(crate) fn notify_engine_crashed(engine_id: EngineId) {
     };
     let (kms_ref, port_id) = {
         let st = f.state.lock();
-        let pid = st
-            .xbar
-            .as_ref()
-            .and_then(|x| x.port_for_engine(engine_id));
+        let pid = st.xbar.port_for_engine(engine_id);
         (KmsRef::from_state(&st), pid)
     };
     let crtc_idx = port_id.and_then(|pid| crtc_for_port(&f, pid));
@@ -1363,11 +1365,9 @@ fn retire_idle_engines(f: &DisplayFabric) {
     let mut idle_engines = {
         let st = f.state.lock();
         let mut v = KVec::new();
-        if let Some(xbar) = st.xbar.as_ref() {
-            for e in st.engines.iter() {
-                if xbar.port_for_engine(e.id).is_none() {
-                    let _ = v.push(e.clone(), GFP_KERNEL);
-                }
+        for e in st.engines.iter() {
+            if st.xbar.port_for_engine(e.id).is_none() {
+                let _ = v.push(e.clone(), GFP_KERNEL);
             }
         }
         v
@@ -1377,13 +1377,7 @@ fn retire_idle_engines(f: &DisplayFabric) {
         .sort_unstable_by_key(|e| (e.cfg.boot_retire_rank, e.id.0));
     for eng in idle_engines.iter() {
         // Re-check before retiring in case a hotplug claimed this engine meanwhile.
-        let still_idle = {
-            let st = f.state.lock();
-            st.xbar
-                .as_ref()
-                .map(|x| x.port_for_engine(eng.id).is_none())
-                .unwrap_or(true)
-        };
+        let still_idle = f.state.lock().xbar.port_for_engine(eng.id).is_none();
         if !still_idle {
             continue;
         }
@@ -1604,9 +1598,7 @@ impl platform::Driver for DisplayFabricDriver {
             st.parent_dev = dev_raw;
             if let Some(cap) = max_active {
                 st.max_active_displays = cap;
-                if let Some(xbar) = st.xbar.as_ref() {
-                    xbar.set_max_active_displays(cap);
-                }
+                st.xbar.set_max_active_displays(cap);
             }
         }
         try_bind_kms();
@@ -1673,21 +1665,38 @@ fn create_debugfs() -> Result<FabricDebugfs> {
 
 /// Formats fabric engine/port/crossbar status directly into `seq_file` for
 /// `/sys/kernel/debug/appledrm/status`.
+///
+/// Snapshots engine/port `Arc`s and crossbar routes under `f.state` and drops
+/// `f.state` before querying `pm_summary()` (`power_lock`) so debugfs never
+/// stalls fabric lookups or inverts `power_lock -> f.state`.
 fn format_debug_status(w: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let Some(f) = fabric() else {
         return writeln!(w, "fabric: uninitialized");
     };
-    let st = f.state.lock();
-    let xbar = st.xbar.as_ref();
+    let (engines_snap, ports_snap, pending_len) = {
+        let st = f.state.lock();
+        let mut engs = KVec::new();
+        for e in st.engines.iter() {
+            let _ = engs.push((e.clone(), st.xbar.port_for_engine(e.id)), GFP_KERNEL);
+        }
+        let mut prts = KVec::new();
+        for rp in st.ports.iter() {
+            let _ = prts.push(
+                (rp.port.clone(), st.xbar.engine_for_port(rp.port.id())),
+                GFP_KERNEL,
+            );
+        }
+        (engs, prts, st.pending_hpd.len())
+    };
     writeln!(
         w,
         "engines={} ports={} pending_hpd={}",
-        st.engines.len(),
-        st.ports.len(),
-        st.pending_hpd.len()
+        engines_snap.len(),
+        ports_snap.len(),
+        pending_len
     )?;
     if let Some((c028, r4000, r9c14, c020, c024)) =
-        st.engines.iter().find_map(|e| e.shared_pmgr_regs())
+        engines_snap.iter().find_map(|(e, _)| e.shared_pmgr_regs())
     {
         writeln!(
             w,
@@ -1695,9 +1704,8 @@ fn format_debug_status(w: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             c028, r4000, r9c14, c020, c024
         )?;
     }
-    for e in st.engines.iter() {
+    for (e, routed_port) in engines_snap.iter() {
         let (fe, cpu, pmp, sh, dart_off) = e.pm_summary();
-        let routed_port = xbar.and_then(|x| x.port_for_engine(e.id));
         writeln!(
             w,
             "engine[{}] ({}): state={:?} connected={} powered={} fe={} cpu={} pmp={} shared_pmgr={} dart_off={} port={:?}",
@@ -1714,10 +1722,8 @@ fn format_debug_status(w: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             routed_port.map(|p| p.0)
         )?;
     }
-    for rp in st.ports.iter() {
-        let p = &rp.port;
+    for (p, routed_eng) in ports_snap.iter() {
         let ls = p.link_state();
-        let routed_eng = xbar.and_then(|x| x.engine_for_port(p.id()));
         let active_crtc = crtc_for_port(&f, p.id());
         writeln!(
             w,

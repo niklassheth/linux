@@ -79,6 +79,8 @@ extern s64 appledrm_rs_crtc_flush(u32 crtc_idx, u32 port_id,
 /* C KMS lifecycle & event entrypoints called from Rust */
 struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 						  const struct appledrm_kms_topology *topo);
+void appledrm_kms_get(struct appledrm_kms_handle *kms);
+void appledrm_kms_put(struct appledrm_kms_handle *kms);
 void appledrm_kms_unregister(struct appledrm_kms_handle *kms);
 void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms, u32 port_id);
 void appledrm_kms_update_timing(struct appledrm_kms_handle *kms, u32 crtc_idx,

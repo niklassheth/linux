@@ -1100,10 +1100,30 @@ impl DcpEngine {
             afk.mark_dead();
         }
         self.bridge.set_rtkit(ptr::null());
+
+        // Power on FE + device runtime-PM + PMP vote + shared display PMGR
+        // (which clocks the DART and PIODMA IOMMUs on the display fabric)
+        // before tearing down RTKit, AFK rings, and IOMFB DMA/PIODMA buffers;
+        // unmapping DART pages while the fabric is power-gated triggers an SError.
+        let _ = self.power_fe(&mut pwr, true);
+        let _ = self.dev_rpm_power(&mut pwr, true);
+        let _ = self.pmp_report(&mut pwr, true);
+        let _ = self.shared_pmgr(&mut pwr, true);
+
         // Callbacks still queued are flushed by the client's destructor; they
         // find the send side closed. Drop it outside the `rtkit` lock.
         let rtk = self.rtkit.lock().take();
         drop(rtk);
+
+        for (_, afk) in self.afk_eps.iter() {
+            afk.reset_for_cold_boot();
+        }
+        self.iomfb.free_all_dma();
+
+        let _ = self.shared_pmgr(&mut pwr, false);
+        let _ = self.pmp_report(&mut pwr, false);
+        let _ = self.dev_rpm_power(&mut pwr, false);
+        let _ = self.power_fe(&mut pwr, false);
     }
 
     /// Programs display mode & enables display power on this engine.

@@ -350,6 +350,23 @@ impl IomfbCore {
         )
     }
 
+    /// Unmaps all PIODMA buffers and frees all firmware DMA buffers plus the
+    /// IOMFB shmem window. Must be called while the engine's DART/PIODMA
+    /// power domains are active (e.g. during `DcpEngine::shutdown`).
+    pub(crate) fn free_all_dma(&self) {
+        let _txn = self.txn.lock();
+        let mut st = self.state.lock();
+        st.offline = true;
+        st.cb.mem.clear();
+        if !st.shmem_cpu.is_null() {
+            self.ops
+                .dma_free_dcp(st.shmem_cpu, st.shmem_dva, SHMEM_SIZE);
+            st.shmem_cpu = core::ptr::null_mut();
+            st.shmem_dva = 0;
+        }
+        self.ack_wq.notify_all();
+    }
+
     /// Marks the IOMFB coprocessor crashed and wakes any blocked RPC waiters.
     pub(crate) fn mark_crashed(&self) {
         self.crashed.store(true, Ordering::Release);

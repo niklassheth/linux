@@ -111,6 +111,42 @@ struct FabricDebugfs {
     _dir: debugfs::Dir,
 }
 
+/// Refcounted handle to the registered DRM KMS card (`drm_dev_get`/`put`).
+///
+/// Always acquired under `DisplayFabric::state` before dropping that lock, so
+/// the underlying `drm_device` stays alive until the caller finishes (and every
+/// C entrypoint is additionally fenced with `drm_dev_enter`/`drm_dev_exit`).
+struct KmsRef(*mut c_void);
+
+// SAFETY: `KmsRef` holds a `drm_dev_get()` reference to a thread-safe DRM card.
+unsafe impl Send for KmsRef {}
+
+impl KmsRef {
+    fn from_state(st: &FabricState) -> Option<Self> {
+        if st.kms_handle.is_null() {
+            None
+        } else {
+            // SAFETY: `st.kms_handle` is live while non-null under `FabricState`.
+            unsafe { shim::appledrm_kms_get(st.kms_handle) };
+            Some(Self(st.kms_handle))
+        }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for KmsRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: balances the `appledrm_kms_get` taken in `from_state`.
+            unsafe { shim::appledrm_kms_put(self.0) };
+        }
+    }
+}
+
 /// Global display fabric state protected by [`FABRIC_LOCK`].
 struct FabricState {
     engines: KVec<Arc<DcpEngine>>,
@@ -216,6 +252,17 @@ pub(crate) fn init_fabric() -> Result<()> {
 pub(crate) fn exit_fabric() {
     let fabric = GLOBAL_FABRIC.lock().take();
     if let Some(fabric) = fabric {
+        // Cancel any pending boot-retire delayed work before dropping the card
+        // or unloading the module text.
+        // SAFETY: `boot_retire_work` is initialized in-place inside `DisplayFabric`.
+        unsafe {
+            let work = <DisplayFabric as kernel::workqueue::HasWork<DisplayFabric>>::raw_get_work(
+                &*fabric as *const DisplayFabric as *mut DisplayFabric,
+            );
+            kernel::bindings::cancel_delayed_work_sync(
+                work.cast::<kernel::bindings::delayed_work>(),
+            );
+        }
         let (debugfs, kms_handle, engines, ports) = {
             let mut st = fabric.state.lock();
             let dbg = st.debugfs.take();
@@ -228,6 +275,9 @@ pub(crate) fn exit_fabric() {
         if !kms_handle.is_null() {
             // SAFETY: unregisters our DRM KMS card once outside `fabric.state` lock.
             unsafe { shim::appledrm_kms_unregister(kms_handle) };
+        }
+        for p in ports.iter() {
+            p.port.revoke();
         }
         // Drop ports and engines after releasing `fabric.state` so any worker
         // teardown that acquires fabric locks cannot self-deadlock.
@@ -335,9 +385,12 @@ pub(crate) fn unregister_port(id: PortId) {
                 .position(|p| p.port.id() == id)
                 .and_then(|idx| st.ports.remove(idx).ok())
         };
-        // Destroying the port waits for its workers (backlight, mux), which
-        // take the fabric locks themselves: let it go only after both are
-        // released.
+        // Revoke devm hardware handles and wait for port workers (backlight,
+        // Type-C mux) outside fabric locks so they cannot deadlock or touch
+        // freed devm resources if another Arc clone outlives unbind.
+        if let Some(ref reg) = removed {
+            reg.port.revoke();
+        }
         drop(removed);
     }
 }
@@ -378,7 +431,7 @@ pub(crate) fn notify_port_event(port_id: PortId, hpd: bool, irq: bool, dp_mode: 
 
 /// [`notify_port_event`] with `route_lock` held.
 fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, dp_mode: u32) {
-    let (port, phy, xbar, kms_handle, preferred_engine, prev_dp_mode) = {
+    let (port, phy, xbar, kms_ref, preferred_engine, prev_dp_mode) = {
         let mut st = f.state.lock();
         if let Some(pos) = st.pending_hpd.iter().position(|(pid, _)| *pid == port_id) {
             let _ = st.pending_hpd.remove(pos);
@@ -392,7 +445,14 @@ fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, d
             .iter()
             .find(|e| e.was_iboot_active())
             .map(|e| e.id);
-        (port, phy, st.xbar.clone(), st.kms_handle, pref, prev_mode)
+        (
+            port,
+            phy,
+            st.xbar.clone(),
+            KmsRef::from_state(&st),
+            pref,
+            prev_mode,
+        )
     };
     let (Some(port), Some(xbar)) = (port, xbar) else {
         return;
@@ -474,9 +534,12 @@ fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, d
                     // Internal eDP/OLED panels can emit `D575` connected=true before
                     // `TimingElements` finishes during `run_startup`; fire a hotplug
                     // event once startup completes so DRM/fbdev sees the published modes.
-                    if !kms_handle.is_null() && eng.iomfb.is_connected() {
-                        // SAFETY: notifies DRM userspace that startup modes are ready.
-                        unsafe { shim::appledrm_kms_hotplug_event(kms_handle, port_id.0) };
+                    if let Some(ref kms) = kms_ref {
+                        if eng.iomfb.is_connected() {
+                            // SAFETY: `kms` holds a `drm_dev_get()` ref; `hotplug_event` only
+                            // schedules async work (never takes DRM modeset locks).
+                            unsafe { shim::appledrm_kms_hotplug_event(kms.as_ptr(), port_id.0) };
+                        }
                     }
                 } else {
                     let _ = xbar.release_route(port_id);
@@ -523,9 +586,9 @@ fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, d
                 eng.iomfb.mark_disconnected();
             }
 
-            if !kms_handle.is_null() {
-                // SAFETY: notifies DRM userspace immediately before retiring or promoting.
-                unsafe { shim::appledrm_kms_hotplug_event(kms_handle, port_id.0) };
+            if let Some(ref kms) = kms_ref {
+                // SAFETY: `kms` holds a `drm_dev_get()` ref; schedules async hotplug work.
+                unsafe { shim::appledrm_kms_hotplug_event(kms.as_ptr(), port_id.0) };
             }
 
             // Promote the earliest waiting HPD port that can route onto `old_route.engine`;
@@ -569,9 +632,9 @@ fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, d
         }
     }
 
-    if !kms_handle.is_null() {
-        // SAFETY: notifies DRM userspace of connector status change.
-        unsafe { shim::appledrm_kms_hotplug_event(kms_handle, port_id.0) };
+    if let Some(ref kms) = kms_ref {
+        // SAFETY: `kms` holds a `drm_dev_get()` ref; schedules async hotplug work.
+        unsafe { shim::appledrm_kms_hotplug_event(kms.as_ptr(), port_id.0) };
     }
 }
 
@@ -583,20 +646,16 @@ pub(crate) fn flush_port_brightness(port_id: PortId) {
     let Some(f) = fabric() else {
         return;
     };
-    let (kms_handle, eid) = {
+    let (kms_ref, eid) = {
         let st = f.state.lock();
         let eid = st.xbar.as_ref().and_then(|x| x.engine_for_port(port_id));
-        (st.kms_handle, eid)
+        (KmsRef::from_state(&st), eid)
     };
-    let Some(eid) = eid else {
+    let (Some(kms), Some(eid)) = (kms_ref, eid) else {
         return;
     };
-    if kms_handle.is_null() {
-        return;
-    }
-    // SAFETY: `kms_handle` is the registered card; the backlight device whose
-    // worker runs this is unregistered before the card.
-    let ret = unsafe { shim::appledrm_kms_commit_crtc(kms_handle, eid.0) };
+    // SAFETY: `kms` holds a `drm_dev_get()` ref and `commit_crtc` is fenced by `drm_dev_enter`.
+    let ret = unsafe { shim::appledrm_kms_commit_crtc(kms.as_ptr(), eid.0) };
     if ret < 0 && ret != -(kernel::bindings::ENOLINK as i32) {
         pr_warn!(
             "appledrm: port {} brightness commit failed: {}\n",
@@ -828,7 +887,7 @@ pub(crate) fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
     let Some(f) = fabric() else {
         return;
     };
-    let (kms_handle, port_id) = {
+    let (kms_ref, port_id) = {
         let st = f.state.lock();
         let pid = st
             .xbar
@@ -836,11 +895,11 @@ pub(crate) fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
             .and_then(|x| x.port_for_engine(engine_id))
             .map(|p| p.0)
             .unwrap_or(u32::MAX);
-        (st.kms_handle, pid)
+        (KmsRef::from_state(&st), pid)
     };
-    if !kms_handle.is_null() {
-        // SAFETY: triggers per-connector DRM hotplug uevent.
-        unsafe { shim::appledrm_kms_hotplug_event(kms_handle, port_id) };
+    if let Some(kms) = kms_ref {
+        // SAFETY: `kms` holds a `drm_dev_get()` ref; triggers async hotplug work.
+        unsafe { shim::appledrm_kms_hotplug_event(kms.as_ptr(), port_id) };
     }
 }
 
@@ -854,13 +913,12 @@ pub(crate) fn notify_engine_timing_params(
     let Some(f) = fabric() else {
         return;
     };
-    let kms_handle = f.state.lock().kms_handle;
-    if kms_handle.is_null() {
+    let Some(kms) = KmsRef::from_state(&f.state.lock()) else {
         return;
-    }
-    // SAFETY: updates the CRTC's firmware lead time and frame period.
+    };
+    // SAFETY: `kms` holds a `drm_dev_get()` ref and C shim guards with `drm_dev_enter`.
     unsafe {
-        shim::appledrm_kms_update_timing(kms_handle, engine_id.0, lead_nclks, period_nclks);
+        shim::appledrm_kms_update_timing(kms.as_ptr(), engine_id.0, lead_nclks, period_nclks);
     }
 }
 
@@ -876,14 +934,13 @@ pub(crate) fn notify_engine_swap_submitted(
     let Some(f) = fabric() else {
         return;
     };
-    let kms_handle = f.state.lock().kms_handle;
-    if kms_handle.is_null() {
+    let Some(kms) = KmsRef::from_state(&f.state.lock()) else {
         return;
-    }
-    // SAFETY: records tracepoint data on the registered DRM card.
+    };
+    // SAFETY: `kms` holds a `drm_dev_get()` ref and C shim guards with `drm_dev_enter`.
     unsafe {
         shim::appledrm_kms_trace_swap_submit(
-            kms_handle,
+            kms.as_ptr(),
             engine_id.0,
             swap_id,
             start_ticks,
@@ -906,15 +963,14 @@ pub(crate) fn notify_engine_swap_complete(
     let Some(f) = fabric() else {
         return;
     };
-    let kms_handle = f.state.lock().kms_handle;
-    if kms_handle.is_null() {
+    let Some(kms) = KmsRef::from_state(&f.state.lock()) else {
         return;
-    }
+    };
     let (present_ns, from_hw_ts, counter_ticks) = kms::fw_ts_to_ktime_ns(clock2_ticks);
-    // SAFETY: anchors the CRTC vblank grid and delivers vblank + pending flip event.
+    // SAFETY: `kms` holds a `drm_dev_get()` ref and C shim guards with `drm_dev_enter`.
     unsafe {
         shim::appledrm_kms_deliver_vblank(
-            kms_handle,
+            kms.as_ptr(),
             engine_id.0,
             swap_id,
             present_ns,
@@ -939,7 +995,7 @@ pub(crate) fn notify_engine_crashed(engine_id: EngineId) {
     let Some(f) = fabric() else {
         return;
     };
-    let (kms_handle, port_id) = {
+    let (kms_ref, port_id) = {
         let st = f.state.lock();
         let pid = st
             .xbar
@@ -947,14 +1003,14 @@ pub(crate) fn notify_engine_crashed(engine_id: EngineId) {
             .and_then(|x| x.port_for_engine(engine_id))
             .map(|p| p.0)
             .unwrap_or(u32::MAX);
-        (st.kms_handle, pid)
+        (KmsRef::from_state(&st), pid)
     };
-    if !kms_handle.is_null() {
-        // SAFETY: flushes any pending flip event and drops its vblank reference.
-        unsafe { shim::appledrm_kms_crtc_crashed(kms_handle, engine_id.0) };
+    if let Some(kms) = kms_ref {
+        // SAFETY: `kms` holds a `drm_dev_get()` ref and C shim guards with `drm_dev_enter`.
+        unsafe { shim::appledrm_kms_crtc_crashed(kms.as_ptr(), engine_id.0) };
         if port_id != u32::MAX {
-            // SAFETY: triggers per-connector DRM hotplug uevent after crash.
-            unsafe { shim::appledrm_kms_hotplug_event(kms_handle, port_id) };
+            // SAFETY: schedules async per-connector DRM hotplug uevent after crash.
+            unsafe { shim::appledrm_kms_hotplug_event(kms.as_ptr(), port_id) };
         }
     }
 }
@@ -1221,9 +1277,11 @@ impl platform::Driver for DisplayFabricDriver {
         let Some(f) = fabric() else {
             return Ok(());
         };
-        let kms_handle = f.state.lock().kms_handle;
-        // SAFETY: `kms_handle` is null or the registered card.
-        kernel::error::to_result(unsafe { shim::appledrm_kms_suspend(kms_handle) })
+        let Some(kms) = KmsRef::from_state(&f.state.lock()) else {
+            return Ok(());
+        };
+        // SAFETY: `kms` holds a `drm_dev_get()` ref and C shim guards with `drm_dev_enter`.
+        kernel::error::to_result(unsafe { shim::appledrm_kms_suspend(kms.as_ptr()) })
     }
 
     #[cfg(CONFIG_PM_SLEEP)]
@@ -1234,9 +1292,11 @@ impl platform::Driver for DisplayFabricDriver {
         let Some(f) = fabric() else {
             return Ok(());
         };
-        let kms_handle = f.state.lock().kms_handle;
-        // SAFETY: `kms_handle` is null or the registered card.
-        kernel::error::to_result(unsafe { shim::appledrm_kms_resume(kms_handle) })
+        let Some(kms) = KmsRef::from_state(&f.state.lock()) else {
+            return Ok(());
+        };
+        // SAFETY: `kms` holds a `drm_dev_get()` ref and C shim guards with `drm_dev_enter`.
+        kernel::error::to_result(unsafe { shim::appledrm_kms_resume(kms.as_ptr()) })
     }
 
     fn probe<'bound>(
@@ -1284,6 +1344,16 @@ impl platform::Driver for DisplayFabricDriver {
 impl Drop for DisplayFabricDriver {
     fn drop(&mut self) {
         if let Some(f) = fabric() {
+            // SAFETY: `boot_retire_work` is initialized in-place inside `DisplayFabric`.
+            unsafe {
+                let work =
+                    <DisplayFabric as kernel::workqueue::HasWork<DisplayFabric>>::raw_get_work(
+                        &*f as *const DisplayFabric as *mut DisplayFabric,
+                    );
+                kernel::bindings::cancel_delayed_work_sync(
+                    work.cast::<kernel::bindings::delayed_work>(),
+                );
+            }
             let (debugfs, kms_handle) = {
                 let mut st = f.state.lock();
                 let dbg = st.debugfs.take();

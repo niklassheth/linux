@@ -252,6 +252,8 @@ extern "C" {
         parent: *mut c_void,
         topo: *const KmsTopology,
     ) -> *mut c_void;
+    pub(crate) fn appledrm_kms_get(kms: *mut c_void);
+    pub(crate) fn appledrm_kms_put(kms: *mut c_void);
     pub(crate) fn appledrm_kms_unregister(kms: *mut c_void);
     pub(crate) fn appledrm_kms_hotplug_event(kms: *mut c_void, port_id: u32);
     pub(crate) fn appledrm_kms_update_timing(

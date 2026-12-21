@@ -5,10 +5,9 @@
 //! HPD / power / dp2hdmi GPIOs + optional `dpxbar` mux).
 
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use kernel::prelude::*;
-use kernel::sync::Arc;
+use kernel::sync::{Arc, Mutex};
 
 use crate::common::dptx::LinkRate;
 use crate::coordinator;
@@ -28,30 +27,38 @@ unsafe extern "C" fn hdmi_hpd_irq_callback(ctx: *mut c_void, connected: bool) {
     coordinator::notify_port_event(port_id, connected, false, 0);
 }
 
-/// Physical HDMI output port completely decoupled from any `DcpEngine`.
-pub(crate) struct FixedHdmiPort {
-    id: PortId,
-    dptx_target: (u8, u8),
-    standalone_dptx_phy: bool,
+struct HdmiHw {
     phy: *mut c_void,
     xbar_mux: *mut c_void,
     hpd_gpio: *mut c_void,
     pwren_gpio: *mut c_void,
     dp2hdmi_gpio: *mut c_void,
-    phy_powered: AtomicBool,
+    phy_powered: bool,
+    selected_ufp: Option<u32>,
 }
 
-// SAFETY: opaque kernel handles (`phy`, `mux_control`, `gpio_desc`) are
-// devm-managed and thread-safe across subsystem consumer APIs.
-unsafe impl Send for FixedHdmiPort {}
-unsafe impl Sync for FixedHdmiPort {}
+// SAFETY: handles are only accessed under `FixedHdmiPort::hw` and are revoked
+// before the owning platform device unbinds.
+unsafe impl Send for HdmiHw {}
+
+/// Physical HDMI output port completely decoupled from any `DcpEngine`.
+#[pin_data(PinnedDrop)]
+pub(crate) struct FixedHdmiPort {
+    id: PortId,
+    dptx_target: (u8, u8),
+    standalone_dptx_phy: bool,
+    #[pin]
+    hw: Mutex<Option<HdmiHw>>,
+}
 
 impl FixedHdmiPort {
     /// Constructs a fixed HDMI port from a probed platform `struct device *`.
-    pub(crate) fn from_device(id: PortId, dev_raw: *mut c_void, dptx_target: (u8, u8)) -> Result<Arc<Self>> {
+    pub(crate) fn from_device(
+        id: PortId,
+        dev_raw: *mut c_void,
+        dptx_target: (u8, u8),
+    ) -> Result<Arc<Self>> {
         // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
-        // Power DP2HDMI rails on during probe (`init_high = true`) because the
-        // converter must be powered for HPD detection and link bring-up.
         let (phy, standalone_dptx_phy, xbar_mux, hpd_gpio, pwren_gpio, dp2hdmi_gpio) = unsafe {
             let dptx_phy = shim::appledrm_subsys_phy_get(dev_raw, c"dptx".as_char_ptr());
             let (p, standalone) = if !dptx_phy.is_null() {
@@ -88,8 +95,6 @@ impl FixedHdmiPort {
             -1
         };
 
-        // If DP2HDMI rails were just enabled during probe, schedule an asynchronous
-        // 1s HPD check instead of blocking `probe()` with `msleep(1000)`.
         let initial_delay_ms = if !pwren_gpio.is_null() || !dp2hdmi_gpio.is_null() {
             1000
         } else {
@@ -128,20 +133,43 @@ impl FixedHdmiPort {
             dptx_target
         );
 
-        Ok(Arc::new(
-            Self {
+        let hw = HdmiHw {
+            phy,
+            xbar_mux,
+            hpd_gpio,
+            pwren_gpio,
+            dp2hdmi_gpio,
+            phy_powered: false,
+            selected_ufp: None,
+        };
+        Arc::pin_init(
+            try_pin_init!(Self {
                 id,
                 dptx_target,
                 standalone_dptx_phy,
-                phy,
-                xbar_mux,
-                hpd_gpio,
-                pwren_gpio,
-                dp2hdmi_gpio,
-                phy_powered: AtomicBool::new(false),
-            },
+                hw <- kernel::new_mutex!(Some(hw), "dcp_hdmi_hw"),
+            }),
             GFP_KERNEL,
-        )?)
+        )
+    }
+
+    fn teardown_hw(hw: &mut HdmiHw) {
+        if !hw.phy.is_null() && hw.phy_powered {
+            hw.phy_powered = false;
+            // SAFETY: balances previous `phy_power(true)`.
+            let _ = unsafe { shim::appledrm_subsys_phy_power(hw.phy, false) };
+        }
+        if !hw.xbar_mux.is_null() && hw.selected_ufp.take().is_some() {
+            // SAFETY: balances previous `mux_select`.
+            unsafe { shim::appledrm_subsys_mux_deselect(hw.xbar_mux) };
+        }
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for FixedHdmiPort {
+    fn drop(self: Pin<&mut Self>) {
+        self.revoke();
     }
 }
 
@@ -154,18 +182,21 @@ impl DptxPhyOps for FixedHdmiPort {
         false
     }
 
-    fn activate(&self, engine_idx: u32) -> Result<()> {
-        if self.phy.is_null() {
+    fn activate(&self, ufp_or_engine: u32) -> Result<()> {
+        let guard = self.hw.lock();
+        let Some(hw) = guard.as_ref() else {
+            return Err(ENODEV);
+        };
+        if hw.phy.is_null() {
             return Ok(());
         }
-        // Standalone `dptxphy` uses `submode = engine_idx` to select DCP input.
         let submode = if self.standalone_dptx_phy {
-            engine_idx as c_int
+            ufp_or_engine as c_int
         } else {
             0
         };
-        // SAFETY: valid devm-managed `struct phy *`.
-        let ret = unsafe { shim::appledrm_subsys_phy_set_mode(self.phy, true, submode) };
+        // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+        let ret = unsafe { shim::appledrm_subsys_phy_set_mode(hw.phy, true, submode) };
         if ret < 0 {
             Err(Error::from_errno(ret))
         } else {
@@ -174,20 +205,28 @@ impl DptxPhyOps for FixedHdmiPort {
     }
 
     fn deactivate(&self) -> Result<()> {
-        if self.phy.is_null() {
+        let guard = self.hw.lock();
+        let Some(hw) = guard.as_ref() else {
+            return Ok(());
+        };
+        if hw.phy.is_null() {
             return Ok(());
         }
-        // SAFETY: valid devm-managed `struct phy *`.
-        let _ = unsafe { shim::appledrm_subsys_phy_set_mode(self.phy, false, 0) };
+        // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+        let _ = unsafe { shim::appledrm_subsys_phy_set_mode(hw.phy, false, 0) };
         Ok(())
     }
 
     fn max_link_rate(&self) -> Result<LinkRate> {
         let mut rate = 8100u32;
         let mut lanes = 4u32;
-        if !self.phy.is_null() {
-            // SAFETY: valid devm-managed `struct phy *`.
-            let _ = unsafe { shim::appledrm_subsys_phy_dp_caps(self.phy, &mut rate, &mut lanes) };
+        let guard = self.hw.lock();
+        if let Some(hw) = guard.as_ref() {
+            if !hw.phy.is_null() {
+                // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+                let _ =
+                    unsafe { shim::appledrm_subsys_phy_dp_caps(hw.phy, &mut rate, &mut lanes) };
+            }
         }
         Ok(match rate {
             0..=1620 => LinkRate::Rbr,
@@ -200,19 +239,27 @@ impl DptxPhyOps for FixedHdmiPort {
     fn max_lane_count(&self) -> Result<u32> {
         let mut rate = 8100u32;
         let mut lanes = 4u32;
-        if !self.phy.is_null() {
-            // SAFETY: valid devm-managed `struct phy *`.
-            let _ = unsafe { shim::appledrm_subsys_phy_dp_caps(self.phy, &mut rate, &mut lanes) };
+        let guard = self.hw.lock();
+        if let Some(hw) = guard.as_ref() {
+            if !hw.phy.is_null() {
+                // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+                let _ =
+                    unsafe { shim::appledrm_subsys_phy_dp_caps(hw.phy, &mut rate, &mut lanes) };
+            }
         }
         Ok(lanes.clamp(1, 4))
     }
 
     fn set_active_lane_count(&self, lanes: u32) -> Result<()> {
-        if self.phy.is_null() || !self.standalone_dptx_phy {
+        let guard = self.hw.lock();
+        let Some(hw) = guard.as_ref() else {
+            return Err(ENODEV);
+        };
+        if hw.phy.is_null() || !self.standalone_dptx_phy {
             return Ok(());
         }
-        // SAFETY: valid devm-managed `struct phy *`.
-        let ret = unsafe { shim::appledrm_subsys_phy_dp_configure(self.phy, 0, lanes, false, true) };
+        // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+        let ret = unsafe { shim::appledrm_subsys_phy_dp_configure(hw.phy, 0, lanes, false, true) };
         if ret < 0 {
             Err(Error::from_errno(ret))
         } else {
@@ -231,11 +278,15 @@ impl DptxPhyOps for FixedHdmiPort {
     }
 
     fn set_link_rate_mbps(&self, mbps: u32) -> Result<()> {
-        if self.phy.is_null() {
+        let guard = self.hw.lock();
+        let Some(hw) = guard.as_ref() else {
+            return Err(ENODEV);
+        };
+        if hw.phy.is_null() {
             return Ok(());
         }
-        // SAFETY: valid devm-managed `struct phy *`.
-        let ret = unsafe { shim::appledrm_subsys_phy_dp_configure(self.phy, mbps, 0, true, false) };
+        // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+        let ret = unsafe { shim::appledrm_subsys_phy_dp_configure(hw.phy, mbps, 0, true, false) };
         if ret < 0 {
             Err(Error::from_errno(ret))
         } else {
@@ -244,7 +295,6 @@ impl DptxPhyOps for FixedHdmiPort {
     }
 
     fn supports_hpd(&self) -> bool {
-        // Fixed DP2HDMI reports `supported = 0` to firmware (`dptxep.c:525`).
         false
     }
 }
@@ -267,11 +317,14 @@ impl OutputPort for FixedHdmiPort {
     }
 
     fn link_state(&self) -> PortLinkState {
-        let hpd = if self.hpd_gpio.is_null() {
-            true
-        } else {
-            // SAFETY: valid devm-managed `struct gpio_desc *`.
-            unsafe { shim::appledrm_subsys_gpio_get_val(self.hpd_gpio) > 0 }
+        let guard = self.hw.lock();
+        let hpd = match guard.as_ref() {
+            Some(hw) if !hw.hpd_gpio.is_null() => {
+                // SAFETY: `hw.hpd_gpio` is valid while `Some` under `self.hw`.
+                unsafe { shim::appledrm_subsys_gpio_get_val(hw.hpd_gpio) > 0 }
+            }
+            Some(_) => true,
+            None => false,
         };
         PortLinkState {
             hpd,
@@ -281,47 +334,75 @@ impl OutputPort for FixedHdmiPort {
     }
 
     fn wake_phy(&self) -> Result<()> {
-        if !self.pwren_gpio.is_null() {
-            // SAFETY: valid devm-managed GPIO descriptor.
-            unsafe { shim::appledrm_subsys_gpio_set_val(self.pwren_gpio, true) };
+        let mut guard = self.hw.lock();
+        let Some(hw) = (*guard).as_mut() else {
+            return Err(ENODEV);
+        };
+        if !hw.pwren_gpio.is_null() {
+            // SAFETY: `hw.pwren_gpio` is valid while `Some` under `self.hw`.
+            unsafe { shim::appledrm_subsys_gpio_set_val(hw.pwren_gpio, true) };
         }
-        if !self.dp2hdmi_gpio.is_null() {
-            // SAFETY: valid devm-managed GPIO descriptor.
-            unsafe { shim::appledrm_subsys_gpio_set_val(self.dp2hdmi_gpio, true) };
+        if !hw.dp2hdmi_gpio.is_null() {
+            // SAFETY: `hw.dp2hdmi_gpio` is valid while `Some` under `self.hw`.
+            unsafe { shim::appledrm_subsys_gpio_set_val(hw.dp2hdmi_gpio, true) };
         }
-        if !self.phy.is_null() && !self.phy_powered.swap(true, Ordering::AcqRel) {
-            // SAFETY: valid devm-managed `struct phy *`.
-            let ret = unsafe { shim::appledrm_subsys_phy_power(self.phy, true) };
+        if !hw.phy.is_null() && !hw.phy_powered {
+            // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+            let ret = unsafe { shim::appledrm_subsys_phy_power(hw.phy, true) };
             if ret < 0 {
-                self.phy_powered.store(false, Ordering::Release);
                 return Err(Error::from_errno(ret));
             }
+            hw.phy_powered = true;
         }
         Ok(())
     }
 
     fn sleep_phy(&self) -> Result<()> {
-        if !self.phy.is_null() && self.phy_powered.swap(false, Ordering::AcqRel) {
-            // SAFETY: valid devm-managed `struct phy *`.
-            let _ = unsafe { shim::appledrm_subsys_phy_power(self.phy, false) };
+        let mut guard = self.hw.lock();
+        let Some(hw) = (*guard).as_mut() else {
+            return Ok(());
+        };
+        if !hw.phy.is_null() && hw.phy_powered {
+            hw.phy_powered = false;
+            // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+            let _ = unsafe { shim::appledrm_subsys_phy_power(hw.phy, false) };
         }
-        if !self.xbar_mux.is_null() {
-            // SAFETY: valid devm-managed `struct mux_control *`.
-            unsafe { shim::appledrm_subsys_mux_deselect(self.xbar_mux) };
+        if !hw.xbar_mux.is_null() && hw.selected_ufp.take().is_some() {
+            // SAFETY: balances previous `mux_select`.
+            unsafe { shim::appledrm_subsys_mux_deselect(hw.xbar_mux) };
         }
         Ok(())
     }
 
     fn select_xbar_mux(&self, ufp_index: u32) -> Result<()> {
-        if self.xbar_mux.is_null() {
+        let mut guard = self.hw.lock();
+        let Some(hw) = (*guard).as_mut() else {
+            return Err(ENODEV);
+        };
+        if hw.xbar_mux.is_null() {
             return Ok(());
         }
-        // SAFETY: valid devm-managed `struct mux_control *`.
-        let ret = unsafe { shim::appledrm_subsys_mux_select(self.xbar_mux, ufp_index) };
+        if hw.selected_ufp == Some(ufp_index) {
+            return Ok(());
+        }
+        if hw.selected_ufp.take().is_some() {
+            // SAFETY: deselect previous state before selecting a new UFP index.
+            unsafe { shim::appledrm_subsys_mux_deselect(hw.xbar_mux) };
+        }
+        // SAFETY: `hw.xbar_mux` is valid while `Some` under `self.hw`.
+        let ret = unsafe { shim::appledrm_subsys_mux_select(hw.xbar_mux, ufp_index) };
         if ret < 0 {
             Err(Error::from_errno(ret))
         } else {
+            hw.selected_ufp = Some(ufp_index);
             Ok(())
+        }
+    }
+
+    fn revoke(&self) {
+        let mut taken = self.hw.lock().take();
+        if let Some(hw) = taken.as_mut() {
+            Self::teardown_hw(hw);
         }
     }
 }

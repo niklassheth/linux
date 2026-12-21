@@ -1,76 +1,67 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) The Gravity Linux Contributors
 
-//! Layer-2 internal panel output port (`eDP` LCD / mini-LED / M5 Pro `K114s`
-//! PROLED XDR OLED).
-//!
-//! Improvements over legacy `dcp_backlight.c`:
-//! - **Zero `msleep(42)` in sysfs `update_status`**: brightness changes simply
-//!   stage an atomic target in nits and piggyback cleanly on frame swaps (or
-//!   an async brightness flush), restoring smooth 60/120 Hz desktop fades!
-//! - **OLED panel hooks (`on_panel_prepare` / `on_panel_unprepare`)** designed
-//!   in from day 1 for `K114s` PROLED XDR OLED + AOP `dcp-control` integration.
+//! Layer-2 internal panel output port (`eDP` LCD / mini-LED / PROLED XDR OLED).
 
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use kernel::{device::Core, of, platform, prelude::*, sync::Arc};
+use kernel::{
+    device::Core,
+    of,
+    platform,
+    prelude::*,
+    sync::{Arc, Mutex},
+};
 
 use crate::coordinator;
 use crate::iface::ConnectorType;
 use crate::port::{OutputPort, PortId, PortKind, PortLinkState};
 use crate::shim;
 
+struct EdpHw {
+    phy: *mut c_void,
+    phy_powered: bool,
+    bl_dev: *mut c_void,
+}
+
+// SAFETY: handles are only accessed under `EdpPanelPort::hw` and are revoked
+// before the owning platform device unbinds.
+unsafe impl Send for EdpHw {}
+
 /// Internal built-in display panel port + non-blocking backlight controller.
+#[pin_data(PinnedDrop)]
 pub(crate) struct EdpPanelPort {
     id: PortId,
-    phy: *mut c_void,
-    phy_powered: AtomicBool,
+    #[pin]
+    hw: Mutex<Option<EdpHw>>,
     width_mm: u32,
     height_mm: u32,
     notch_height: u32,
     max_nits: u32,
     is_oled: bool,
     target_nits: AtomicU32,
-    applied_nits: AtomicU32,
     brightness_dirty: AtomicBool,
-    bl_dev: AtomicPtr<c_void>,
 }
 
-// SAFETY: `phy` and `bl_dev` are devm/lifecycle-managed and all brightness state
-// uses lock-free atomics.
-unsafe impl Send for EdpPanelPort {}
-unsafe impl Sync for EdpPanelPort {}
-
 unsafe extern "C" fn bl_set_cb(ctx: *mut c_void, nits: u32) -> c_int {
-    if ctx.is_null() {
-        return -22;
+    let port_id = PortId(ctx as usize as u32);
+    match coordinator::get_port(port_id) {
+        Some(port) => port.on_backlight_set(nits),
+        None => -19, // -ENODEV
     }
-    // SAFETY: `ctx` points to the pinned `EdpPanelPort` while `bl_dev` is registered.
-    let port = unsafe { &*(ctx as *const EdpPanelPort) };
-    let clamped = nits.min(port.max_nits);
-    port.target_nits.store(clamped, Ordering::Release);
-    port.brightness_dirty.store(true, Ordering::Release);
-    0
 }
 
 unsafe extern "C" fn bl_get_cb(ctx: *mut c_void) -> u32 {
-    if ctx.is_null() {
-        return 0;
-    }
-    // SAFETY: `ctx` points to the pinned `EdpPanelPort` while `bl_dev` is registered.
-    let port = unsafe { &*(ctx as *const EdpPanelPort) };
-    port.target_nits.load(Ordering::Acquire)
+    let port_id = PortId(ctx as usize as u32);
+    coordinator::get_port(port_id)
+        .map(|p| p.on_backlight_get())
+        .unwrap_or(0)
 }
 
 unsafe extern "C" fn bl_flush_cb(ctx: *mut c_void) {
-    if ctx.is_null() {
-        return;
-    }
-    // SAFETY: `ctx` points to `EdpPanelPort`; `appledrm_subsys_backlight_unregister`
-    // cancels `flush_work` synchronously before `EdpPanelPort` drops.
-    let port = unsafe { &*(ctx as *const EdpPanelPort) };
-    coordinator::flush_port_brightness(port.id);
+    let port_id = PortId(ctx as usize as u32);
+    coordinator::flush_port_brightness(port_id);
 }
 
 impl EdpPanelPort {
@@ -95,8 +86,6 @@ impl EdpPanelPort {
             adj_height_mm = np.get_property::<u32>(c"adj-height-mm").unwrap_or(0);
             max_nits = np.get_property::<u32>(c"apple,max-brightness").unwrap_or(500);
 
-            // `gravity-bootloader` appends `apple,notch-height` onto `/aliases/dcp`;
-            // check port node first, then routed engine DT node, then `dcp` alias.
             if let Ok(nh) = np.get_property::<u32>(c"apple,notch-height") {
                 notch_height = nh;
             } else {
@@ -166,6 +155,7 @@ impl EdpPanelPort {
     }
 
     /// Creates an internal panel port and registers its non-blocking backlight device.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_phy(
         id: PortId,
         dev_raw: *mut c_void,
@@ -181,28 +171,10 @@ impl EdpPanelPort {
         } else {
             max_nits / 2
         };
-        let port = Arc::new(
-            Self {
-                id,
-                phy,
-                phy_powered: AtomicBool::new(false),
-                width_mm,
-                height_mm,
-                notch_height,
-                max_nits,
-                is_oled,
-                target_nits: AtomicU32::new(initial),
-                applied_nits: AtomicU32::new(initial),
-                // Mark initial brightness dirty so the first KMS swap lights the backlight!
-                brightness_dirty: AtomicBool::new(true),
-                bl_dev: AtomicPtr::new(core::ptr::null_mut()),
-            },
-            GFP_KERNEL,
-        )?;
 
-        if !dev_raw.is_null() && max_nits > 0 {
-            let raw_ctx = Arc::as_ptr(&port) as *mut c_void;
-            // SAFETY: `raw_ctx` stays valid until `Drop` unregisters `bl_dev`.
+        let bl_dev = if !dev_raw.is_null() && max_nits > 0 {
+            let id_ctx = id.0 as usize as *mut c_void;
+            // SAFETY: callbacks route via `PortId` lookup; unregistered in `revoke()`/`Drop`.
             let bd = unsafe {
                 shim::appledrm_subsys_backlight_register(
                     dev_raw,
@@ -211,34 +183,68 @@ impl EdpPanelPort {
                     bl_set_cb,
                     bl_get_cb,
                     bl_flush_cb,
-                    raw_ctx,
+                    id_ctx,
                 )
             };
-            port.bl_dev.store(bd, Ordering::Release);
+            if bd.is_null() {
+                pr_warn!(
+                    "appledrm: eDP panel port {} failed to register backlight\n",
+                    id.0
+                );
+            }
+            bd
+        } else {
+            core::ptr::null_mut()
+        };
+
+        let hw = EdpHw {
+            phy,
+            phy_powered: false,
+            bl_dev,
+        };
+        Arc::pin_init(
+            try_pin_init!(Self {
+                id,
+                hw <- kernel::new_mutex!(Some(hw), "dcp_edp_hw"),
+                width_mm,
+                height_mm,
+                notch_height,
+                max_nits,
+                is_oled,
+                target_nits: AtomicU32::new(initial),
+                brightness_dirty: AtomicBool::new(true),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    fn teardown_hw(hw: &mut EdpHw) {
+        if !hw.bl_dev.is_null() {
+            let bd = core::mem::replace(&mut hw.bl_dev, core::ptr::null_mut());
+            // SAFETY: unregisters sysfs backlight & flushes work before teardown.
+            unsafe { shim::appledrm_subsys_backlight_unregister(bd) };
         }
-        Ok(port)
+        if !hw.phy.is_null() && hw.phy_powered {
+            hw.phy_powered = false;
+            // SAFETY: balances previous `phy_power(true)`.
+            let _ = unsafe { shim::appledrm_subsys_phy_power(hw.phy, false) };
+        }
     }
 
     /// Consumes any staged brightness update to embed into the next swap record.
     pub(crate) fn take_pending_nits_inner(&self) -> Option<u32> {
         if self.brightness_dirty.swap(false, Ordering::AcqRel) {
-            let nits = self.target_nits.load(Ordering::Acquire);
-            self.applied_nits.store(nits, Ordering::Release);
-            Some(nits)
+            Some(self.target_nits.load(Ordering::Acquire))
         } else {
             None
         }
     }
 }
 
-impl Drop for EdpPanelPort {
-    fn drop(&mut self) {
-        let bd = self.bl_dev.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !bd.is_null() {
-            // SAFETY: unregisters sysfs backlight & flushes work before dropping `self`.
-            unsafe { shim::appledrm_subsys_backlight_unregister(bd) };
-        }
-        let _ = self.sleep_phy();
+#[pinned_drop]
+impl PinnedDrop for EdpPanelPort {
+    fn drop(self: Pin<&mut Self>) {
+        self.revoke();
     }
 }
 
@@ -272,21 +278,30 @@ impl OutputPort for EdpPanelPort {
     }
 
     fn wake_phy(&self) -> Result<()> {
-        if !self.phy.is_null() && !self.phy_powered.swap(true, Ordering::AcqRel) {
-            // SAFETY: `self.phy` is a valid devm-managed `struct phy *` (`dptxphy`).
-            let ret = unsafe { shim::appledrm_subsys_phy_power(self.phy, true) };
+        let mut guard = self.hw.lock();
+        let Some(hw) = (*guard).as_mut() else {
+            return Err(ENODEV);
+        };
+        if !hw.phy.is_null() && !hw.phy_powered {
+            // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+            let ret = unsafe { shim::appledrm_subsys_phy_power(hw.phy, true) };
             if ret < 0 {
-                self.phy_powered.store(false, Ordering::Release);
                 return Err(Error::from_errno(ret));
             }
+            hw.phy_powered = true;
         }
         Ok(())
     }
 
     fn sleep_phy(&self) -> Result<()> {
-        if !self.phy.is_null() && self.phy_powered.swap(false, Ordering::AcqRel) {
-            // SAFETY: powers down `dptxphy` cleanly when panel port sleeps.
-            let _ = unsafe { shim::appledrm_subsys_phy_power(self.phy, false) };
+        let mut guard = self.hw.lock();
+        let Some(hw) = (*guard).as_mut() else {
+            return Ok(());
+        };
+        if !hw.phy.is_null() && hw.phy_powered {
+            hw.phy_powered = false;
+            // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+            let _ = unsafe { shim::appledrm_subsys_phy_power(hw.phy, false) };
         }
         Ok(())
     }
@@ -317,5 +332,23 @@ impl OutputPort for EdpPanelPort {
 
     fn panel_notch_height(&self) -> u32 {
         self.notch_height
+    }
+
+    fn revoke(&self) {
+        let mut taken = self.hw.lock().take();
+        if let Some(hw) = taken.as_mut() {
+            Self::teardown_hw(hw);
+        }
+    }
+
+    fn on_backlight_set(&self, nits: u32) -> c_int {
+        let clamped = nits.min(self.max_nits);
+        self.target_nits.store(clamped, Ordering::Release);
+        self.brightness_dirty.store(true, Ordering::Release);
+        0
+    }
+
+    fn on_backlight_get(&self) -> u32 {
+        self.target_nits.load(Ordering::Acquire)
     }
 }

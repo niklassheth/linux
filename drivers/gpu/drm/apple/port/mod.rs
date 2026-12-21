@@ -89,4 +89,17 @@ pub(crate) trait OutputPort: Send + Sync {
     fn panel_notch_height(&self) -> u32 {
         0
     }
+    /// Revokes all devm-owned hardware handles on driver unbind so any late
+    /// `Arc<dyn OutputPort>` clone observes "gone" instead of dangling pointers.
+    fn revoke(&self) {}
+    /// Handles a Type-C mux HPD/lane notification routed by `PortId`.
+    fn on_typec_mux_event(&self, _hpd: bool, _irq: bool, _dp_max_lanes: u32) {}
+    /// Handles a backlight sysfs brightness write routed by `PortId`.
+    fn on_backlight_set(&self, _nits: u32) -> core::ffi::c_int {
+        -22
+    }
+    /// Handles a backlight sysfs brightness read routed by `PortId`.
+    fn on_backlight_get(&self) -> u32 {
+        0
+    }
 }

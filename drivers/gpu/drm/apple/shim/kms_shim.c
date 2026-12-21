@@ -1243,6 +1243,18 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 	return kms;
 }
 
+void appledrm_kms_get(struct appledrm_kms_handle *kms)
+{
+	if (kms)
+		drm_dev_get(&kms->drm);
+}
+
+void appledrm_kms_put(struct appledrm_kms_handle *kms)
+{
+	if (kms)
+		drm_dev_put(&kms->drm);
+}
+
 void appledrm_kms_unregister(struct appledrm_kms_handle *kms)
 {
 	u32 i;
@@ -1251,8 +1263,13 @@ void appledrm_kms_unregister(struct appledrm_kms_handle *kms)
 		return;
 
 	drm_kms_helper_poll_fini(&kms->drm);
+	/*
+	 * Unplug first so every concurrent drm_dev_enter() reader (vblank,
+	 * hotplug, timing, crash, brightness) completes and future ones see
+	 * unplugged before we tear down workqueues and hrtimers.
+	 */
+	drm_dev_unplug(&kms->drm);
 	cancel_work_sync(&kms->hpd_work);
-	drm_dev_unregister(&kms->drm);
 	drm_atomic_helper_shutdown(&kms->drm);
 	for (i = 0; i < kms->nr_crtcs; i++) {
 		appledrm_crtc_drain_pending_event(&kms->crtcs[i]);
@@ -1278,14 +1295,18 @@ int appledrm_kms_commit_crtc(struct appledrm_kms_handle *kms, u32 crtc_idx)
 	struct drm_modeset_acquire_ctx ctx;
 	struct drm_atomic_commit *state;
 	struct drm_crtc_state *cstate;
-	int ret;
+	int idx, ret;
 
 	if (!kms || crtc_idx >= kms->nr_crtcs)
 		return -EINVAL;
+	if (!drm_dev_enter(&kms->drm, &idx))
+		return -ENODEV;
 
 	state = drm_atomic_commit_alloc(&kms->drm);
-	if (!state)
+	if (!state) {
+		drm_dev_exit(idx);
 		return -ENOMEM;
+	}
 
 	drm_modeset_acquire_init(&ctx, 0);
 	state->acquire_ctx = &ctx;
@@ -1309,24 +1330,38 @@ retry:
 	drm_atomic_commit_put(state);
 	drm_modeset_drop_locks(&ctx);
 	drm_modeset_acquire_fini(&ctx);
+	drm_dev_exit(idx);
 	return ret;
 }
 
 int appledrm_kms_suspend(struct appledrm_kms_handle *kms)
 {
-	return kms ? drm_mode_config_helper_suspend(&kms->drm) : 0;
+	int idx, ret;
+
+	if (!kms || !drm_dev_enter(&kms->drm, &idx))
+		return 0;
+	ret = drm_mode_config_helper_suspend(&kms->drm);
+	drm_dev_exit(idx);
+	return ret;
 }
 
 int appledrm_kms_resume(struct appledrm_kms_handle *kms)
 {
-	return kms ? drm_mode_config_helper_resume(&kms->drm) : 0;
+	int idx, ret;
+
+	if (!kms || !drm_dev_enter(&kms->drm, &idx))
+		return 0;
+	ret = drm_mode_config_helper_resume(&kms->drm);
+	drm_dev_exit(idx);
+	return ret;
 }
 
 void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms, u32 port_id)
 {
+	int idx;
 	u32 i;
 
-	if (!kms)
+	if (!kms || !drm_dev_enter(&kms->drm, &idx))
 		return;
 
 	if (port_id == U32_MAX) {
@@ -1341,6 +1376,7 @@ void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms, u32 port_id)
 		}
 	}
 	schedule_work(&kms->hpd_work);
+	drm_dev_exit(idx);
 }
 
 void appledrm_kms_update_timing(struct appledrm_kms_handle *kms, u32 crtc_idx,
@@ -1348,8 +1384,11 @@ void appledrm_kms_update_timing(struct appledrm_kms_handle *kms, u32 crtc_idx,
 {
 	struct appledrm_crtc *ac;
 	unsigned long flags;
+	int idx;
 
 	if (!kms || crtc_idx >= kms->nr_crtcs)
+		return;
+	if (!drm_dev_enter(&kms->drm, &idx))
 		return;
 
 	ac = &kms->crtcs[crtc_idx];
@@ -1363,16 +1402,22 @@ void appledrm_kms_update_timing(struct appledrm_kms_handle *kms, u32 crtc_idx,
 		ac->vblank_offset = completion_offset(ac);
 	}
 	spin_unlock_irqrestore(&ac->vblank_lock, flags);
+	drm_dev_exit(idx);
 }
 
 void appledrm_kms_trace_swap_submit(struct appledrm_kms_handle *kms, u32 crtc_idx,
 				    u32 swap_id, u64 start_ticks,
 				    u64 submit_ticks, u64 ack_ticks)
 {
+	int idx;
+
 	if (!kms || crtc_idx >= kms->nr_crtcs)
+		return;
+	if (!drm_dev_enter(&kms->drm, &idx))
 		return;
 
 	trace_appledrm_swap_submit(crtc_idx, swap_id, start_ticks, submit_ticks, ack_ticks);
+	drm_dev_exit(idx);
 }
 
 void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, u32 swap_id,
@@ -1384,8 +1429,11 @@ void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, 
 	bool ev_ref = false;
 	unsigned long flags;
 	u64 fw_lead_nclks, fw_period_nclks;
+	int idx;
 
 	if (!kms || crtc_idx >= kms->nr_crtcs)
+		return;
+	if (!drm_dev_enter(&kms->drm, &idx))
 		return;
 
 	ac = &kms->crtcs[crtc_idx];
@@ -1418,12 +1466,18 @@ void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, 
 	spin_unlock_irqrestore(&ac->event_lock, flags);
 
 	appledrm_crtc_send_event(ac, ev, ev_ref);
+	drm_dev_exit(idx);
 }
 
 void appledrm_kms_crtc_crashed(struct appledrm_kms_handle *kms, u32 crtc_idx)
 {
+	int idx;
+
 	if (!kms || crtc_idx >= kms->nr_crtcs)
+		return;
+	if (!drm_dev_enter(&kms->drm, &idx))
 		return;
 
 	appledrm_crtc_drain_pending_event(&kms->crtcs[crtc_idx]);
+	drm_dev_exit(idx);
 }

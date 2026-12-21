@@ -5,10 +5,10 @@
 //! `dpxbar` mux). Completely decoupled from any `DcpEngine`.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use kernel::prelude::*;
-use kernel::sync::Arc;
+use kernel::sync::{Arc, Mutex};
 
 use crate::common::dptx::LinkRate;
 use crate::coordinator;
@@ -17,57 +17,51 @@ use crate::port::{OutputPort, PortId, PortKind, PortLinkState};
 use crate::shim;
 use crate::transport::dptx::DptxPhyOps;
 
+/// Devm-owned hardware handles revoked atomically on driver unbind.
+struct TypecHw {
+    phy: *mut c_void,
+    xbar_mux: *mut c_void,
+    typec_mux: *mut c_void,
+    phy_powered: bool,
+    selected_ufp: Option<u32>,
+}
+
+// SAFETY: handles are only accessed while holding `TypecDpPort::hw` and are
+// revoked before the owning platform device unbinds.
+unsafe impl Send for TypecHw {}
+
 /// Physical USB-C DP Alt-Mode port backed by `atcphy` + `typec_mux`.
+#[pin_data(PinnedDrop)]
 pub(crate) struct TypecDpPort {
     id: PortId,
     dptx_target: (u8, u8),
-    phy: *mut c_void,
-    xbar_mux: *mut c_void,
-    typec_mux: AtomicPtr<c_void>,
+    #[pin]
+    hw: Mutex<Option<TypecHw>>,
     hpd: AtomicBool,
-    irq_pending: AtomicBool,
     dp_max_lanes: AtomicU32,
-    phy_powered: AtomicBool,
-    selected_ufp: AtomicU32,
 }
 
-// SAFETY: devm-managed `phy` / `xbar_mux` and registered `typec_mux` are safe
-// to invoke from synchronized coordinator / callback threads.
-unsafe impl Send for TypecDpPort {}
-unsafe impl Sync for TypecDpPort {}
-
 unsafe extern "C" fn typec_mux_callback(ctx: *mut c_void, hpd: bool, irq: bool, dp_max_lanes: u32) {
-    if ctx.is_null() {
-        return;
+    let port_id = PortId(ctx as usize as u32);
+    if let Some(port) = coordinator::get_port(port_id) {
+        port.on_typec_mux_event(hpd, irq, dp_max_lanes);
     }
-    // SAFETY: `ctx` is the stable `Arc` raw pointer registered while `TypecDpPort` is alive.
-    let port = unsafe { &*(ctx as *const TypecDpPort) };
-    pr_info!(
-        "appledrm: USB-C DP port {} (atc={}) event: hpd={} irq={} max_lanes={}\n",
-        port.id.0,
-        port.dptx_target.1,
-        hpd,
-        irq,
-        dp_max_lanes
-    );
-    port.hpd.store(hpd, Ordering::Release);
-    if irq {
-        port.irq_pending.store(true, Ordering::Release);
-    }
-    port.dp_max_lanes.store(dp_max_lanes, Ordering::Release);
-    coordinator::notify_port_event(port.id, hpd, irq, dp_max_lanes);
 }
 
 impl TypecDpPort {
     /// Constructs a USB-C DP port from a probed platform `struct device *`.
-    pub(crate) fn from_device(id: PortId, dev_raw: *mut c_void, dptx_target: (u8, u8)) -> Result<Arc<Self>> {
+    pub(crate) fn from_device(
+        id: PortId,
+        dev_raw: *mut c_void,
+        dptx_target: (u8, u8),
+    ) -> Result<Arc<Self>> {
         let mut phy = core::ptr::null_mut();
         // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
         let mut ret = unsafe {
             shim::appledrm_subsys_phy_get_required(dev_raw, c"dp-phy".as_char_ptr(), &mut phy)
         };
         if ret == -19 || ret == -2 {
-            // Fallback to generic name if DT uses `phy-names = "dp"`.
+            // SAFETY: fallback to generic name if DT uses `phy-names = "dp"`.
             ret = unsafe {
                 shim::appledrm_subsys_phy_get_required(dev_raw, c"dp".as_char_ptr(), &mut phy)
             };
@@ -77,10 +71,12 @@ impl TypecDpPort {
         }
 
         let mut xbar_mux = core::ptr::null_mut();
+        // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
         let mut mret = unsafe {
             shim::appledrm_subsys_mux_get_required(dev_raw, c"dp-xbar".as_char_ptr(), &mut xbar_mux)
         };
         if mret == -19 || mret == -2 {
+            // SAFETY: fallback to generic name if DT uses `mux-control-names = "dpxbar"`.
             mret = unsafe {
                 shim::appledrm_subsys_mux_get_required(
                     dev_raw,
@@ -93,31 +89,32 @@ impl TypecDpPort {
             return Err(Error::from_errno(mret));
         }
 
-        let port = Arc::new(
-            Self {
-                id,
-                dptx_target,
-                phy,
-                xbar_mux,
-                typec_mux: AtomicPtr::new(core::ptr::null_mut()),
-                hpd: AtomicBool::new(false),
-                irq_pending: AtomicBool::new(false),
-                dp_max_lanes: AtomicU32::new(4),
-                phy_powered: AtomicBool::new(false),
-                selected_ufp: AtomicU32::new(u32::MAX),
-            },
-            GFP_KERNEL,
-        )?;
-
-        let raw_ctx = Arc::as_ptr(&port) as *mut c_void;
-        // SAFETY: `raw_ctx` stays valid until `Drop` unregisters `typec_mux`.
+        let id_ctx = id.0 as usize as *mut c_void;
+        // SAFETY: callback routes via `PortId` lookup; unregistered in `revoke()`/`Drop`.
         let tc = unsafe {
-            shim::appledrm_subsys_typec_mux_register(dev_raw, typec_mux_callback, raw_ctx)
+            shim::appledrm_subsys_typec_mux_register(dev_raw, typec_mux_callback, id_ctx)
         };
         if tc.is_null() {
             return Err(ENODEV);
         }
-        port.typec_mux.store(tc, Ordering::Release);
+
+        let hw = TypecHw {
+            phy,
+            xbar_mux,
+            typec_mux: tc,
+            phy_powered: false,
+            selected_ufp: None,
+        };
+        let port = Arc::pin_init(
+            try_pin_init!(Self {
+                id,
+                dptx_target,
+                hw <- kernel::new_mutex!(Some(hw), "dcp_typec_hw"),
+                hpd: AtomicBool::new(false),
+                dp_max_lanes: AtomicU32::new(4),
+            }),
+            GFP_KERNEL,
+        )?;
         pr_info!(
             "appledrm: USB-C DP port {} registered typec_mux (atc={}, phy=true, xbar=true)\n",
             id.0,
@@ -125,16 +122,29 @@ impl TypecDpPort {
         );
         Ok(port)
     }
-}
 
-impl Drop for TypecDpPort {
-    fn drop(&mut self) {
-        let tc = self.typec_mux.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !tc.is_null() {
-            // SAFETY: unregisters our callback and flushes pending work before freeing `self`.
+    fn teardown_hw(hw: &mut TypecHw) {
+        if !hw.typec_mux.is_null() {
+            let tc = core::mem::replace(&mut hw.typec_mux, core::ptr::null_mut());
+            // SAFETY: unregisters callback and flushes pending mux work.
             unsafe { shim::appledrm_subsys_typec_mux_unregister(tc) };
         }
-        let _ = self.sleep_phy();
+        if !hw.xbar_mux.is_null() && hw.selected_ufp.take().is_some() {
+            // SAFETY: balances previous `mux_select`.
+            unsafe { shim::appledrm_subsys_mux_deselect(hw.xbar_mux) };
+        }
+        if !hw.phy.is_null() && hw.phy_powered {
+            hw.phy_powered = false;
+            // SAFETY: balances previous `phy_power(true)`.
+            let _ = unsafe { shim::appledrm_subsys_phy_power(hw.phy, false) };
+        }
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for TypecDpPort {
+    fn drop(self: Pin<&mut Self>) {
+        self.revoke();
     }
 }
 
@@ -148,20 +158,23 @@ impl DptxPhyOps for TypecDpPort {
     }
 
     fn max_link_rate(&self) -> Result<LinkRate> {
-        if !self.phy.is_null() {
-            let mut max_rate = 8100u32;
-            let mut max_lanes = 4u32;
-            // SAFETY: queries `phy_validate` on devm-managed `struct phy *`.
-            if unsafe {
-                shim::appledrm_subsys_phy_dp_caps(self.phy, &mut max_rate, &mut max_lanes)
-            } == 0
-            {
-                return Ok(match max_rate {
-                    0..=1620 => LinkRate::Rbr,
-                    1621..=2700 => LinkRate::Hbr,
-                    2701..=5400 => LinkRate::Hbr2,
-                    _ => LinkRate::Hbr3,
-                });
+        let guard = self.hw.lock();
+        if let Some(hw) = guard.as_ref() {
+            if !hw.phy.is_null() {
+                let mut max_rate = 8100u32;
+                let mut max_lanes = 4u32;
+                // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+                if unsafe {
+                    shim::appledrm_subsys_phy_dp_caps(hw.phy, &mut max_rate, &mut max_lanes)
+                } == 0
+                {
+                    return Ok(match max_rate {
+                        0..=1620 => LinkRate::Rbr,
+                        1621..=2700 => LinkRate::Hbr,
+                        2701..=5400 => LinkRate::Hbr2,
+                        _ => LinkRate::Hbr3,
+                    });
+                }
             }
         }
         Ok(LinkRate::Hbr3)
@@ -172,16 +185,19 @@ impl DptxPhyOps for TypecDpPort {
         if lanes < 2 {
             lanes = 4;
         }
-        if !self.phy.is_null() {
-            let mut max_rate = 8100u32;
-            let mut phy_lanes = 0u32;
-            // SAFETY: queries `phy_validate` on devm-managed `struct phy *`.
-            if unsafe {
-                shim::appledrm_subsys_phy_dp_caps(self.phy, &mut max_rate, &mut phy_lanes)
-            } == 0
-                && phy_lanes >= 2
-            {
-                lanes = lanes.min(phy_lanes);
+        let guard = self.hw.lock();
+        if let Some(hw) = guard.as_ref() {
+            if !hw.phy.is_null() {
+                let mut max_rate = 8100u32;
+                let mut phy_lanes = 0u32;
+                // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+                if unsafe {
+                    shim::appledrm_subsys_phy_dp_caps(hw.phy, &mut max_rate, &mut phy_lanes)
+                } == 0
+                    && phy_lanes >= 2
+                {
+                    lanes = lanes.min(phy_lanes);
+                }
             }
         }
         Ok(lanes)
@@ -200,13 +216,15 @@ impl DptxPhyOps for TypecDpPort {
                 return Err(EINVAL);
             }
         }
-        // `atcphy` lane count is controlled by Type-C DP Alt-Mode pin assignment;
-        // do not call `phy_configure(.set_lanes = 1)` on `atcphy`.
         Ok(())
     }
 
     fn set_link_rate(&self, rate: LinkRate) -> Result<()> {
-        if self.phy.is_null() {
+        let guard = self.hw.lock();
+        let Some(hw) = guard.as_ref() else {
+            return Err(ENODEV);
+        };
+        if hw.phy.is_null() {
             return Ok(());
         }
         let mbps = match rate {
@@ -215,8 +233,8 @@ impl DptxPhyOps for TypecDpPort {
             LinkRate::Hbr2 => 5400,
             LinkRate::Hbr3 => 8100,
         };
-        // SAFETY: valid devm-managed `struct phy *`.
-        let ret = unsafe { shim::appledrm_subsys_phy_dp_configure(self.phy, mbps, 0, true, false) };
+        // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+        let ret = unsafe { shim::appledrm_subsys_phy_dp_configure(hw.phy, mbps, 0, true, false) };
         if ret < 0 {
             Err(Error::from_errno(ret))
         } else {
@@ -249,56 +267,87 @@ impl OutputPort for TypecDpPort {
     fn link_state(&self) -> PortLinkState {
         PortLinkState {
             hpd: self.hpd.load(Ordering::Acquire),
-            irq: self.irq_pending.swap(false, Ordering::AcqRel),
+            irq: false,
             dp_mode: self.dp_max_lanes.load(Ordering::Acquire),
         }
     }
 
     fn wake_phy(&self) -> Result<()> {
-        if !self.phy.is_null() && !self.phy_powered.swap(true, Ordering::AcqRel) {
-            // SAFETY: valid devm-managed `struct phy *`.
-            let ret = unsafe { shim::appledrm_subsys_phy_power(self.phy, true) };
+        let mut guard = self.hw.lock();
+        let Some(hw) = (*guard).as_mut() else {
+            return Err(ENODEV);
+        };
+        if !hw.phy.is_null() && !hw.phy_powered {
+            // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+            let ret = unsafe { shim::appledrm_subsys_phy_power(hw.phy, true) };
             if ret < 0 {
-                self.phy_powered.store(false, Ordering::Release);
                 return Err(Error::from_errno(ret));
             }
+            hw.phy_powered = true;
         }
         Ok(())
     }
 
     fn sleep_phy(&self) -> Result<()> {
-        if !self.xbar_mux.is_null() && self.selected_ufp.swap(u32::MAX, Ordering::AcqRel) != u32::MAX
-        {
-            // SAFETY: valid devm-managed `struct mux_control *`.
-            unsafe { shim::appledrm_subsys_mux_deselect(self.xbar_mux) };
+        let mut guard = self.hw.lock();
+        let Some(hw) = (*guard).as_mut() else {
+            return Ok(());
+        };
+        if !hw.xbar_mux.is_null() && hw.selected_ufp.take().is_some() {
+            // SAFETY: `hw.xbar_mux` is valid while `Some` under `self.hw`.
+            unsafe { shim::appledrm_subsys_mux_deselect(hw.xbar_mux) };
         }
-        if !self.phy.is_null() && self.phy_powered.swap(false, Ordering::AcqRel) {
-            // SAFETY: valid devm-managed `struct phy *`.
-            let _ = unsafe { shim::appledrm_subsys_phy_power(self.phy, false) };
+        if !hw.phy.is_null() && hw.phy_powered {
+            hw.phy_powered = false;
+            // SAFETY: `hw.phy` is valid while `Some` under `self.hw`.
+            let _ = unsafe { shim::appledrm_subsys_phy_power(hw.phy, false) };
         }
         Ok(())
     }
 
     fn select_xbar_mux(&self, ufp_index: u32) -> Result<()> {
-        if self.xbar_mux.is_null() {
+        let mut guard = self.hw.lock();
+        let Some(hw) = (*guard).as_mut() else {
+            return Err(ENODEV);
+        };
+        if hw.xbar_mux.is_null() {
             return Ok(());
         }
-        let prev = self.selected_ufp.load(Ordering::Acquire);
-        if prev == ufp_index {
+        if hw.selected_ufp == Some(ufp_index) {
             return Ok(());
         }
-        if prev != u32::MAX {
-            self.selected_ufp.store(u32::MAX, Ordering::Release);
+        if hw.selected_ufp.take().is_some() {
             // SAFETY: deselect previous state before selecting a new UFP index.
-            unsafe { shim::appledrm_subsys_mux_deselect(self.xbar_mux) };
+            unsafe { shim::appledrm_subsys_mux_deselect(hw.xbar_mux) };
         }
-        // SAFETY: valid devm-managed `struct mux_control *`.
-        let ret = unsafe { shim::appledrm_subsys_mux_select(self.xbar_mux, ufp_index) };
+        // SAFETY: `hw.xbar_mux` is valid while `Some` under `self.hw`.
+        let ret = unsafe { shim::appledrm_subsys_mux_select(hw.xbar_mux, ufp_index) };
         if ret < 0 {
             Err(Error::from_errno(ret))
         } else {
-            self.selected_ufp.store(ufp_index, Ordering::Release);
+            hw.selected_ufp = Some(ufp_index);
             Ok(())
         }
+    }
+
+    fn revoke(&self) {
+        let mut taken = self.hw.lock().take();
+        if let Some(hw) = taken.as_mut() {
+            Self::teardown_hw(hw);
+        }
+    }
+
+    fn on_typec_mux_event(&self, hpd: bool, irq: bool, dp_max_lanes: u32) {
+        pr_info!(
+            "appledrm: USB-C DP port {} (atc={}) event: hpd={} irq={} max_lanes={}\n",
+            self.id.0,
+            self.dptx_target.1,
+            hpd,
+            irq,
+            dp_max_lanes
+        );
+        self.hpd.store(hpd, Ordering::Release);
+        self.dp_max_lanes.store(dp_max_lanes, Ordering::Release);
+        coordinator::notify_port_event(self.id, hpd, irq, dp_max_lanes);
     }
 }

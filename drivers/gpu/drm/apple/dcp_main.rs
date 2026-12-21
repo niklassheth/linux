@@ -33,49 +33,96 @@ use kernel::{c_str, driver, platform, prelude::*};
 use crate::coordinator::{DisplayFabricDriver, DisplayPortDriver};
 use crate::engine::DcpEngineDriver;
 
-/// Top-level `appledrm` kernel module registering the Layer-1 engine, Layer-2
-/// output port, and Layer-3 display-subsystem platform drivers.
-#[pin_data(PinnedDrop)]
-pub struct AppleDrmModule {
-    #[pin]
-    engine_drv: driver::Registration<platform::Adapter<DcpEngineDriver>>,
-    #[pin]
-    port_drv: driver::Registration<platform::Adapter<DisplayPortDriver>>,
-    #[pin]
-    fabric_drv: driver::Registration<platform::Adapter<DisplayFabricDriver>>,
-}
+/// RAII guard for the global [`coordinator`] fabric singleton.
+struct FabricRegistration;
 
-impl kernel::InPlaceModule for AppleDrmModule {
-    fn init(module: &'static ThisModule) -> impl PinInit<Self, Error> {
-        let init_res = coordinator::init_fabric();
-        #[cfg(CONFIG_DRM_APPLE_AUDIO)]
-        let audio_res = {
-            // SAFETY: registers the `apple,dpaudio` platform driver once during module init.
-            let rc = unsafe { shim::appledrm_audio_register() };
-            kernel::error::to_result(rc)
-        };
-        try_pin_init!(Self {
-            engine_drv <- {
-                init_res?;
-                #[cfg(CONFIG_DRM_APPLE_AUDIO)]
-                audio_res?;
-                driver::Registration::new(c_str!("apple-dcp-engine"), module)
-            },
-            port_drv <- driver::Registration::new(c_str!("apple-display-port"), module),
-            fabric_drv <- driver::Registration::new(c_str!("apple-display-subsystem"), module),
-        })
+impl FabricRegistration {
+    fn new() -> Result<Self> {
+        coordinator::init_fabric()?;
+        Ok(Self)
     }
 }
 
-#[pinned_drop]
-impl PinnedDrop for AppleDrmModule {
-    fn drop(self: Pin<&mut Self>) {
-        #[cfg(CONFIG_DRM_APPLE_AUDIO)]
+impl Drop for FabricRegistration {
+    fn drop(&mut self) {
+        coordinator::exit_fabric();
+    }
+}
+
+/// RAII guard for the optional `apple,dpaudio` platform driver.
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+struct AudioRegistration;
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+impl AudioRegistration {
+    fn new() -> Result<Self> {
+        // SAFETY: registers the `apple,dpaudio` platform driver once during module init.
+        let rc = unsafe { shim::appledrm_audio_register() };
+        kernel::error::to_result(rc)?;
+        Ok(Self)
+    }
+}
+
+#[cfg(CONFIG_DRM_APPLE_AUDIO)]
+impl Drop for AudioRegistration {
+    fn drop(&mut self) {
         // SAFETY: unregisters the `apple,dpaudio` platform driver on module exit.
         unsafe {
             shim::appledrm_audio_unregister();
         }
-        coordinator::exit_fabric();
+    }
+}
+
+/// Top-level `appledrm` kernel module registering the Layer-1 engine, Layer-2
+/// output port, and Layer-3 display-subsystem platform drivers.
+///
+/// Field declaration order defines teardown (drop) order:
+/// 1. `fabric_drv`, `port_drv`, `engine_drv` unbind all platform devices first.
+/// 2. `audio_reg` unregisters the audio platform driver.
+/// 3. `fabric_reg` tears down the global fabric singleton and cancels delayed work.
+#[pin_data]
+pub struct AppleDrmModule {
+    #[pin]
+    fabric_drv: driver::Registration<platform::Adapter<DisplayFabricDriver>>,
+    #[pin]
+    port_drv: driver::Registration<platform::Adapter<DisplayPortDriver>>,
+    #[pin]
+    engine_drv: driver::Registration<platform::Adapter<DcpEngineDriver>>,
+    #[cfg(CONFIG_DRM_APPLE_AUDIO)]
+    _audio_reg: AudioRegistration,
+    _fabric_reg: FabricRegistration,
+}
+
+impl kernel::InPlaceModule for AppleDrmModule {
+    fn init(module: &'static ThisModule) -> impl PinInit<Self, Error> {
+        // Initialize fabric & audio guards before registering any platform
+        // driver so probes immediately see the live fabric. If any later
+        // registration fails, `audio_res` and `fabric_res` are dropped
+        // automatically; on module exit, fields drop in declaration order
+        // (platform drivers -> audio -> fabric).
+        let fabric_res = FabricRegistration::new();
+        #[cfg(CONFIG_DRM_APPLE_AUDIO)]
+        let audio_res = match &fabric_res {
+            Ok(_) => AudioRegistration::new(),
+            Err(e) => Err(*e),
+        };
+        try_pin_init!(Self {
+            fabric_drv <- {
+                if let Err(e) = &fabric_res {
+                    return Err(*e);
+                }
+                #[cfg(CONFIG_DRM_APPLE_AUDIO)]
+                if let Err(e) = &audio_res {
+                    return Err(*e);
+                }
+                driver::Registration::new(c_str!("apple-display-subsystem"), module)
+            },
+            port_drv <- driver::Registration::new(c_str!("apple-display-port"), module),
+            engine_drv <- driver::Registration::new(c_str!("apple-dcp-engine"), module),
+            #[cfg(CONFIG_DRM_APPLE_AUDIO)]
+            _audio_reg: audio_res?,
+            _fabric_reg: fabric_res?,
+        })
     }
 }
 

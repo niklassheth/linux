@@ -17,6 +17,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
+#include <linux/leds.h>
 #include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/of.h>
@@ -595,6 +596,23 @@ static int appledrm_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_c
 	return appledrm_rs_crtc_atomic_check(ac->idx, port_id, mode_ptr, planes, nr_planes);
 }
 
+/*
+ * LEDs on the "backlight" trigger (e.g. the lid logo light) follow the internal
+ * panel. The trigger is only fed by fbdev otherwise, which may not be built.
+ */
+static void appledrm_notify_backlight_leds(struct appledrm_kms_handle *kms, u32 port_id, bool blank)
+{
+	u32 i;
+
+	for (i = 0; i < kms->nr_ports; i++) {
+		if (kms->conns[i].port_id == port_id &&
+		    kms->conns[i].base.connector_type == DRM_MODE_CONNECTOR_eDP) {
+			ledtrig_backlight_blank(blank);
+			break;
+		}
+	}
+}
+
 static void appledrm_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct appledrm_crtc *ac = to_apple_crtc(crtc);
@@ -616,6 +634,7 @@ static void appledrm_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic
 		if (ret != -ENODEV)
 			appledrm_kms_set_link_status_bad(kms, ac->active_port_id);
 	}
+	appledrm_notify_backlight_leds(kms, ac->active_port_id, false);
 	ac->ctm_dirty = true;
 	appledrm_vblank_reset(ac);
 	drm_crtc_vblank_on(crtc);
@@ -624,6 +643,8 @@ static void appledrm_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic
 static void appledrm_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct appledrm_crtc *ac = to_apple_crtc(crtc);
+	struct appledrm_kms_handle *kms =
+		container_of(crtc->dev, struct appledrm_kms_handle, drm);
 	unsigned long flags;
 
 	/* Flush any pending event before turning vblank off so its ref drops. */
@@ -633,6 +654,7 @@ static void appledrm_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomi
 	/* No DRM vblank lock is held here, so a running callback can be waited for. */
 	hrtimer_cancel(&ac->vblank_timer);
 	appledrm_rs_crtc_disable(ac->idx, ac->active_port_id);
+	appledrm_notify_backlight_leds(kms, ac->active_port_id, true);
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	if (crtc->state->event) {

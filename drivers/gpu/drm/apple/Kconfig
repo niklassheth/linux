@@ -11,6 +11,7 @@ config DRM_APPLE
 	depends on OF_ADDRESS
 	depends on TYPEC || !TYPEC
 	select APPLE_PMP_REPORT
+	imply LEDS_TRIGGER_BACKLIGHT
 	select DRM_CLIENT_SELECTION
 	select DRM_KMS_HELPER
 	select DRM_GEM_DMA_HELPER

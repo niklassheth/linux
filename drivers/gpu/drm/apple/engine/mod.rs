@@ -1051,7 +1051,28 @@ impl DcpEngine {
                     return self.recover_to_cold_off_locked(pwr);
                 }
                 if pwr.any_power_held() {
-                    let _ = self.power_down_cold_locked(pwr);
+                    // Tear down ASC, RTKit/mbox, and DMA under the teardown power
+                    // bracket so the dead engine drops all power domains cleanly
+                    // without raising an SError.
+                    self.with_teardown_power(pwr, || {
+                        self.iomfb.set_offline();
+                        for (_, afk) in self.afk_eps.iter() {
+                            afk.mark_dead();
+                        }
+                        let _ = self.set_asc_cpu_run(false);
+                        self.bridge.set_rtkit(ptr::null());
+                        let rtk = self.rtkit.lock().take();
+                        drop(rtk);
+
+                        self.detach_dptx_phy();
+                        if let Some(dptx) = self.dptx.as_ref() {
+                            dptx.reset_for_cold_boot();
+                        }
+                        self.iomfb.reset_for_cold_boot();
+                        for (_, afk) in self.afk_eps.iter() {
+                            afk.reset_for_cold_boot();
+                        }
+                    });
                 }
                 return Err(EIO);
             }

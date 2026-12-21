@@ -11,7 +11,14 @@ use kernel::prelude::*;
 
 /// Maximum consecutive recovery attempts (`Failed -> ColdOff -> Booting`) before
 /// an engine is treated as permanently unusable until driver rebind.
-pub(crate) const MAX_RECOVERY_ATTEMPTS: u32 = 3;
+///
+/// Currently `0`: on M4 (`t8132`), dropping `RtKit`/`apple_mbox` and
+/// power-gating `disp*_fe` after an unparked ASC crash allows ASC to restart,
+/// but firmware immediately crashes on `L2C_ERR_ADR` accessing its own text DVA
+/// (`0x10001c4c000`) because iBoot/TZ does not re-establish the firmware
+/// mapping. Treating `Failed(_)` as immediately `Dead` ensures the coordinator
+/// fails over directly to a healthy engine without wasting slow boot timeouts.
+pub(crate) const MAX_RECOVERY_ATTEMPTS: u32 = 0;
 
 /// Reason an engine entered [`EngineState::Failed`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

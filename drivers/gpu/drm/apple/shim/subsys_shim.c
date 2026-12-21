@@ -758,21 +758,29 @@ int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
 				 u8 *out_buf, size_t max_len)
 {
+	static const char *const child_names[] = {
+		"apple,provider-properties",
+		"disp",
+		"panel",
+	};
 	struct property *prop;
-	struct device_node *disp_np;
+	struct device_node *child;
 	size_t copy_len;
+	unsigned int i;
 
 	if (!dev || !dev->of_node || !name || !out_buf)
 		return -EINVAL;
 
 	prop = of_find_property(dev->of_node, name, NULL);
-	if (!prop) {
-		disp_np = of_get_child_by_name(dev->of_node, "disp");
-		if (disp_np) {
-			prop = of_find_property(disp_np, name, NULL);
-			of_node_put(disp_np);
+	for (i = 0; !prop && i < ARRAY_SIZE(child_names); i++) {
+		child = of_get_child_by_name(dev->of_node, child_names[i]);
+		if (child) {
+			prop = of_find_property(child, name, NULL);
+			of_node_put(child);
 		}
 	}
+	if (!prop && of_chosen)
+		prop = of_find_property(of_chosen, name, NULL);
 	if (!prop || !prop->value)
 		return -ENOENT;
 

@@ -197,15 +197,22 @@ impl MemTable {
         Ok(())
     }
 
-    /// Releases a firmware-supplied `mem_desc_id` (`D454`/`D456`), unmapping
-    /// PIODMA and freeing the coherent DMA allocation via `DcpBuffer::drop`.
-    pub(crate) fn release(&mut self, raw_id: u32) -> Result<()> {
+    /// Removes and returns a firmware-supplied `mem_desc_id` (`D454`/`D456`)
+    /// so the caller can drop the [`DcpBuffer`] outside `IomfbCore::state`.
+    pub(crate) fn take(&mut self, raw_id: u32) -> Result<DcpBuffer> {
         let idx = usize::try_from(raw_id).map_err(|_| EINVAL)?;
         if idx == 0 {
             return Err(EINVAL);
         }
         let slot = self.slots.get_mut(idx).ok_or(EINVAL)?;
-        let buf = slot.take().ok_or(ENOENT)?;
+        slot.take().ok_or(ENOENT)
+    }
+
+    /// Releases a firmware-supplied `mem_desc_id` (`D454`/`D456`), unmapping
+    /// PIODMA and freeing the coherent DMA allocation via `DcpBuffer::drop`.
+    #[allow(dead_code)]
+    pub(crate) fn release(&mut self, raw_id: u32) -> Result<()> {
+        let buf = self.take(raw_id)?;
         drop(buf);
         Ok(())
     }

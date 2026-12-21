@@ -76,14 +76,22 @@ impl Default for SwapSubmission {
 enum DeferredCbKind {
     /// `D121`/`D120` (`boot_1`) nested startup RPC chain.
     Boot1,
+    /// `D451` (`allocate_buffer`) coherent DMA allocation executed off the
+    /// RTKit RX thread so large buffers (up to 96 MiB for BICS history) never
+    /// stall RTKit message dispatch or run under `IomfbCore::state`.
+    AllocateBuffer,
 }
 
 /// Queued deferred callback waiting for completion on [`IomfbCore::deferred_work`].
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
 struct DeferredCallback {
     ctx: ContextId,
     kind: DeferredCbKind,
+    input: KVec<u8>,
 }
+
+/// Maximum single `D451` firmware scratch allocation (`96 MiB`, covering the
+/// `68.7 MiB` BICS history buffer `0x044bc000`).
+const MAX_ALLOC_BUFFER_SIZE: u64 = 96 * 1024 * 1024;
 
 /// How long a synchronous IOMFB call may stay unanswered before the RPC
 /// channel is declared dead.
@@ -108,6 +116,11 @@ struct CbState {
     attrs: ParsedDisplayAttrs,
     refresh_intervals: RefreshIntervals,
     m3_timing: M3TimingParams,
+    /// Monotonic counter incremented on each `D453` async BICS DMA completion.
+    bics_dma_seq: u64,
+    /// Optional fallback coverglass serial for `D400("DORPcoverglass-serial-number")`
+    /// when not provided by device tree.
+    coverglass_serial: KVec<u8>,
     boot_1_seen: bool,
     connected: bool,
 }
@@ -126,8 +139,11 @@ struct IomfbState {
     last_ack_buf: [KVec<u8>; 6],
     /// The coprocessor is parked or powered down and takes no calls.
     offline: bool,
-    /// Pending deferred callback to run on [`IomfbCore::deferred_work`].
-    pending_deferred: Option<DeferredCallback>,
+    /// FIFO queue of deferred nested-RPC callbacks drained by [`IomfbCore::deferred_work`].
+    deferred_queue: KVec<DeferredCallback>,
+    /// FIFO queue of deferred `D451` leaf DMA allocations drained by [`IomfbCore::alloc_work`]
+    /// (separate work item so `D451` nested inside `boot_1` never self-deadlocks).
+    alloc_queue: KVec<DeferredCallback>,
     /// Boot handshake completion flag (`Initialized`).
     fw_initialized: bool,
     surfaces_cleared: bool,
@@ -160,13 +176,16 @@ impl IomfbState {
                     attrs: ParsedDisplayAttrs::default(),
                     refresh_intervals: RefreshIntervals::default(),
                     m3_timing: M3TimingParams::default(),
+                    bics_dma_seq: 0,
+                    coverglass_serial: KVec::new(),
                     boot_1_seen: false,
                     connected: false,
                 }),
                 ack_seq: [0; 6],
                 last_ack_buf <- pin_init::init_array_from_fn(|_| KVec::new()),
                 offline: false,
-                pending_deferred: None,
+                deferred_queue: KVec::new(),
+                alloc_queue: KVec::new(),
                 fw_initialized: false,
                 surfaces_cleared: false,
                 active_surface_mask: 0,
@@ -189,13 +208,14 @@ impl IomfbState {
 /// Callback host handed to `dispatch_rx_callback`: the callback-visible state
 /// plus the host hooks, borrowed for the duration of one dispatch.
 struct CbHost<'a> {
-    cfg: &'static ChipConfig,
     ops: &'a Arc<EngineTransportBridge>,
     st: &'a mut CbState,
     deferred_hotplug: Option<bool>,
     deferred_swap: Option<(u32, u64, u64)>,
     deferred_timing: Option<(u64, u64)>,
-    deferred_cb: Option<DeferredCbKind>,
+    deferred_cb: Option<(DeferredCbKind, KVec<u8>)>,
+    deferred_drop: Option<DcpBuffer>,
+    notify_wq: bool,
 }
 
 /// Pre-allocated swap request scratch buffer owned by [`IomfbCore::txn`] so
@@ -441,45 +461,90 @@ pub(crate) struct IomfbCore {
     state: Mutex<KBox<IomfbState>>,
     #[pin]
     ack_wq: CondVar,
-    /// Dedicated work item executing deferred firmware callbacks (e.g. `D121`/`D120`
-    /// `boot_1` nested RPCs or future sleepable BICS/FDR callbacks) outside the
-    /// RTKit receive thread.
+    /// Dedicated work item executing deferred nested-RPC callbacks (e.g.
+    /// `D121`/`D120` `boot_1`) outside the RTKit receive thread.
     #[pin]
-    deferred_work: Work<IomfbCore>,
+    deferred_work: Work<IomfbCore, 0>,
+    /// Independent work item executing leaf `D451` (`allocate_buffer`) DMA
+    /// allocations off the RTKit RX thread so `D451` triggered inside `boot_1`
+    /// runs concurrently without deadlocking `deferred_work`.
+    #[pin]
+    alloc_work: Work<IomfbCore, 1>,
 }
 
 impl_has_work! {
-    impl HasWork<Self> for IomfbCore { self.deferred_work }
+    impl HasWork<Self, 0> for IomfbCore { self.deferred_work }
+    impl HasWork<Self, 1> for IomfbCore { self.alloc_work }
 }
 
-impl WorkItem for IomfbCore {
+impl WorkItem<0> for IomfbCore {
     type Pointer = Arc<Self>;
 
     fn run(this: Arc<Self>) {
-        let Some(job) = this.state.lock().pending_deferred.take() else {
-            return;
-        };
-        match job.kind {
-            DeferredCbKind::Boot1 => {
-                let res = this.run_boot_1_chain();
-                let reply: [u8; 1] = match res {
-                    Ok(()) => [1],
-                    Err(e) => {
+        loop {
+            let job = {
+                let mut st = this.state.lock();
+                if st.offline || this.crashed.load(Ordering::Acquire) {
+                    st.deferred_queue.clear();
+                    return;
+                }
+                let Ok(job) = st.deferred_queue.remove(0) else {
+                    return;
+                };
+                job
+            };
+            match job.kind {
+                DeferredCbKind::Boot1 => {
+                    let res = this.run_boot_1_chain();
+                    let reply: [u8; 1] = match res {
+                        Ok(()) => [1],
+                        Err(e) => {
+                            pr_err!(
+                                "appledrm: engine {} IOMFB boot_1 deferred chain failed: {:?}\n",
+                                this.ops.engine_id().0,
+                                e
+                            );
+                            [0]
+                        }
+                    };
+                    if let Err(e) = this.complete_deferred_callback(job.ctx, &reply) {
                         pr_err!(
-                            "appledrm: engine {} IOMFB boot_1 deferred chain failed: {:?}\n",
+                            "appledrm: engine {} IOMFB boot_1 deferred ACK failed: {:?}\n",
                             this.ops.engine_id().0,
                             e
                         );
-                        [0]
                     }
-                };
-                if let Err(e) = this.complete_deferred_callback(job.ctx, &reply) {
-                    pr_err!(
-                        "appledrm: engine {} IOMFB boot_1 deferred ACK failed: {:?}\n",
-                        this.ops.engine_id().0,
-                        e
-                    );
                 }
+                DeferredCbKind::AllocateBuffer => {}
+            }
+        }
+    }
+}
+
+impl WorkItem<1> for IomfbCore {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        loop {
+            let job = {
+                let mut st = this.state.lock();
+                if st.offline || this.crashed.load(Ordering::Acquire) {
+                    st.alloc_queue.clear();
+                    return;
+                }
+                let Ok(job) = st.alloc_queue.remove(0) else {
+                    return;
+                };
+                job
+            };
+            let mut reply = [0u8; core::mem::size_of::<AllocateBufferResp>()];
+            let reply_len = this.run_allocate_buffer(&job.input, &mut reply);
+            if let Err(e) = this.complete_deferred_callback(job.ctx, &reply[..reply_len]) {
+                pr_err!(
+                    "appledrm: engine {} IOMFB D451 deferred ACK failed: {:?}\n",
+                    this.ops.engine_id().0,
+                    e
+                );
             }
         }
     }
@@ -506,19 +571,24 @@ impl IomfbCore {
                 state <- kernel::new_mutex!(st, "dcp_iomfb"),
                 ack_wq <- kernel::new_condvar!("dcp_iomfb_wq"),
                 deferred_work <- new_work!("dcp_iomfb_deferred"),
+                alloc_work <- new_work!("dcp_iomfb_alloc"),
             }),
             GFP_KERNEL,
         )
     }
 
     fn cancel_deferred_work_sync(&self) {
-        // SAFETY: `self` is pinned inside `Arc<IomfbCore>` and `deferred_work`
-        // was initialized via `new_work!`. Called without holding `txn` or `state`.
+        // SAFETY: `self` is pinned inside `Arc<IomfbCore>` and both work items
+        // were initialized via `new_work!`. Called without holding `txn` or `state`.
         unsafe {
-            let work = <Self as kernel::workqueue::HasWork<Self>>::raw_get_work(
+            let w0 = <Self as kernel::workqueue::HasWork<Self, 0>>::raw_get_work(
                 core::ptr::from_ref(self).cast_mut(),
             );
-            kernel::bindings::cancel_work_sync(work.cast());
+            kernel::bindings::cancel_work_sync(w0.cast());
+            let w1 = <Self as kernel::workqueue::HasWork<Self, 1>>::raw_get_work(
+                core::ptr::from_ref(self).cast_mut(),
+            );
+            kernel::bindings::cancel_work_sync(w1.cast());
         }
     }
 
@@ -530,7 +600,8 @@ impl IomfbCore {
         {
             let mut st = self.state.lock();
             st.offline = true;
-            st.pending_deferred = None;
+            st.deferred_queue.clear();
+            st.alloc_queue.clear();
         }
         self.ack_wq.notify_all();
         self.cancel_deferred_work_sync();
@@ -561,7 +632,8 @@ impl IomfbCore {
         {
             let mut st = self.state.lock();
             st.offline = true;
-            st.pending_deferred = None;
+            st.deferred_queue.clear();
+            st.alloc_queue.clear();
         }
         self.ack_wq.notify_all();
         self.cancel_deferred_work_sync();
@@ -573,7 +645,8 @@ impl IomfbCore {
             let mut st = self.state.lock();
             st.offline = true;
             st.fw_initialized = false;
-            st.pending_deferred = None;
+            st.deferred_queue.clear();
+            st.alloc_queue.clear();
             st.ack_seq = [0; 6];
             for buf in st.last_ack_buf.iter_mut() {
                 buf.clear();
@@ -810,8 +883,102 @@ impl IomfbCore {
         Ok(())
     }
 
+    /// Executes a deferred `D451` (`allocate_buffer`) coherent DMA allocation
+    /// off the RTKit RX thread and outside `self.state` / `self.txn`.
+    fn run_allocate_buffer(&self, raw_in: &[u8], raw_out: &mut [u8]) -> usize {
+        let compact = self.cfg.iomfb_abi.table().compact_alloc_resp;
+        let out_len = if compact {
+            core::mem::size_of::<m5::wire::AllocateBufferResp>()
+        } else {
+            core::mem::size_of::<AllocateBufferResp>()
+        };
+        let req_len = core::mem::size_of::<AllocateBufferReq>();
+        if raw_in.len() < req_len {
+            return out_len;
+        }
+        let Ok(req) = AllocateBufferReq::read_from_slice(&raw_in[..req_len]) else {
+            return out_len;
+        };
+        let raw_size = req.size.get();
+        if raw_size == 0 || raw_size > MAX_ALLOC_BUFFER_SIZE {
+            pr_warn!(
+                "appledrm: engine {} IOMFB D451 rejected size {:#x} (cap {:#x})\n",
+                self.ops.engine_id().0,
+                raw_size,
+                MAX_ALLOC_BUFFER_SIZE
+            );
+            return out_len;
+        }
+        let Some(logical_size) = raw_size.checked_next_multiple_of(4096) else {
+            return out_len;
+        };
+        let Some(mapped_size) = raw_size.checked_next_multiple_of(IOMMU_PAGE_SIZE) else {
+            return out_len;
+        };
+
+        let buf = match DcpBuffer::alloc(self.ops.clone(), mapped_size) {
+            Ok(b) => b,
+            Err(e) => {
+                pr_err!(
+                    "appledrm: engine {} IOMFB D451 dma alloc {:#x} failed: {:?}\n",
+                    self.ops.engine_id().0,
+                    mapped_size,
+                    e
+                );
+                return out_len;
+            }
+        };
+        let dva = buf.dva();
+        let id = {
+            let mut st = self.state.lock();
+            if st.offline || self.crashed.load(Ordering::Acquire) {
+                drop(st);
+                drop(buf);
+                return out_len;
+            }
+            match st.cb.mem.insert(buf) {
+                Ok(id) => id,
+                Err(e) => {
+                    pr_err!(
+                        "appledrm: engine {} IOMFB D451 MemTable insert failed: {:?}\n",
+                        self.ops.engine_id().0,
+                        e
+                    );
+                    return out_len;
+                }
+            }
+        };
+
+        if compact {
+            let resp = m5::wire::AllocateBufferResp {
+                dva: Le64::new(dva),
+                dva_size: Le64::new(logical_size),
+                mem_desc_id: Le32::new(id.0),
+            };
+            let _ = resp.write_to_slice(&mut raw_out[..out_len]);
+        } else {
+            let resp = AllocateBufferResp {
+                dva: Le64::new(dva),
+                paddr: Le64::new(0),
+                dva_size: Le64::new(logical_size),
+                mem_desc_id: Le32::new(id.0),
+            };
+            let _ = resp.write_to_slice(&mut raw_out[..out_len]);
+        }
+        out_len
+    }
+
     fn handle_callback(self: &Arc<Self>, ctx: ContextId, offset: u16, length: u32) -> Result<()> {
-        let (doorbell, enqueue_deferred, hotplug, swap_done, timing_update) = {
+        let (
+            doorbell,
+            enqueue_deferred,
+            enqueue_alloc,
+            hotplug,
+            swap_done,
+            timing_update,
+            deferred_drop,
+            notify_wq,
+        ) = {
             let mut guard = self.state.lock();
             let st: &mut IomfbState = &mut guard;
             if st.shmem_cpu.is_null() {
@@ -821,15 +988,16 @@ impl IomfbCore {
             // and is not part of `IomfbState` itself.
             let shmem = unsafe { shmem_as_mut_slice(st.shmem_cpu) };
 
-            let (res, hotplug, swap_done, timing_update, deferred_cb) = {
+            let (res, hotplug, swap_done, timing_update, deferred_cb, deferred_drop, notify_wq) = {
                 let mut host = CbHost {
-                    cfg: self.cfg,
                     ops: &self.ops,
                     st: &mut st.cb,
                     deferred_hotplug: None,
                     deferred_swap: None,
                     deferred_timing: None,
                     deferred_cb: None,
+                    deferred_drop: None,
+                    notify_wq: false,
                 };
                 let table = match self.cfg.iomfb_abi {
                     IomfbAbi::V26_6M4 => CbHost::CB_M4_V26_6,
@@ -852,6 +1020,8 @@ impl IomfbCore {
                     host.deferred_swap,
                     host.deferred_timing,
                     host.deferred_cb,
+                    host.deferred_drop,
+                    host.notify_wq,
                 )
             };
 
@@ -863,26 +1033,58 @@ impl IomfbCore {
                 }
             };
 
-            let (doorbell, enqueue_deferred) = match action {
-                CallbackAction::AckNow => (Some(IomfbRtkitMsg::encode_ack(ctx)), false),
+            let (doorbell, enqueue_deferred, enqueue_alloc) = match action {
+                CallbackAction::AckNow => (Some(IomfbRtkitMsg::encode_ack(ctx)), false, false),
                 CallbackAction::DeferAck => {
-                    if let Some(kind) = deferred_cb {
-                        st.pending_deferred = Some(DeferredCallback { ctx, kind });
-                        (None, true)
+                    if let Some((kind, input)) = deferred_cb {
+                        let job = DeferredCallback { ctx, kind, input };
+                        let queued = match kind {
+                            DeferredCbKind::Boot1 => st.deferred_queue.push(job, GFP_KERNEL).is_ok(),
+                            DeferredCbKind::AllocateBuffer => {
+                                st.alloc_queue.push(job, GFP_KERNEL).is_ok()
+                            }
+                        };
+                        if queued {
+                            match kind {
+                                DeferredCbKind::Boot1 => (None, true, false),
+                                DeferredCbKind::AllocateBuffer => (None, false, true),
+                            }
+                        } else {
+                            let _ = st.channels[ctx.idx()].pop();
+                            (Some(IomfbRtkitMsg::encode_ack(ctx)), false, false)
+                        }
                     } else {
-                        (None, false)
+                        (None, false, false)
                     }
                 }
             };
 
-            (doorbell, enqueue_deferred, hotplug, swap_done, timing_update)
+            (
+                doorbell,
+                enqueue_deferred,
+                enqueue_alloc,
+                hotplug,
+                swap_done,
+                timing_update,
+                deferred_drop,
+                notify_wq,
+            )
         };
 
+        // Drop any released `DcpBuffer` (`D454`) outside `self.state`.
+        drop(deferred_drop);
+
         if enqueue_deferred {
-            let _ = workqueue::system_dfl().enqueue(Arc::clone(self));
+            let _ = workqueue::system_dfl().enqueue::<_, 0>(Arc::clone(self));
+        }
+        if enqueue_alloc {
+            let _ = workqueue::system_dfl().enqueue::<_, 1>(Arc::clone(self));
         }
         if let Some(msg) = doorbell {
             self.ops.rtkit_send(IOMFB_ENDPOINT, msg)?;
+        }
+        if notify_wq {
+            self.ack_wq.notify_all();
         }
 
         if let Some((lead_nclks, period_nclks)) = timing_update {
@@ -1434,7 +1636,7 @@ fn cb_boot_1(
     _raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
     host.st.boot_1_seen = true;
-    host.deferred_cb = Some(DeferredCbKind::Boot1);
+    host.deferred_cb = Some((DeferredCbKind::Boot1, KVec::new()));
     Ok(CallbackAction::DeferAck)
 }
 
@@ -1606,43 +1808,74 @@ fn cb_allocate_buffer(
     host: &mut CbHost<'_>,
     _tag: u16,
     raw_in: &[u8],
+    _raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    let mut input = KVec::with_capacity(raw_in.len(), GFP_KERNEL)?;
+    input.extend_from_slice(raw_in, GFP_KERNEL)?;
+    host.deferred_cb = Some((DeferredCbKind::AllocateBuffer, input));
+    Ok(CallbackAction::DeferAck)
+}
+
+fn cb_bics_dma_complete(
+    host: &mut CbHost<'_>,
+    _tag: u16,
+    _raw_in: &[u8],
     raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
-    let req = AllocateBufferReq::read_from_slice(
-        &raw_in[..core::mem::size_of::<AllocateBufferReq>().min(raw_in.len())],
-    )?;
-    let raw_size = req.size.get();
-    if raw_size == 0 || raw_size > 64 * 1024 * 1024 {
-        return Err(EINVAL);
+    if raw_out.len() >= 4 {
+        raw_out[..4].copy_from_slice(&0x0000_000eu32.to_le_bytes());
     }
-    let logical_size = raw_size.checked_next_multiple_of(4096).ok_or(EINVAL)?;
-    let mapped_size = raw_size
-        .checked_next_multiple_of(IOMMU_PAGE_SIZE)
-        .ok_or(EINVAL)?;
+    host.st.bics_dma_seq = host.st.bics_dma_seq.wrapping_add(1);
+    host.notify_wq = true;
+    Ok(CallbackAction::AckNow)
+}
 
-    let buf = DcpBuffer::alloc(host.ops.clone(), mapped_size)?;
-    let dva = buf.dva();
-    let id = host.st.mem.insert(buf)?;
-
-    if host.cfg.iomfb_abi.table().compact_alloc_resp {
-        let resp = m5::wire::AllocateBufferResp {
-            dva: Le64::new(dva),
-            dva_size: Le64::new(logical_size),
-            mem_desc_id: Le32::new(id.0),
-        };
-        if raw_out.len() >= core::mem::size_of_val(&resp) {
-            resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;
+fn cb_sr_get_property_data(
+    host: &mut CbHost<'_>,
+    _tag: u16,
+    raw_in: &[u8],
+    raw_out: &mut [u8],
+) -> Result<CallbackAction> {
+    // Wire layout (`0x4c` in -> `0xc04` out):
+    //   in:  u32 obj ('VORP'/'DORP'), char key[0x40], u64 max_len
+    //   out: u8 data[0xc00], u32 actual_len
+    let mut actual_len = 0usize;
+    if raw_in.len() >= 0x4c && raw_out.len() >= 4 {
+        let key_field = &raw_in[0x04..0x44];
+        let key_end = key_field
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(key_field.len());
+        let key = core::str::from_utf8(&key_field[..key_end]).unwrap_or("");
+        let req_max = u64::from_le_bytes([
+            raw_in[0x44],
+            raw_in[0x45],
+            raw_in[0x46],
+            raw_in[0x47],
+            raw_in[0x48],
+            raw_in[0x49],
+            raw_in[0x4a],
+            raw_in[0x4b],
+        ]);
+        let cap = (raw_out.len() - 4).min(usize::try_from(req_max).unwrap_or(usize::MAX));
+        if !key.is_empty() && cap > 0 {
+            if let Ok(len) = host.ops.read_dt_prop(key, &mut raw_out[..cap]) {
+                actual_len = len;
+            } else if key == "coverglass-serial-number" {
+                if let Ok(len) = host
+                    .ops
+                    .read_dt_prop("apple,coverglass-serial", &mut raw_out[..cap])
+                {
+                    actual_len = len;
+                } else if !host.st.coverglass_serial.is_empty() {
+                    let len = host.st.coverglass_serial.len().min(cap);
+                    raw_out[..len].copy_from_slice(&host.st.coverglass_serial[..len]);
+                    actual_len = len;
+                }
+            }
         }
-    } else {
-        let resp = AllocateBufferResp {
-            dva: Le64::new(dva),
-            paddr: Le64::new(0),
-            dva_size: Le64::new(logical_size),
-            mem_desc_id: Le32::new(id.0),
-        };
-        if raw_out.len() >= core::mem::size_of_val(&resp) {
-            resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;
-        }
+        let len_off = raw_out.len() - 4;
+        raw_out[len_off..].copy_from_slice(&(actual_len as u32).to_le_bytes());
     }
     Ok(CallbackAction::AckNow)
 }
@@ -1685,15 +1918,19 @@ fn cb_release_mem_desc(
     raw_in: &[u8],
     raw_out: &mut [u8],
 ) -> Result<CallbackAction> {
-    let mut ok = 0u8;
+    let mut ok = false;
     if raw_in.len() >= 4 {
         let id = u32::from_le_bytes([raw_in[0], raw_in[1], raw_in[2], raw_in[3]]);
-        if host.st.mem.release(id).is_ok() {
-            ok = 1;
+        if let Ok(buf) = host.st.mem.take(id) {
+            host.deferred_drop = Some(buf);
+            ok = true;
         }
     }
-    if let Some(b) = raw_out.first_mut() {
-        *b = ok;
+    if raw_out.len() >= 4 {
+        let reply: u32 = if ok { 0x0003_0e01 } else { 0 };
+        raw_out[..4].copy_from_slice(&reply.to_le_bytes());
+    } else if let Some(b) = raw_out.first_mut() {
+        *b = u8::from(ok);
     }
     Ok(CallbackAction::AckNow)
 }
@@ -1976,7 +2213,7 @@ impl<'a> CbHost<'a> {
         const_cb_nop(208, "IOMFB_AP::update_backlight_factor_prop"),
         raw_cb(209, "IOMFB_AP::get_time", cb_get_time),
         const_cb_nop(300, "IOMFB_AP::pr_publish"),
-        const_cb_nop(400, "IOMFB_AP::unk_400"),
+        raw_cb(400, "IOMFB_AP::sr_get_property_data", cb_sr_get_property_data),
         raw_cb(401, "IOMFB_AP::get_uint_prop", cb_get_uint_prop),
         const_cb_nop(406, "IOMFB_AP::set_fx_prop"),
         raw_cb(408, "IOMFB_AP::get_frequency", cb_get_frequency),
@@ -1985,6 +2222,7 @@ impl<'a> CbHost<'a> {
         const_cb_true(414, "IOMFB_AP::sr_set_property_int"),
         const_cb_true(415, "IOMFB_AP::sr_set_property_bool"),
         raw_cb(451, "IOMFB_AP::allocate_buffer", cb_allocate_buffer),
+        raw_cb(453, "IOMFB_AP::bics_dma_complete", cb_bics_dma_complete),
         raw_cb(454, "IOMFB_AP::release_mem_desc", cb_release_mem_desc),
         const_cb_true(552, "IOMFB_AP::set_property_dict_0"),
         raw_cb(561, "IOMFB_AP::set_property_dict", cb_set_property_dict),
@@ -2043,7 +2281,7 @@ impl<'a> CbHost<'a> {
         const_cb_nop(208, "IOMFB_AP::update_backlight_factor_prop"),
         raw_cb(209, "IOMFB_AP::get_time", cb_get_time),
         const_cb_nop(300, "IOMFB_AP::pr_publish"),
-        const_cb_nop(400, "IOMFB_AP::unk_400"),
+        raw_cb(400, "IOMFB_AP::sr_get_property_data", cb_sr_get_property_data),
         raw_cb(401, "IOMFB_AP::get_uint_prop", cb_get_uint_prop),
         const_cb_nop(405, "IOMFB_AP::unk_405"),
         const_cb_nop(406, "IOMFB_AP::set_fx_prop"),
@@ -2052,6 +2290,7 @@ impl<'a> CbHost<'a> {
         const_cb_true(414, "IOMFB_AP::sr_set_property_int"),
         const_cb_true(415, "IOMFB_AP::sr_set_property_bool"),
         raw_cb(451, "IOMFB_AP::allocate_buffer", cb_allocate_buffer),
+        raw_cb(453, "IOMFB_AP::bics_dma_complete", cb_bics_dma_complete),
         raw_cb(454, "IOMFB_AP::release_mem_desc", cb_release_mem_desc),
         const_cb_true(552, "IOMFB_AP::set_property_dict_0"),
         raw_cb(561, "IOMFB_AP::set_property_dict", cb_set_property_dict),

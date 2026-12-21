@@ -21,7 +21,7 @@ use kernel::time::{delay::fsleep, msecs_to_jiffies, Delta};
 use crate::common::mem::{DcpBuffer, MemTable, PhysRange, IOMMU_PAGE_SIZE};
 use crate::common::parser::{parse_m3_timing_params, parse_refresh_intervals};
 use crate::common::swap::SwapTracker;
-use crate::config::{BacklightModel, ChipConfig, IomfbAbi};
+use crate::config::{BacklightModel, BlankPolicy, ChipConfig, IomfbAbi};
 use crate::engine::EngineTransportBridge;
 use crate::engine::os_parser::{
     parse_color_elements, parse_display_attributes, parse_timing_elements, ParsedColorMode,
@@ -30,21 +30,21 @@ use crate::engine::os_parser::{
 use crate::hw::m4;
 use crate::hw::m5;
 use crate::hw::wire_common::{
-    AbortSwapsReqV26, AllocateBufferReq, AllocateBufferResp, BoolArgV26, GetUintPropResp,
-    MapBufReq, MapBufRespV26, MapRegReqModern, MapRegRespModern, ObjPropIntReq, PropEndReq,
-    ReadEdtDataReq, ReadEdtDataRespV26, RectWire, RtBandwidthCompact, RtBandwidthLegacy,
-    SetDigitalOutModeReq, SetFrameSyncPropsReqV26, SetMatrixReq, SurfaceModern,
-    SwapStartReqV26, UnmapPiodmaReqV26, SWAP_COMPLETE_V26_TS0_OFFSET,
+    AbortSwapsReqV26, AllocateBufferReq, AllocateBufferResp, GetUintPropResp, MapBufReq,
+    MapBufRespV26, MapRegReqModern, MapRegRespModern, ObjPropIntReq, PropEndReq, ReadEdtDataReq,
+    ReadEdtDataRespV26, RectWire, RtBandwidthCompact, RtBandwidthLegacy, SetDigitalOutModeReq,
+    SetFrameSyncPropsReqV26, SetMatrixReq, SetPowerStateResp, SurfaceModern, SwapStartReqV26,
+    SwapStartRespV26, SwapSubmitRespV26, UnmapPiodmaReqV26, SWAP_COMPLETE_V26_TS0_OFFSET,
     SWAP_COMPLETE_V26_TS2_OFFSET, SWAP_SURFACES,
 };
-use crate::iface::{M3TimingParams, ModeSelection, PowerTransition, Rect, RefreshIntervals};
+use crate::iface::{M3TimingParams, ModeSelection, Rect, RefreshIntervals};
 use crate::iomfb_rpc::{
     const_cb_false, const_cb_nop, const_cb_true, const_cb_zero, dispatch_rx_callback,
-    prepare_tx_packet, raw_cb, resolve_rx_ack, shmem_as_mut_slice, shmem_as_slice, CallbackAction,
-    CallbackEntry, ChannelStack, ContextId, IomfbRtkitMsg, SHMEM_SIZE,
+    prepare_tx_raw, prepare_tx_typed, raw_cb, resolve_rx_ack, shmem_as_mut_slice, shmem_as_slice,
+    CallbackAction, CallbackEntry, ChannelStack, ContextId, IomfbRtkitMsg, SHMEM_SIZE,
 };
 use crate::transport::endpoints::IOMFB as IOMFB_ENDPOINT;
-use crate::wire::{IomfbMethod, Le32, Le64, WireRead, WireWrite};
+use crate::wire::{Le32, Le64, WireRead, WireWrite};
 
 /// Active multi-plane frame passed from KMS atomic flush to [`IomfbCore::submit_swap`].
 pub(crate) struct SwapSubmission {
@@ -223,6 +223,117 @@ impl SwapScratch {
                     u.assume_init()
                 };
                 Ok(Self::M5(b))
+            }
+        }
+    }
+
+    /// Zeroes and populates this ABI's `SwapSubmitReq` wire buffer, returning
+    /// its raw wire bytes ready for transmission.
+    #[allow(clippy::too_many_arguments)]
+    fn populate_and_bytes(
+        &mut self,
+        sub: &SwapSubmission,
+        backlight_model: BacklightModel,
+        swap_id: u32,
+        disabled_mask: u32,
+        first_swap: bool,
+        use_timestamps: bool,
+        limit_changed: bool,
+    ) -> &[u8] {
+        match self {
+            Self::M4(req_box) => {
+                let req = &mut **req_box;
+                // SAFETY: all fields in `m4::wire::SwapSubmitReq` are zero-safe wire primitives.
+                unsafe { core::ptr::write_bytes(req as *mut m4::wire::SwapSubmitReq, 0, 1) };
+                populate_swap_common(
+                    SwapCommonFields {
+                        surf: &mut req.surf,
+                        surf_iova: &mut req.surf_iova,
+                        surf_null: &mut req.surf_null,
+                        surf2_null: &mut req.surf2_null,
+                        unk_u32_ptr_null: &mut req.unk_u32_ptr_null,
+                        unk_u32_out_null: &mut req.unk_u32_out_null,
+                        clear: &mut req.clear,
+                        swap_id: &mut req.swap.swap_id,
+                        has_completion: &mut req.swap.has_completion,
+                        bg_color: &mut req.swap.bg_color,
+                        surf_ids: &mut req.swap.surf_ids,
+                        src_rect: &mut req.swap.src_rect,
+                        dst_rect: &mut req.swap.dst_rect,
+                        ts1: &mut req.swap.ts1,
+                        ts2: &mut req.swap.ts2,
+                        ts3: &mut req.swap.ts3,
+                        swap_enabled: &mut req.swap.swap_enabled,
+                        swap_completed: &mut req.swap.swap_completed,
+                        presents_surface: &mut req.swap.presents_surface,
+                    },
+                    sub,
+                    swap_id,
+                    disabled_mask,
+                    first_swap,
+                    use_timestamps,
+                );
+                if let Some(nits) = sub.brightness_nits {
+                    if backlight_model == BacklightModel::Binary64Nits {
+                        req.swap.set_brightness(nits);
+                    }
+                }
+                // SAFETY: `m4::wire::SwapSubmitReq: WireWrite` is fully initialized.
+                unsafe {
+                    core::slice::from_raw_parts(
+                        (req as *const m4::wire::SwapSubmitReq).cast::<u8>(),
+                        core::mem::size_of::<m4::wire::SwapSubmitReq>(),
+                    )
+                }
+            }
+            Self::M5(req_box) => {
+                let req = &mut **req_box;
+                // SAFETY: all fields in `m5::wire::SwapSubmitReq` are zero-safe wire primitives.
+                unsafe { core::ptr::write_bytes(req as *mut m5::wire::SwapSubmitReq, 0, 1) };
+                populate_swap_common(
+                    SwapCommonFields {
+                        surf: &mut req.surf,
+                        surf_iova: &mut req.surf_iova,
+                        surf_null: &mut req.surf_null,
+                        surf2_null: &mut req.surf2_null,
+                        unk_u32_ptr_null: &mut req.unk_u32_ptr_null,
+                        unk_u32_out_null: &mut req.unk_u32_out_null,
+                        clear: &mut req.clear,
+                        swap_id: &mut req.swap.swap_id,
+                        has_completion: &mut req.swap.has_completion,
+                        bg_color: &mut req.swap.bg_color,
+                        surf_ids: &mut req.swap.surf_ids,
+                        src_rect: &mut req.swap.src_rect,
+                        dst_rect: &mut req.swap.dst_rect,
+                        ts1: &mut req.swap.ts1,
+                        ts2: &mut req.swap.ts2,
+                        ts3: &mut req.swap.ts3,
+                        swap_enabled: &mut req.swap.swap_enabled,
+                        swap_completed: &mut req.swap.swap_completed,
+                        presents_surface: &mut req.swap.presents_surface,
+                    },
+                    sub,
+                    swap_id,
+                    disabled_mask,
+                    first_swap,
+                    use_timestamps,
+                );
+                if let Some(nits) = sub.brightness_nits {
+                    match backlight_model {
+                        BacklightModel::LinearNitsWithPlanes | BacklightModel::OledPanel => {
+                            req.swap
+                                .set_brightness(nits, sub.max_nits, first_swap, limit_changed);
+                        }
+                        BacklightModel::Binary64Nits => {}
+                    }
+                }
+                // SAFETY: `m5::wire::SwapSubmitReq: WireWrite` is fully initialized.
+                unsafe {
+                    core::slice::from_raw_parts(
+                        (req as *const m5::wire::SwapSubmitReq).cast::<u8>(),
+                        core::mem::size_of::<m5::wire::SwapSubmitReq>(),
+                    )
+                }
             }
         }
     }
@@ -600,90 +711,65 @@ impl IomfbCore {
         let shmem_ptr = st.shmem_cpu;
         // SAFETY: `shmem_ptr` is exclusively accessed under `self.state`.
         let shmem = unsafe { shmem_as_mut_slice(shmem_ptr) };
-        let abi = self.cfg.iomfb_abi;
+        let abi = self.cfg.iomfb_abi.table();
 
         let next = match st.cb.boot_step {
             BootStep::Idle => return Ok(None),
             BootStep::AfterSetCreateDfb => {
                 st.cb.boot_step = BootStep::AfterCreateDefaultFb;
-                let (c, off, len, _) = match abi {
-                    IomfbAbi::V26_6M4 => {
-                        prepare_tx_packet::<m4::methods::CreateDefaultFb>(shmem, &mut st.channels, false, &())?
-                    }
-                    IomfbAbi::V27_3M5 => {
-                        prepare_tx_packet::<m5::methods::CreateDefaultFb>(shmem, &mut st.channels, false, &())?
-                    }
-                };
+                let (c, off, len, _) = prepare_tx_typed::<(), Le32>(
+                    shmem,
+                    &mut st.channels,
+                    false,
+                    abi.create_default_fb,
+                    &(),
+                )?;
                 IomfbRtkitMsg::encode_msg(c, len, off)
             }
             BootStep::AfterCreateDefaultFb => {
                 st.cb.boot_step = BootStep::AfterSetupVideoLimits;
-                let (c, off, len, _) = match abi {
-                    IomfbAbi::V26_6M4 => {
-                        prepare_tx_packet::<m4::methods::SetupVideoLimits>(shmem, &mut st.channels, false, &())?
-                    }
-                    IomfbAbi::V27_3M5 => {
-                        prepare_tx_packet::<m5::methods::SetupVideoLimits>(shmem, &mut st.channels, false, &())?
-                    }
-                };
+                let (c, off, len, _) = prepare_tx_typed::<(), ()>(
+                    shmem,
+                    &mut st.channels,
+                    false,
+                    abi.setup_video_limits,
+                    &(),
+                )?;
                 IomfbRtkitMsg::encode_msg(c, len, off)
             }
             BootStep::AfterSetupVideoLimits => {
                 st.cb.boot_step = BootStep::AfterFlushSupportsPower;
-                let (c, off, len, _) = match abi {
-                    IomfbAbi::V26_6M4 => prepare_tx_packet::<m4::methods::FlushSupportsPower>(
-                        shmem,
-                        &mut st.channels,
-                        false,
-                        &BoolArgV26::new(true),
-                    )?,
-                    IomfbAbi::V27_3M5 => prepare_tx_packet::<m5::methods::FlushSupportsPower>(
-                        shmem,
-                        &mut st.channels,
-                        false,
-                        &m5::wire::BoolArgM5::new(true),
-                    )?,
-                };
+                let arg = abi.bool_arg(true);
+                let (c, off, len, _) = prepare_tx_typed::<[u8; 4], ()>(
+                    shmem,
+                    &mut st.channels,
+                    false,
+                    abi.flush_supports_power,
+                    &arg,
+                )?;
                 IomfbRtkitMsg::encode_msg(c, len, off)
             }
             BootStep::AfterFlushSupportsPower => {
                 st.cb.boot_step = BootStep::AfterLateInitSignal;
-                let (c, off, len, _) = match abi {
-                    IomfbAbi::V26_6M4 => prepare_tx_packet::<m4::methods::LateInitSignal>(
-                        shmem,
-                        &mut st.channels,
-                        false,
-                        &BoolArgV26::new(true),
-                    )?,
-                    IomfbAbi::V27_3M5 => prepare_tx_packet::<m5::methods::LateInitSignal>(
-                        shmem,
-                        &mut st.channels,
-                        false,
-                        &m5::wire::BoolArgM5::new(true),
-                    )?,
-                };
+                let arg = abi.bool_arg(true);
+                let (c, off, len, _) = prepare_tx_typed::<[u8; 4], Le32>(
+                    shmem,
+                    &mut st.channels,
+                    false,
+                    abi.late_init_signal,
+                    &arg,
+                )?;
                 IomfbRtkitMsg::encode_msg(c, len, off)
             }
             BootStep::AfterLateInitSignal => {
                 st.cb.boot_step = BootStep::AfterSetDisplayRefreshProps;
-                let (c, off, len, _) = match abi {
-                    IomfbAbi::V26_6M4 => {
-                        prepare_tx_packet::<m4::methods::SetDisplayRefreshProperties>(
-                            shmem,
-                            &mut st.channels,
-                            false,
-                            &(),
-                        )?
-                    }
-                    IomfbAbi::V27_3M5 => {
-                        prepare_tx_packet::<m5::methods::SetDisplayRefreshProperties>(
-                            shmem,
-                            &mut st.channels,
-                            false,
-                            &(),
-                        )?
-                    }
-                };
+                let (c, off, len, _) = prepare_tx_typed::<(), Le32>(
+                    shmem,
+                    &mut st.channels,
+                    false,
+                    abi.set_display_refresh_properties,
+                    &(),
+                )?;
                 IomfbRtkitMsg::encode_msg(c, len, off)
             }
             BootStep::AfterSetDisplayRefreshProps => {
@@ -692,20 +778,13 @@ impl IomfbCore {
                 for idx in [6usize, 7, 8, 10, 11, 12, 25, 26] {
                     notifs[idx * 4] = 1;
                 }
-                let (c, off, len, _) = match abi {
-                    IomfbAbi::V26_6M4 => prepare_tx_packet::<m4::methods::UpdateNotifyClients>(
-                        shmem,
-                        &mut st.channels,
-                        false,
-                        &notifs,
-                    )?,
-                    IomfbAbi::V27_3M5 => prepare_tx_packet::<m5::methods::UpdateNotifyClients>(
-                        shmem,
-                        &mut st.channels,
-                        false,
-                        &notifs,
-                    )?,
-                };
+                let (c, off, len, _) = prepare_tx_typed::<[u8; 108], ()>(
+                    shmem,
+                    &mut st.channels,
+                    false,
+                    abi.update_notify_clients,
+                    &notifs,
+                )?;
                 IomfbRtkitMsg::encode_msg(c, len, off)
             }
             BootStep::AfterUpdateNotifyClients => {
@@ -772,20 +851,14 @@ impl IomfbCore {
                 CallbackAction::AckNow => Some(IomfbRtkitMsg::encode_ack(ctx)),
                 CallbackAction::DeferAck if st.cb.boot_step == BootStep::AfterSetCreateDfb => {
                     st.boot_cb_ctx = Some(ctx);
-                    let tx = match self.cfg.iomfb_abi {
-                        IomfbAbi::V26_6M4 => prepare_tx_packet::<m4::methods::SetCreateDfb>(
-                            shmem,
-                            &mut st.channels,
-                            false,
-                            &(),
-                        ),
-                        IomfbAbi::V27_3M5 => prepare_tx_packet::<m5::methods::SetCreateDfb>(
-                            shmem,
-                            &mut st.channels,
-                            false,
-                            &(),
-                        ),
-                    };
+                    let abi = self.cfg.iomfb_abi.table();
+                    let tx = prepare_tx_typed::<(), ()>(
+                        shmem,
+                        &mut st.channels,
+                        false,
+                        abi.set_create_dfb,
+                        &(),
+                    );
                     match tx {
                         Ok((c, off, len, _)) => Some(IomfbRtkitMsg::encode_msg(c, len, off)),
                         Err(e) => {
@@ -819,22 +892,32 @@ impl IomfbCore {
         Ok(())
     }
 
-    /// Performs a synchronous outbound typed [`IomfbMethod`] call and waits
-    /// for its ACK. The caller holds the transaction lock, so this is the only
-    /// outstanding host call; firmware callbacks arriving meanwhile are
-    /// serviced by the RTKit receive path.
-    fn call<M: IomfbMethod>(
+    /// Performs a synchronous outbound typed RPC call using an explicit ABI
+    /// method tag and waits for its ACK. The caller holds the transaction lock.
+    fn call_typed<Req: WireWrite, Resp: WireRead>(
         &self,
         _txn: &TxnGuard<'_>,
         oob: bool,
-        req: &M::Req,
-    ) -> Result<M::Resp> {
-        self.call_txn_held::<M>(oob, req)
+        tag: &[u8; 4],
+        name: &'static str,
+        req: &Req,
+    ) -> Result<Resp> {
+        let in_len = core::mem::size_of::<Req>();
+        // SAFETY: `Req: WireWrite` guarantees all bytes are initialized wire data.
+        let in_bytes =
+            unsafe { core::slice::from_raw_parts((req as *const Req).cast::<u8>(), in_len) };
+        self.call_raw_txn_held::<Resp>(oob, tag, name, in_bytes)
     }
 
-    /// Inner synchronous RPC helper; caller must hold `self.txn`.
-    fn call_txn_held<M: IomfbMethod>(&self, oob: bool, req: &M::Req) -> Result<M::Resp> {
-        let resp_len = core::mem::size_of::<M::Resp>();
+    /// Inner synchronous raw-bytes RPC helper; caller must hold `self.txn`.
+    fn call_raw_txn_held<Resp: WireRead>(
+        &self,
+        oob: bool,
+        tag: &[u8; 4],
+        name: &'static str,
+        in_bytes: &[u8],
+    ) -> Result<Resp> {
+        let resp_len = core::mem::size_of::<Resp>();
         if resp_len > MAX_RESP_LEN {
             return Err(EMSGSIZE);
         }
@@ -851,7 +934,7 @@ impl IomfbCore {
         let (ctx, offset, len, _depth) = {
             // SAFETY: `shmem_ptr` is exclusively accessed under `self.state`.
             let shmem = unsafe { shmem_as_mut_slice(shmem_ptr) };
-            prepare_tx_packet::<M>(shmem, &mut st.channels, oob, req)?
+            prepare_tx_raw(shmem, &mut st.channels, oob, tag, in_bytes, resp_len)?
         };
         drop(st);
 
@@ -880,7 +963,7 @@ impl IomfbCore {
                 pr_err!(
                     "appledrm: engine {} IOMFB call {} was not answered; escalating to engine failure\n",
                     self.ops.engine_id().0,
-                    M::NAME
+                    name
                 );
                 self.ops.on_rpc_timeout();
                 return Err(ETIMEDOUT);
@@ -888,9 +971,9 @@ impl IomfbCore {
             remaining = self.ack_wq.wait_timeout(&mut st, remaining);
         }
         if resp_len == 0 {
-            M::Resp::read_from_slice(&[])
+            Resp::read_from_slice(&[])
         } else if st.last_ack_len >= resp_len {
-            M::Resp::read_from_slice(&st.last_ack_buf[..resp_len])
+            Resp::read_from_slice(&st.last_ack_buf[..resp_len])
         } else {
             Err(EPROTO)
         }
@@ -899,65 +982,77 @@ impl IomfbCore {
     /// Runs the standard IOMFB startup RPC sequence after `Initialized`.
     ///
     /// Inside `StartSignal`, firmware calls back `D121`/`D120` (`boot_1`), which
-    /// non-blockingly executes `SetCreateDfb -> CreateDefaultFb -> SetupVideoLimits
-    /// -> FlushSupportsPower -> LateInitSignal -> SetDisplayRefreshProperties` on
-    /// the RTKit thread before `StartSignal` returns!
+    /// executes `SetCreateDfb -> CreateDefaultFb -> SetupVideoLimits ->
+    /// FlushSupportsPower -> LateInitSignal -> SetDisplayRefreshProperties ->
+    /// UpdateNotifyClients` before `StartSignal` returns.
     pub(crate) fn run_startup(&self) -> Result<()> {
         let txn = self.txn.lock();
-        match (self.cfg.iomfb_abi, self.cfg.first_client_before_start) {
-            (IomfbAbi::V26_6M4, false) => {
-                let _ = self.call::<m4::methods::StartSignal>(&txn, false, &())?;
-                let _ = self.call::<m4::methods::FirstClientOpen>(&txn, false, &())?;
-            }
-            (IomfbAbi::V26_6M4, true) => {
-                let _ = self.call::<m4::methods::FirstClientOpen>(&txn, false, &())?;
-                let _ = self.call::<m4::methods::StartSignal>(&txn, false, &())?;
-            }
-            (IomfbAbi::V27_3M5, true) => {
-                let _ = self.call::<m5::methods::FirstClientOpen>(&txn, false, &())?;
-                let _ = self.call::<m5::methods::StartSignal>(&txn, false, &())?;
-            }
-            (IomfbAbi::V27_3M5, false) => {
-                let _ = self.call::<m5::methods::StartSignal>(&txn, false, &())?;
-                let _ = self.call::<m5::methods::FirstClientOpen>(&txn, false, &())?;
-            }
+        let abi = self.cfg.iomfb_abi.table();
+        if self.cfg.first_client_before_start {
+            let _ = self.call_typed::<(), Le32>(
+                &txn,
+                false,
+                abi.first_client_open,
+                "IOMFB::first_client_open",
+                &(),
+            )?;
+            let _ = self.call_typed::<(), Le32>(
+                &txn,
+                false,
+                abi.start_signal,
+                "IOMFB::start_signal",
+                &(),
+            )?;
+        } else {
+            let _ = self.call_typed::<(), Le32>(
+                &txn,
+                false,
+                abi.start_signal,
+                "IOMFB::start_signal",
+                &(),
+            )?;
+            let _ = self.call_typed::<(), Le32>(
+                &txn,
+                false,
+                abi.first_client_open,
+                "IOMFB::first_client_open",
+                &(),
+            )?;
         }
         pr_info!("IOMFB run_startup complete!\n");
         Ok(())
     }
 
     /// Applies a display power state (`0` = off, `1` = on).
-    pub(crate) fn set_power_state(&self, power_on: bool, transition: PowerTransition) -> Result<()> {
+    pub(crate) fn set_power_state(&self, power_on: bool) -> Result<()> {
         let txn = self.txn.lock();
-        self.set_power_state_locked(&txn, power_on, transition)
+        self.set_power_state_locked(&txn, power_on)
     }
 
-    fn set_power_state_locked(
-        &self,
-        txn: &TxnGuard<'_>,
-        power_on: bool,
-        transition: PowerTransition,
-    ) -> Result<()> {
-        if power_on && self.cfg.keep_link_on_blank && self.state.lock().power_state != 0 {
+    fn set_power_state_locked(&self, txn: &TxnGuard<'_>, power_on: bool) -> Result<()> {
+        if power_on
+            && self.cfg.blank_policy == BlankPolicy::KeepLinkZeroNits
+            && self.state.lock().power_state != 0
+        {
             return Ok(());
         }
+        let abi = self.cfg.iomfb_abi.table();
         let state_val = if power_on { 1u64 } else { 0u64 };
-        match self.cfg.iomfb_abi {
-            IomfbAbi::V26_6M4 => {
-                let req = m4::build_power_state_req(state_val, transition);
-                let _ = self.call::<m4::methods::SetPowerState>(txn, false, &req)?;
-            }
-            IomfbAbi::V27_3M5 => {
-                let req = m5::build_power_state_req(state_val, transition);
-                let oob = power_on && self.cfg.power_on_oob;
-                let _ = self.call::<m5::methods::SetPowerState>(txn, oob, &req)?;
-            }
-        }
+        let req = abi.power_state_req(state_val);
+        let oob = power_on && self.cfg.power_on_policy.use_oob_channel;
+        let _ = self.call_typed::<_, SetPowerStateResp>(
+            txn,
+            oob,
+            abi.set_power_state,
+            "IOMFB::set_power_state",
+            &req,
+        )?;
         let mut st = self.state.lock();
         st.power_state = state_val;
         if power_on {
             st.ever_powered_on = true;
         } else {
+            st.active_mode = None;
             st.surfaces_cleared = false;
             st.active_surface_mask = 0;
             st.last_max_nits = 0;
@@ -965,8 +1060,8 @@ impl IomfbCore {
         Ok(())
     }
 
-    /// Quiesces IOMFB prior to retained engine retirement (`A500` on M4 26.6)
-    /// and stops accepting calls, all within one transaction.
+    /// Quiesces IOMFB prior to retained engine retirement and stops accepting
+    /// calls, all within one transaction.
     pub(crate) fn prepare_retained_sleep(&self) -> Result<()> {
         let txn = self.txn.lock();
         let res = self.prepare_retained_sleep_locked(&txn);
@@ -975,66 +1070,78 @@ impl IomfbCore {
     }
 
     fn prepare_retained_sleep_locked(&self, txn: &TxnGuard<'_>) -> Result<()> {
+        let abi = self.cfg.iomfb_abi.table();
         let (ever_used, was_powered) = {
             let mut st = self.state.lock();
             let used = st.ever_powered_on;
             let pwr = st.power_state != 0;
             st.ever_powered_on = false;
+            st.active_mode = None;
             st.surfaces_cleared = false;
             st.active_surface_mask = 0;
             st.last_max_nits = 0;
             (used, pwr)
         };
         if ever_used {
-            if self.cfg.iomfb_abi == IomfbAbi::V26_6M4 {
-                let _ = self.call::<m4::methods::SetDisplayDevice>(txn, false, &Le32::new(1));
+            if self.cfg.quiesce_device_before_retained_sleep {
+                if let Some(tag) = abi.set_display_device {
+                    let _ = self.call_typed::<Le32, Le32>(
+                        txn,
+                        false,
+                        tag,
+                        "IOMFB::set_display_device",
+                        &Le32::new(1),
+                    );
+                }
             }
             if was_powered {
-                let _ = self.set_power_state_locked(txn, false, PowerTransition::DisplayOff);
+                let _ = self.set_power_state_locked(txn, false);
             }
             // Brief settle between display-off and retained sleep RPC.
             fsleep(Delta::from_millis(50));
         }
         let req = [0u8, 0, 0xaa, 0xaa];
-        match self.cfg.iomfb_abi {
-            IomfbAbi::V26_6M4 => self.call::<m4::methods::RetainedDcpPower>(txn, false, &req),
-            IomfbAbi::V27_3M5 => self.call::<m5::methods::RetainedDcpPower>(txn, false, &req),
-        }
+        self.call_typed::<[u8; 4], ()>(
+            txn,
+            false,
+            abi.retained_dcp_power,
+            "IOMFB::retained_dcp_power",
+            &req,
+        )
     }
 
     /// Programs a timing + color mode via `set_digital_out_mode`.
     pub(crate) fn set_mode(&self, sel: ModeSelection) -> Result<()> {
         let txn = self.txn.lock();
-        if self.cfg.restore_mode_on_power_on && self.state.lock().active_mode == Some(sel) {
+        if self.cfg.power_on_policy.firmware_restores_mode && self.state.lock().active_mode == Some(sel) {
             return Ok(());
         }
+        let abi = self.cfg.iomfb_abi.table();
         if let Some(boot_color) = sel.bootstrap_color_mode_id {
             let boot_req = SetDigitalOutModeReq {
                 color_mode_id: Le32::new(boot_color),
                 timing_mode_id: Le32::new(sel.timing_mode_id),
             };
-            match self.cfg.iomfb_abi {
-                IomfbAbi::V26_6M4 => {
-                    let _ = self.call::<m4::methods::SetDigitalOutMode>(&txn, false, &boot_req)?;
-                }
-                IomfbAbi::V27_3M5 => {
-                    let _ = self.call::<m5::methods::SetDigitalOutMode>(&txn, false, &boot_req)?;
-                }
-            }
+            let _ = self.call_typed::<SetDigitalOutModeReq, Le32>(
+                &txn,
+                false,
+                abi.set_digital_out_mode,
+                "IOMFB::set_digital_out_mode",
+                &boot_req,
+            )?;
         }
 
         let req = SetDigitalOutModeReq {
             color_mode_id: Le32::new(sel.color_mode_id),
             timing_mode_id: Le32::new(sel.timing_mode_id),
         };
-        match self.cfg.iomfb_abi {
-            IomfbAbi::V26_6M4 => {
-                let _ = self.call::<m4::methods::SetDigitalOutMode>(&txn, false, &req)?;
-            }
-            IomfbAbi::V27_3M5 => {
-                let _ = self.call::<m5::methods::SetDigitalOutMode>(&txn, false, &req)?;
-            }
-        }
+        let _ = self.call_typed::<SetDigitalOutModeReq, Le32>(
+            &txn,
+            false,
+            abi.set_digital_out_mode,
+            "IOMFB::set_digital_out_mode",
+            &req,
+        )?;
         self.state.lock().active_mode = Some(sel);
         Ok(())
     }
@@ -1042,14 +1149,14 @@ impl IomfbCore {
     /// Uploads a 3x3 color transformation matrix (`IOMFB::set_matrix`).
     pub(crate) fn set_matrix(&self, req: &SetMatrixReq) -> Result<()> {
         let txn = self.txn.lock();
-        match self.cfg.iomfb_abi {
-            IomfbAbi::V26_6M4 => {
-                let _ = self.call::<m4::methods::SetMatrix>(&txn, false, req)?;
-            }
-            IomfbAbi::V27_3M5 => {
-                let _ = self.call::<m5::methods::SetMatrix>(&txn, false, req)?;
-            }
-        }
+        let abi = self.cfg.iomfb_abi.table();
+        let _ = self.call_typed::<SetMatrixReq, Le32>(
+            &txn,
+            false,
+            abi.set_matrix,
+            "IOMFB::set_matrix",
+            req,
+        )?;
         Ok(())
     }
 
@@ -1069,18 +1176,19 @@ impl IomfbCore {
     }
 
     fn submit_swap_locked(&self, txn: &mut TxnGuard<'_>, sub: &SwapSubmission) -> Result<u32> {
+        let abi = self.cfg.iomfb_abi.table();
         let start_ticks = self.ops.cntvct_ticks();
         let start_req = SwapStartReqV26::default();
-        let (swap_id, start_ret) = match self.cfg.iomfb_abi {
-            IomfbAbi::V26_6M4 => {
-                let resp = self.call_txn_held::<m4::methods::SwapStart>(false, &start_req)?;
-                (resp.swap_id.get(), resp.ret.get())
-            }
-            IomfbAbi::V27_3M5 => {
-                let resp = self.call_txn_held::<m5::methods::SwapStart>(false, &start_req)?;
-                (resp.swap_id.get(), resp.ret.get())
-            }
+        // SAFETY: `SwapStartReqV26: WireWrite` is fully initialized.
+        let start_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&start_req as *const SwapStartReqV26).cast::<u8>(),
+                core::mem::size_of::<SwapStartReqV26>(),
+            )
         };
+        let start_resp: SwapStartRespV26 =
+            self.call_raw_txn_held(false, abi.swap_start, "IOMFB::swap_start", start_bytes)?;
+        let (swap_id, start_ret) = (start_resp.swap_id.get(), start_resp.ret.get());
         if start_ret != 0 {
             pr_warn!("IOMFB swap_start returned {:#x}\n", start_ret);
             return Err(EIO);
@@ -1105,101 +1213,20 @@ impl IomfbCore {
         };
         let disabled_mask = prev_surface_mask & !new_surface_mask;
 
-        let submit_ret = match &mut **txn {
-            SwapScratch::M4(req_box) => {
-                let req = &mut **req_box;
-                // SAFETY: all fields in `m4::wire::SwapSubmitReq` are zero-safe wire primitives.
-                unsafe { core::ptr::write_bytes(req as *mut m4::wire::SwapSubmitReq, 0, 1) };
-                populate_swap_common(
-                    SwapCommonFields {
-                        surf: &mut req.surf,
-                        surf_iova: &mut req.surf_iova,
-                        surf_null: &mut req.surf_null,
-                        surf2_null: &mut req.surf2_null,
-                        unk_u32_ptr_null: &mut req.unk_u32_ptr_null,
-                        unk_u32_out_null: &mut req.unk_u32_out_null,
-                        clear: &mut req.clear,
-                        swap_id: &mut req.swap.swap_id,
-                        has_completion: &mut req.swap.has_completion,
-                        bg_color: &mut req.swap.bg_color,
-                        surf_ids: &mut req.swap.surf_ids,
-                        src_rect: &mut req.swap.src_rect,
-                        dst_rect: &mut req.swap.dst_rect,
-                        ts1: &mut req.swap.ts1,
-                        ts2: &mut req.swap.ts2,
-                        ts3: &mut req.swap.ts3,
-                        swap_enabled: &mut req.swap.swap_enabled,
-                        swap_completed: &mut req.swap.swap_completed,
-                        presents_surface: &mut req.swap.presents_surface,
-                    },
-                    sub,
-                    swap_id,
-                    disabled_mask,
-                    first_swap,
-                    use_timestamps,
-                );
-                if let Some(nits) = sub.brightness_nits {
-                    if self.cfg.backlight_model == BacklightModel::Binary64Nits {
-                        req.swap.set_brightness(nits);
-                    }
-                }
-                let submit_ticks = self.ops.cntvct_ticks();
-                let ret = self.call_txn_held::<m4::methods::SwapSubmit>(false, req)?
-                    .ret
-                    .get();
-                let ack_ticks = self.ops.cntvct_ticks();
-                (ret, submit_ticks, ack_ticks)
-            }
-            SwapScratch::M5(req_box) => {
-                let req = &mut **req_box;
-                // SAFETY: all fields in `m5::wire::SwapSubmitReq` are zero-safe wire primitives.
-                unsafe { core::ptr::write_bytes(req as *mut m5::wire::SwapSubmitReq, 0, 1) };
-                populate_swap_common(
-                    SwapCommonFields {
-                        surf: &mut req.surf,
-                        surf_iova: &mut req.surf_iova,
-                        surf_null: &mut req.surf_null,
-                        surf2_null: &mut req.surf2_null,
-                        unk_u32_ptr_null: &mut req.unk_u32_ptr_null,
-                        unk_u32_out_null: &mut req.unk_u32_out_null,
-                        clear: &mut req.clear,
-                        swap_id: &mut req.swap.swap_id,
-                        has_completion: &mut req.swap.has_completion,
-                        bg_color: &mut req.swap.bg_color,
-                        surf_ids: &mut req.swap.surf_ids,
-                        src_rect: &mut req.swap.src_rect,
-                        dst_rect: &mut req.swap.dst_rect,
-                        ts1: &mut req.swap.ts1,
-                        ts2: &mut req.swap.ts2,
-                        ts3: &mut req.swap.ts3,
-                        swap_enabled: &mut req.swap.swap_enabled,
-                        swap_completed: &mut req.swap.swap_completed,
-                        presents_surface: &mut req.swap.presents_surface,
-                    },
-                    sub,
-                    swap_id,
-                    disabled_mask,
-                    first_swap,
-                    use_timestamps,
-                );
-                if let Some(nits) = sub.brightness_nits {
-                    match self.cfg.backlight_model {
-                        BacklightModel::LinearNitsWithPlanes | BacklightModel::OledPanel => {
-                            req.swap
-                                .set_brightness(nits, sub.max_nits, first_swap, limit_changed);
-                        }
-                        _ => {}
-                    }
-                }
-                let submit_ticks = self.ops.cntvct_ticks();
-                let ret = self.call_txn_held::<m5::methods::SwapSubmit>(false, req)?
-                    .ret
-                    .get();
-                let ack_ticks = self.ops.cntvct_ticks();
-                (ret, submit_ticks, ack_ticks)
-            }
-        };
-        let (submit_ret, submit_ticks, ack_ticks) = submit_ret;
+        let wire_bytes = txn.populate_and_bytes(
+            sub,
+            self.cfg.backlight_model,
+            swap_id,
+            disabled_mask,
+            first_swap,
+            use_timestamps,
+            limit_changed,
+        );
+        let submit_ticks = self.ops.cntvct_ticks();
+        let submit_resp: SwapSubmitRespV26 =
+            self.call_raw_txn_held(false, abi.swap_submit, "IOMFB::swap_submit", wire_bytes)?;
+        let ack_ticks = self.ops.cntvct_ticks();
+        let submit_ret = submit_resp.ret.get();
         if submit_ret != 0 {
             pr_warn!("IOMFB swap_submit id={} returned {:#x}\n", swap_id, submit_ret);
             return Err(EIO);
@@ -1224,26 +1251,31 @@ impl IomfbCore {
         if self.state.lock().power_state == 0 {
             return;
         }
+        let keep_link = self.cfg.blank_policy == BlankPolicy::KeepLinkZeroNits;
         let _ = self.submit_swap_locked(
             &mut txn,
             &SwapSubmission {
                 clear: true,
-                brightness_nits: if self.cfg.keep_link_on_blank {
-                    Some(0)
-                } else {
-                    None
-                },
+                brightness_nits: if keep_link { Some(0) } else { None },
                 ..Default::default()
             },
         );
-        if self.cfg.keep_link_on_blank {
+        if keep_link {
             return;
         }
-        if self.cfg.iomfb_abi == IomfbAbi::V26_6M4 {
-            let req = AbortSwapsReqV26::default();
-            let _ = self.call::<m4::methods::AbortSwaps>(&txn, false, &req);
+        if self.cfg.abort_swaps_on_blank {
+            if let Some(tag) = self.cfg.iomfb_abi.table().abort_swaps {
+                let req = AbortSwapsReqV26::default();
+                let _ = self.call_typed::<AbortSwapsReqV26, Le32>(
+                    &txn,
+                    false,
+                    tag,
+                    "IOMFB::abort_swaps_dcp",
+                    &req,
+                );
+            }
         }
-        let _ = self.set_power_state_locked(&txn, false, PowerTransition::DisplayOff);
+        let _ = self.set_power_state_locked(&txn, false);
     }
 
     /// Returns a cloned snapshot of firmware-advertised timing modes.
@@ -1563,27 +1595,24 @@ fn cb_allocate_buffer(
     let dva = buf.dva();
     let id = host.st.mem.insert(buf)?;
 
-    match host.cfg.iomfb_abi {
-        IomfbAbi::V27_3M5 => {
-            let resp = m5::wire::AllocateBufferResp {
-                dva: Le64::new(dva),
-                dva_size: Le64::new(logical_size),
-                mem_desc_id: Le32::new(id.0),
-            };
-            if raw_out.len() >= core::mem::size_of_val(&resp) {
-                resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;
-            }
+    if host.cfg.iomfb_abi.table().compact_alloc_resp {
+        let resp = m5::wire::AllocateBufferResp {
+            dva: Le64::new(dva),
+            dva_size: Le64::new(logical_size),
+            mem_desc_id: Le32::new(id.0),
+        };
+        if raw_out.len() >= core::mem::size_of_val(&resp) {
+            resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;
         }
-        IomfbAbi::V26_6M4 => {
-            let resp = AllocateBufferResp {
-                dva: Le64::new(dva),
-                paddr: Le64::new(0),
-                dva_size: Le64::new(logical_size),
-                mem_desc_id: Le32::new(id.0),
-            };
-            if raw_out.len() >= core::mem::size_of_val(&resp) {
-                resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;
-            }
+    } else {
+        let resp = AllocateBufferResp {
+            dva: Le64::new(dva),
+            paddr: Le64::new(0),
+            dva_size: Le64::new(logical_size),
+            mem_desc_id: Le32::new(id.0),
+        };
+        if raw_out.len() >= core::mem::size_of_val(&resp) {
+            resp.write_to_slice(&mut raw_out[..core::mem::size_of_val(&resp)])?;
         }
     }
     Ok(CallbackAction::AckNow)

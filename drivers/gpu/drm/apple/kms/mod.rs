@@ -15,6 +15,7 @@ use core::ffi::c_int;
 
 use kernel::prelude::*;
 
+use crate::config::BlankPolicy;
 use crate::coordinator;
 use crate::engine::iomfb::SwapSubmission;
 use crate::hw::wire_common::SWAP_SURFACES;
@@ -418,7 +419,7 @@ extern "C" fn appledrm_rs_crtc_disable(crtc_idx: u32, port_id: u32) {
         if let Some(eng) = coordinator::engine_for_port(pid) {
             eng.disable_output();
             if let Some(port) = coordinator::get_port(pid) {
-                if port.has_fixed_sink() && eng.cfg.park_on_blank {
+                if port.has_fixed_sink() && eng.cfg.blank_policy == BlankPolicy::PowerOffAndPark {
                     if let Err(e) = eng.park() {
                         pr_warn!(
                             "appledrm: crtc {} port {} park failed: {:?}\n",

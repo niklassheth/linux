@@ -20,8 +20,6 @@ use core::mem::{offset_of, size_of};
 
 use crate::common::modes::nits_to_binary64;
 use crate::hw::wire_common::*;
-use crate::iface::PowerTransition;
-use crate::iomfb_method;
 use crate::wire::{Le32, Le64, WireWrite};
 
 /// Private untrusted wire layouts for M4 26.6.2 firmware.
@@ -119,39 +117,6 @@ pub(crate) mod wire {
             self.bl_flags[1] = 1;
             self.bl_nits = Le64::new(nits_to_binary64(nits));
         }
-    }
-}
-
-/// Human-readable catalog of outbound M4 26.6.2 IOMFB C++ RPC methods.
-pub(crate) mod methods {
-    use super::*;
-
-    iomfb_method!(pub(crate) struct LateInitSignal, tag = b"A000", name = "IOMFB::late_init_signal", req = BoolArgV26 [4], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SetupVideoLimits, tag = b"A029", name = "IOMFB::setup_video_limits", req = (), resp = ());
-    iomfb_method!(pub(crate) struct UpdateNotifyClients, tag = b"A035", name = "IOMFB::update_notify_clients", req = [u8; 108] [108], resp = ());
-    iomfb_method!(pub(crate) struct SetCreateDfb, tag = b"A385", name = "IOMFB::set_create_dfb", req = (), resp = ());
-    iomfb_method!(pub(crate) struct StartSignal, tag = b"A401", name = "IOMFB::start_signal", req = (), resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SwapStart, tag = b"A406", name = "IOMFB::swap_start", req = SwapStartReqV26 [0x10], resp = SwapStartRespV26 [0x8]);
-    iomfb_method!(pub(crate) struct SwapSubmit, tag = b"A407", name = "IOMFB::swap_submit", req = wire::SwapSubmitReq [0x1bd8], resp = SwapSubmitRespV26 [0xc]);
-    iomfb_method!(pub(crate) struct SetDisplayDevice, tag = b"A411", name = "IOMFB::set_display_device", req = Le32 [4], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SetDigitalOutMode, tag = b"A413", name = "IOMFB::set_digital_out_mode", req = SetDigitalOutModeReq [8], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SetMatrix, tag = b"A423", name = "IOMFB::set_matrix", req = SetMatrixReq [0x50], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct CreateDefaultFb, tag = b"A446", name = "IOMFB::create_default_fb", req = (), resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct FirstClientOpen, tag = b"A457", name = "IOMFB::first_client_open", req = (), resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SetDisplayRefreshProperties, tag = b"A465", name = "IOMFB::set_display_refresh_properties", req = (), resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct FlushSupportsPower, tag = b"A468", name = "IOMFB::flush_supports_power", req = BoolArgV26 [4], resp = ());
-    iomfb_method!(pub(crate) struct AbortSwaps, tag = b"A469", name = "IOMFB::abort_swaps_dcp", req = AbortSwapsReqV26 [8], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SetPowerState, tag = b"A473", name = "IOMFB::set_power_state", req = SetPowerStateReqV26 [0x10], resp = SetPowerStateResp [8]);
-    iomfb_method!(pub(crate) struct RetainedDcpPower, tag = b"A500", name = "IOMFB::retained_dcp_power", req = [u8; 4] [4], resp = ());
-}
-
-/// Builds an M4 26.6 `set_power_state` wire request matching `dcp_power_state_req()`.
-pub(crate) fn build_power_state_req(state: u64, _transition: PowerTransition) -> SetPowerStateReqV26 {
-    SetPowerStateReqV26 {
-        state: Le64::new(state),
-        flags: [0; 4],
-        result_is_null: 0,
-        padding: [0xaa, 0xaa, 0xaa],
     }
 }
 

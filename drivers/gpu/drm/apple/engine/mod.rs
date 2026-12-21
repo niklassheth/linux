@@ -42,7 +42,7 @@ use crate::engine::iomfb::{IomfbCore, SwapSubmission};
 use crate::engine::lifecycle::{
     EnginePower, EngineState, EngineUsability, FailKind, MAX_RECOVERY_ATTEMPTS,
 };
-use crate::iface::{ModeSelection, PowerTransition};
+use crate::iface::ModeSelection;
 use crate::shim::{self, PmHandles};
 use crate::transport::{
     afk::{AfkEndpoint, AfkRingBuffer},
@@ -1140,7 +1140,7 @@ impl DcpEngine {
     /// Programs display mode & enables display power on this engine.
     pub(crate) fn enable_output(&self, sel: ModeSelection) -> Result<()> {
         self.wake_and_boot()?;
-        self.iomfb.set_power_state(true, PowerTransition::None)?;
+        self.iomfb.set_power_state(true)?;
         // A mode can only be set on a sink the firmware has announced.
         if !self.iomfb.wait_sink(SINK_ANNOUNCE_TIMEOUT_MS) {
             return Err(ENOLINK);

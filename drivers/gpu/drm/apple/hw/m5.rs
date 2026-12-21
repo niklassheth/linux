@@ -19,9 +19,7 @@ use core::mem::{offset_of, size_of};
 
 use crate::common::modes::{nits_to_binary64, BINARY64_ONE};
 use crate::hw::wire_common::*;
-use crate::iface::PowerTransition;
-use crate::iomfb_method;
-use crate::wire::{Le32, Le64, WireRead, WireWrite};
+use crate::wire::{Le32, Le64, WireWrite};
 
 /// Private untrusted wire layouts for M5 (`t8142` / `t6050`) 27.3.0 firmware.
 pub(crate) mod wire {
@@ -171,57 +169,5 @@ pub(crate) mod wire {
                 self.bl_flags = [0; 6];
             }
         }
-    }
-
-    /// Zero-padded boolean argument for M5 27.3.
-    #[derive(Copy, Clone, Default)]
-    #[repr(C)]
-    pub(crate) struct BoolArgM5 {
-        pub(crate) value: u8,
-        pub(crate) padding: [u8; 3],
-    }
-    const _: () = assert!(size_of::<BoolArgM5>() == 4);
-    unsafe impl WireWrite for BoolArgM5 {}
-    unsafe impl WireRead for BoolArgM5 {}
-
-    impl BoolArgM5 {
-        #[inline]
-        pub(crate) const fn new(val: bool) -> Self {
-            Self {
-                value: if val { 1 } else { 0 },
-                padding: [0; 3],
-            }
-        }
-    }
-}
-
-/// Human-readable catalog of outbound M5 (`t8142`) 27.3 IOMFB C++ RPC methods.
-pub(crate) mod methods {
-    use super::*;
-
-    iomfb_method!(pub(crate) struct LateInitSignal, tag = b"A000", name = "IOMFB::late_init_signal", req = wire::BoolArgM5 [4], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SetupVideoLimits, tag = b"A027", name = "IOMFB::setup_video_limits", req = (), resp = ());
-    iomfb_method!(pub(crate) struct UpdateNotifyClients, tag = b"A033", name = "IOMFB::update_notify_clients", req = [u8; 108] [108], resp = ());
-    iomfb_method!(pub(crate) struct SetCreateDfb, tag = b"A390", name = "IOMFB::set_create_dfb", req = (), resp = ());
-    iomfb_method!(pub(crate) struct StartSignal, tag = b"A400", name = "IOMFB::start_signal", req = (), resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct FirstClientOpen, tag = b"A451", name = "IOMFB::first_client_open", req = (), resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SwapStart, tag = b"A456", name = "IOMFB::swap_start", req = SwapStartReqV26 [0x10], resp = SwapStartRespV26 [0x8]);
-    iomfb_method!(pub(crate) struct SwapSubmit, tag = b"A457", name = "IOMFB::swap_submit", req = wire::SwapSubmitReq [0x1e80], resp = SwapSubmitRespV26 [0xc]);
-    iomfb_method!(pub(crate) struct SetDigitalOutMode, tag = b"A463", name = "IOMFB::set_digital_out_mode", req = SetDigitalOutModeReq [8], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SetMatrix, tag = b"A473", name = "IOMFB::set_matrix", req = SetMatrixReq [0x50], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct CreateDefaultFb, tag = b"A504", name = "IOMFB::create_default_fb", req = (), resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SetDisplayRefreshProperties, tag = b"A526", name = "IOMFB::set_display_refresh_properties", req = (), resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct FlushSupportsPower, tag = b"A529", name = "IOMFB::flush_supports_power", req = wire::BoolArgM5 [4], resp = ());
-    iomfb_method!(pub(crate) struct SetPowerState, tag = b"A535", name = "IOMFB::set_power_state", req = SetPowerStateReqV26 [0x10], resp = SetPowerStateResp [8]);
-    iomfb_method!(pub(crate) struct RetainedDcpPower, tag = b"A550", name = "IOMFB::retained_dcp_power", req = [u8; 4] [4], resp = ());
-}
-
-/// Builds an M5 27.3 zero-padded `set_power_state` request.
-pub(crate) fn build_power_state_req(state: u64, _transition: PowerTransition) -> SetPowerStateReqV26 {
-    SetPowerStateReqV26 {
-        state: Le64::new(state),
-        flags: [0; 4],
-        result_is_null: 0,
-        padding: [0; 3],
     }
 }

@@ -473,13 +473,15 @@ pub(crate) fn validate_rx_packet(
     })
 }
 
-/// Serializes an outbound typed [`IomfbMethod`] packet into `shmem` and returns
-/// `(ctx, offset, total_len, CallFrame)` ready to ring the RTKit doorbell.
-pub(crate) fn prepare_tx_packet<M: IomfbMethod>(
+/// Serializes an outbound raw-bytes IOMFB RPC packet into `shmem` and returns
+/// `(ctx, offset, total_len, depth)` ready to ring the RTKit doorbell.
+pub(crate) fn prepare_tx_raw(
     shmem: &mut [u8],
     channels: &mut [ChannelStack; 6],
     oob: bool,
-    req: &M::Req,
+    tag: &[u8; 4],
+    in_bytes: &[u8],
+    out_len: usize,
 ) -> Result<(ContextId, u16, u32, u8)> {
     if shmem.len() < SHMEM_SIZE {
         return Err(EINVAL);
@@ -501,8 +503,7 @@ pub(crate) fn prepare_tx_packet<M: IomfbMethod>(
     let tx_base = ctx.tx_offset().ok_or(EINVAL)?;
     let ch = &mut channels[ctx.idx()];
     let offset = ch.next_packet_offset();
-    let in_len = size_of::<M::Req>();
-    let out_len = size_of::<M::Resp>();
+    let in_len = in_bytes.len();
     let data_len = size_of::<PacketHeader>()
         .checked_add(in_len)
         .and_then(|v| v.checked_add(out_len))
@@ -515,7 +516,7 @@ pub(crate) fn prepare_tx_packet<M: IomfbMethod>(
 
     let pkt_start = tx_base + (offset as usize);
     let hdr = PacketHeader {
-        tag: reverse_tag(M::TAG),
+        tag: reverse_tag(*tag),
         in_len: Le32::new(in_len as u32),
         out_len: Le32::new(out_len as u32),
     };
@@ -524,20 +525,47 @@ pub(crate) fn prepare_tx_packet<M: IomfbMethod>(
     let in_start = pkt_start + size_of::<PacketHeader>();
     let out_start = in_start + in_len;
     if in_len > 0 {
-        req.write_to_slice(&mut shmem[in_start..out_start])?;
+        shmem[in_start..out_start].copy_from_slice(in_bytes);
     }
     if out_len > 0 {
         shmem[out_start..out_start + out_len].fill(0);
     }
 
     let frame = CallFrame {
-        tag: M::TAG,
+        tag: *tag,
         end_offset: end_offset as u16,
         output_shmem_offset: out_start,
         expected_out_len: out_len,
     };
     let depth = ch.push(frame)?;
     Ok((ctx, offset, data_len as u32, depth))
+}
+
+/// Serializes an outbound typed IOMFB packet with an explicit method tag into
+/// `shmem` and returns `(ctx, offset, total_len, depth)`.
+pub(crate) fn prepare_tx_typed<Req: WireWrite, Resp: WireRead>(
+    shmem: &mut [u8],
+    channels: &mut [ChannelStack; 6],
+    oob: bool,
+    tag: &[u8; 4],
+    req: &Req,
+) -> Result<(ContextId, u16, u32, u8)> {
+    let in_len = size_of::<Req>();
+    // SAFETY: `Req: WireWrite` guarantees all bytes are initialized wire data.
+    let in_bytes = unsafe { core::slice::from_raw_parts((req as *const Req).cast::<u8>(), in_len) };
+    prepare_tx_raw(shmem, channels, oob, tag, in_bytes, size_of::<Resp>())
+}
+
+/// Serializes an outbound typed [`IomfbMethod`] packet into `shmem` and returns
+/// `(ctx, offset, total_len, CallFrame)` ready to ring the RTKit doorbell.
+#[allow(dead_code)]
+pub(crate) fn prepare_tx_packet<M: IomfbMethod>(
+    shmem: &mut [u8],
+    channels: &mut [ChannelStack; 6],
+    oob: bool,
+    req: &M::Req,
+) -> Result<(ContextId, u16, u32, u8)> {
+    prepare_tx_typed::<M::Req, M::Resp>(shmem, channels, oob, &M::TAG, req)
 }
 
 /// Looks up a callback tag in a chip's registered dispatch table.

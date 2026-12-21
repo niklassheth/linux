@@ -15,15 +15,6 @@ pub(crate) enum ConnectorType {
     Edp = 14,
 }
 
-/// Display power transition kind passed to firmware `set_power_state`.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub(crate) enum PowerTransition {
-    /// Normal active/idle transition.
-    None,
-    /// Display-off transition while engine stays alive.
-    DisplayOff,
-}
-
 /// Firmware `IOMFBDisplayRefresh` timing limits in 24 MHz native ticks.
 #[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
 pub(crate) struct RefreshIntervals {

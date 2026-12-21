@@ -29,6 +29,43 @@ pub(crate) enum BacklightModel {
     OledPanel,
 }
 
+/// Policy applied when a CRTC blanks (DPMS off / disable).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum BlankPolicy {
+    /// Clear surfaces, power down the display pipe via `SetPowerState(0)`,
+    /// and (for fixed-sink panels) park the coprocessor and drop its PHY.
+    PowerOffAndPark,
+    /// Keep the live panel link up without calling `SetPowerState(0)`
+    /// (used where link re-bringup after `SetPowerState(0)` requires
+    /// exclave/calibration state); blank by clearing surfaces and driving
+    /// brightness to 0 nits.
+    KeepLinkZeroNits,
+}
+
+/// Display power-on RPC behavior.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) struct PowerOnPolicy {
+    /// Send `SetPowerState(1)` on the OOBCMD channel (`ctx=6`).
+    pub(crate) use_oob_channel: bool,
+    /// Firmware restores the active mode internally on `SetPowerState(1)`, so
+    /// skip redundant `SetDigitalOutMode` when the requested mode is unchanged.
+    pub(crate) firmware_restores_mode: bool,
+}
+
+impl PowerOnPolicy {
+    /// Standard in-band `SetPowerState(1)` followed by explicit `SetDigitalOutMode`.
+    pub(crate) const STANDARD: Self = Self {
+        use_oob_channel: false,
+        firmware_restores_mode: false,
+    };
+
+    /// Out-of-band `SetPowerState(1)` where firmware restores the active mode.
+    pub(crate) const OOB_RESTORE_MODE: Self = Self {
+        use_oob_channel: true,
+        firmware_restores_mode: true,
+    };
+}
+
 /// Hardware plane & scanout capabilities exposed by the display pipe.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) struct PlaneCaps {
@@ -103,17 +140,14 @@ pub(crate) struct ChipConfig {
     pub(crate) supports_ctm: bool,
     /// Startup opens `FirstClientOpen` before `StartSignal` (M5 27.3.0).
     pub(crate) first_client_before_start: bool,
-    /// Power-on `SetPowerState(1)` uses the OOBCMD channel (`ctx=6`).
-    pub(crate) power_on_oob: bool,
-    /// Park the coprocessor and drop its panel PHY on CRTC blanking.
-    pub(crate) park_on_blank: bool,
-    /// Firmware restores the active mode internally on `SetPowerState(1)`, so
-    /// skip redundant `SetDigitalOutMode` when the requested mode is unchanged.
-    pub(crate) restore_mode_on_power_on: bool,
-    /// Blank by clearing planes and setting 0 nits without tearing down the
-    /// live panel link via `SetPowerState(0)` (used where firmware link
-    /// re-bringup after `SetPowerState(0)` requires exclave/calibration state).
-    pub(crate) keep_link_on_blank: bool,
+    /// Quiesce the display device (`SetDisplayDevice(1)`) before retained sleep.
+    pub(crate) quiesce_device_before_retained_sleep: bool,
+    /// Issue `AbortSwaps` before `SetPowerState(0)` on CRTC blanking.
+    pub(crate) abort_swaps_on_blank: bool,
+    /// Policy applied when a CRTC blanks (DPMS off / disable).
+    pub(crate) blank_policy: BlankPolicy,
+    /// Display power-on RPC behavior.
+    pub(crate) power_on_policy: PowerOnPolicy,
     /// Order in which unrouted engines are retired after boot: lower ranks
     /// first, engine index within a rank. The primary engine goes last.
     pub(crate) boot_retire_rank: u8,
@@ -134,10 +168,10 @@ impl ChipConfig {
         plane_caps: PlaneCaps::M4_FULL,
         supports_ctm: true,
         first_client_before_start: false,
-        power_on_oob: false,
-        park_on_blank: true,
-        restore_mode_on_power_on: false,
-        keep_link_on_blank: false,
+        quiesce_device_before_retained_sleep: true,
+        abort_swaps_on_blank: true,
+        blank_policy: BlankPolicy::PowerOffAndPark,
+        power_on_policy: PowerOnPolicy::STANDARD,
         boot_retire_rank: 0,
     };
 
@@ -162,10 +196,10 @@ impl ChipConfig {
         plane_caps: PlaneCaps::M4_FULL,
         supports_ctm: true,
         first_client_before_start: false,
-        power_on_oob: false,
-        park_on_blank: true,
-        restore_mode_on_power_on: false,
-        keep_link_on_blank: false,
+        quiesce_device_before_retained_sleep: true,
+        abort_swaps_on_blank: true,
+        blank_policy: BlankPolicy::PowerOffAndPark,
+        power_on_policy: PowerOnPolicy::STANDARD,
         boot_retire_rank: 0,
     };
 
@@ -208,10 +242,10 @@ impl ChipConfig {
         plane_caps: PlaneCaps::M5_FULL,
         supports_ctm: true,
         first_client_before_start: true,
-        power_on_oob: false,
-        park_on_blank: true,
-        restore_mode_on_power_on: false,
-        keep_link_on_blank: false,
+        quiesce_device_before_retained_sleep: false,
+        abort_swaps_on_blank: false,
+        blank_policy: BlankPolicy::PowerOffAndPark,
+        power_on_policy: PowerOnPolicy::STANDARD,
         boot_retire_rank: 0,
     };
 
@@ -239,10 +273,8 @@ impl ChipConfig {
         num_dptx_ports: 0,
         backlight_model: BacklightModel::OledPanel,
         audio_cmds: None,
-        power_on_oob: true,
-        park_on_blank: false,
-        restore_mode_on_power_on: true,
-        keep_link_on_blank: true,
+        blank_policy: BlankPolicy::KeepLinkZeroNits,
+        power_on_policy: PowerOnPolicy::OOB_RESTORE_MODE,
         ..Self::T8142_EXT
     };
 }

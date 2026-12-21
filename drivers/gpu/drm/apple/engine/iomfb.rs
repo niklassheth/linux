@@ -1207,6 +1207,75 @@ impl IomfbCore {
         }
     }
 
+    /// Synchronous raw-bytes RPC helper copying the response directly into a
+    /// caller-supplied buffer (avoids placing large replies such as `A492`'s
+    /// `0x1004`-byte output on the kernel stack).
+    fn call_raw_into(
+        &self,
+        _txn: &TxnGuard<'_>,
+        oob: bool,
+        tag: &[u8; 4],
+        name: &'static str,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+    ) -> Result<usize> {
+        let resp_len = out_buf.len();
+        if resp_len > MAX_RESP_LEN {
+            return Err(EMSGSIZE);
+        }
+        let mut st = self.state.lock();
+        if st.shmem_cpu.is_null() || st.offline {
+            return Err(ENODEV);
+        }
+        if self.crashed.load(Ordering::Acquire) {
+            return Err(EIO);
+        }
+        let shmem_ptr = st.shmem_cpu;
+
+        let (ctx, offset, len, _depth) = {
+            // SAFETY: `shmem_ptr` is exclusively accessed under `self.state`.
+            let shmem = unsafe { shmem_as_mut_slice(shmem_ptr) };
+            prepare_tx_raw(shmem, &mut st.channels, oob, tag, in_bytes, resp_len)?
+        };
+        let cidx = ctx.idx();
+        let expected_seq = st.ack_seq[cidx].wrapping_add(1);
+        drop(st);
+
+        if let Err(e) = self
+            .ops
+            .rtkit_send(IOMFB_ENDPOINT, IomfbRtkitMsg::encode_msg(ctx, len, offset))
+        {
+            let _ = self.state.lock().channels[cidx].pop();
+            return Err(e);
+        }
+
+        let mut remaining = msecs_to_jiffies(RPC_TIMEOUT_MS);
+        let mut st = self.state.lock();
+        while st.ack_seq[cidx] != expected_seq {
+            if self.crashed.load(Ordering::Acquire) || st.shmem_cpu.is_null() {
+                return Err(ENODEV);
+            }
+            if remaining == 0 {
+                st.offline = true;
+                self.crashed.store(true, Ordering::Release);
+                drop(st);
+                pr_err!(
+                    "appledrm: engine {} IOMFB call {} was not answered; escalating to engine failure\n",
+                    self.ops.engine_id().0,
+                    name
+                );
+                self.ops.on_rpc_timeout();
+                return Err(ETIMEDOUT);
+            }
+            remaining = self.ack_wq.wait_timeout(&mut st, remaining);
+        }
+        if st.last_ack_buf[cidx].len() < resp_len {
+            return Err(EPROTO);
+        }
+        out_buf.copy_from_slice(&st.last_ack_buf[cidx][..resp_len]);
+        Ok(resp_len)
+    }
+
     /// Runs the standard IOMFB startup RPC sequence after `Initialized`.
     ///
     /// Inside `StartSignal`, firmware calls back `D121`/`D120` (`boot_1`), which
@@ -1527,6 +1596,447 @@ impl IomfbCore {
             out.push(*c, GFP_KERNEL)?;
         }
         Ok(out)
+    }
+
+    // =====================================================================
+    // Data-driven BICS IOMFB RPCs (`A491`, `A492`, `A494`, `A495`, `A497`,
+    // `A498`, `A500`) — active only when `ChipConfig::has_bics` & ABI table
+    // provide BICS tags.
+    // =====================================================================
+
+    fn bics_tags(&self) -> Result<crate::hw::BicsRpcTags> {
+        if !self.cfg.has_bics {
+            return Err(EOPNOTSUPP);
+        }
+        self.cfg.iomfb_abi.table().bics.ok_or(EOPNOTSUPP)
+    }
+
+    /// Sets an optional fallback coverglass serial for `D400("DORPcoverglass-serial-number")`
+    /// when not supplied by device tree.
+    pub(crate) fn bics_set_coverglass_serial(&self, serial: &[u8]) -> Result<()> {
+        if serial.len() > 64 {
+            return Err(EINVAL);
+        }
+        let mut v = KVec::with_capacity(serial.len(), GFP_KERNEL)?;
+        v.extend_from_slice(serial, GFP_KERNEL)?;
+        self.state.lock().cb.coverglass_serial = v;
+        Ok(())
+    }
+
+    /// Executes `A500` (`set_parameter_dcp`, e.g. `0x1b` session lock or `0x05` `update_bic`).
+    pub(crate) fn bics_command(&self, cmd: u32, args: &[u64]) -> Result<u32> {
+        let tags = self.bics_tags()?;
+        if args.len() > 4 {
+            return Err(EINVAL);
+        }
+        let mut req = [0xaa_u8; 0x28];
+        req[0..4].copy_from_slice(&cmd.to_le_bytes());
+        for (i, &arg) in args.iter().enumerate() {
+            let off = 4 + i * 8;
+            req[off..off + 8].copy_from_slice(&arg.to_le_bytes());
+        }
+        req[0x24..0x28].copy_from_slice(&(args.len() as u32).to_le_bytes());
+
+        let txn = self.txn.lock();
+        let resp: Le32 =
+            self.call_typed(&txn, false, tags.set_parameter, "IOMFB::bics_command", &req)?;
+        Ok(resp.get())
+    }
+
+    /// Executes a single `A491` (`set_block`) or `A494` (`read_tbics`) `0x106c`-byte packet.
+    fn bics_xfer_block_pkt(
+        &self,
+        tag: &'static [u8; 4],
+        name: &'static str,
+        block_id: u32,
+        sub: u32,
+        params: &[u64],
+        inline_data: &[u8],
+        dma: Option<(u64, u32)>,
+    ) -> Result<u32> {
+        if params.len() > 8 || inline_data.len() > 0x1000 {
+            return Err(EINVAL);
+        }
+        let mut pkt = KVec::with_capacity(0x106c, GFP_KERNEL)?;
+        pkt.resize(0x106c, 0u8, GFP_KERNEL)?;
+
+        pkt[0x00..0x08].copy_from_slice(&1u64.to_le_bytes());
+        pkt[0x08..0x0c].copy_from_slice(&block_id.to_le_bytes());
+        pkt[0x0c..0x10].copy_from_slice(&sub.to_le_bytes());
+        for (i, &p) in params.iter().enumerate() {
+            let off = 0x10 + i * 8;
+            pkt[off..off + 8].copy_from_slice(&p.to_le_bytes());
+        }
+        pkt[0x50..0x54].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        if !inline_data.is_empty() {
+            pkt[0x54..0x54 + inline_data.len()].copy_from_slice(inline_data);
+        }
+        pkt[0x1054..0x105c].copy_from_slice(&(inline_data.len() as u64).to_le_bytes());
+        if let Some((dva, dma_size)) = dma {
+            pkt[0x105c..0x1060].copy_from_slice(&(dva as u32).to_le_bytes());
+            pkt[0x1060..0x1064].copy_from_slice(&((dva >> 32) as u32).to_le_bytes());
+            pkt[0x1064..0x1068].copy_from_slice(&dma_size.to_le_bytes());
+            pkt[0x1068..0x106c].copy_from_slice(&1u32.to_le_bytes());
+        }
+
+        let mut out = [0u8; 4];
+        let txn = self.txn.lock();
+        self.call_raw_into(&txn, false, tag, name, &pkt, &mut out)?;
+        Ok(u32::from_le_bytes(out))
+    }
+
+    /// Uploads a single `A491` block with optional inline data and optional DMA payload.
+    pub(crate) fn bics_upload_block(
+        &self,
+        block_id: u32,
+        sub: u32,
+        params: &[u64],
+        inline_data: &[u8],
+        dma_data: Option<&[u8]>,
+    ) -> Result<u32> {
+        let tags = self.bics_tags()?;
+        let _dma_buf: Option<DcpBuffer>;
+        let dma_desc = if let Some(bytes) = dma_data {
+            let mapped = (bytes.len() as u64)
+                .checked_next_multiple_of(IOMMU_PAGE_SIZE)
+                .ok_or(EINVAL)?;
+            if mapped == 0 || mapped > MAX_ALLOC_BUFFER_SIZE {
+                return Err(EINVAL);
+            }
+            let buf = DcpBuffer::alloc(self.ops.clone(), mapped)?;
+            // SAFETY: `buf.cpu_ptr()` is valid for `mapped >= bytes.len()` bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cpu_ptr(), bytes.len());
+            }
+            let dva = buf.dva();
+            _dma_buf = Some(buf);
+            Some((dva, bytes.len() as u32))
+        } else {
+            _dma_buf = None;
+            None
+        };
+        self.bics_xfer_block_pkt(
+            tags.set_block,
+            "IOMFB::bics_set_block",
+            block_id,
+            sub,
+            params,
+            inline_data,
+            dma_desc,
+        )
+    }
+
+    /// Uploads a TBICS block (`136` = `tbics_history`, `137` = `tbics_gain_map`)
+    /// via `A491` with `tbics_desc(dir=0)` and DMA tail.
+    pub(crate) fn bics_upload_tbics(&self, block_id: u32, data: &[u8]) -> Result<u32> {
+        let mut desc = [0u8; 0x14];
+        desc[0..4].copy_from_slice(&1u32.to_le_bytes());
+        desc[4] = 0; // dir = 0 (upload)
+        desc[5..8].fill(0xaa);
+        desc[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        self.bics_upload_block(block_id, 0, &[], &desc, Some(data))
+    }
+
+    /// Uploads one `0xfbc`-byte inline chunk of a chunked BICS stream (`A491`,
+    /// e.g. `history` blk `14` or `bic` blk `13`).
+    pub(crate) fn bics_upload_chunk(
+        &self,
+        block_id: u32,
+        sub: u32,
+        chunk_idx: u64,
+        scale_x: u64,
+        scale_y: u64,
+        total_nwords: u32,
+        chunk_data: &[u8],
+    ) -> Result<u32> {
+        if chunk_data.len() > 4000 {
+            return Err(EINVAL);
+        }
+        let mut inline = KVec::with_capacity(0xfbc, GFP_KERNEL)?;
+        inline.resize(0xfbc, 0u8, GFP_KERNEL)?;
+        inline[0x08..0x0c].copy_from_slice(&total_nwords.to_le_bytes());
+        inline[0x1c..0x1c + chunk_data.len()].copy_from_slice(chunk_data);
+        let params = [chunk_idx, scale_x, scale_y, 0];
+        self.bics_upload_block(block_id, sub, &params, &inline, None)
+    }
+
+    /// Reads a TBICS block (`136` = `tbics_history`, `137` = `tbics_gain_map`)
+    /// synchronously via `A494` (`dir=1`) + DMA tail.
+    pub(crate) fn bics_read_tbics(&self, block_id: u32, out: &mut [u8]) -> Result<u32> {
+        let tags = self.bics_tags()?;
+        let mapped = (out.len() as u64)
+            .checked_next_multiple_of(IOMMU_PAGE_SIZE)
+            .ok_or(EINVAL)?;
+        if mapped == 0 || mapped > MAX_ALLOC_BUFFER_SIZE {
+            return Err(EINVAL);
+        }
+        let buf = DcpBuffer::alloc(self.ops.clone(), mapped)?;
+        // SAFETY: zero newly allocated DMA buffer before firmware writes into it.
+        unsafe {
+            core::ptr::write_bytes(buf.cpu_ptr(), 0, buf.mapped_size() as usize);
+        }
+
+        let mut desc = [0u8; 0x14];
+        desc[0..4].copy_from_slice(&1u32.to_le_bytes());
+        desc[4] = 1; // dir = 1 (read-back)
+        desc[5..8].fill(0xaa);
+        desc[8..12].copy_from_slice(&(out.len() as u32).to_le_bytes());
+
+        let status = self.bics_xfer_block_pkt(
+            tags.read_tbics,
+            "IOMFB::bics_read_tbics",
+            block_id,
+            0,
+            &[],
+            &desc,
+            Some((buf.dva(), out.len() as u32)),
+        )?;
+        if status == 0 {
+            // SAFETY: `buf.cpu_ptr()` is valid for `mapped >= out.len()` bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(buf.cpu_ptr(), out.as_mut_ptr(), out.len());
+            }
+        }
+        Ok(status)
+    }
+
+    /// Queries exact byte size for a large-block async DMA read (`A498`).
+    pub(crate) fn bics_query_dma_size(&self, block_id: u32) -> Result<u64> {
+        let tags = self.bics_tags()?;
+        let mut req = [0u8; 0x10];
+        req[0..8].copy_from_slice(&1u64.to_le_bytes());
+        req[8..12].copy_from_slice(&block_id.to_le_bytes());
+        req[12..16].copy_from_slice(&[0, 0xaa, 0xaa, 0xaa]);
+        let txn = self.txn.lock();
+        let resp: Le64 =
+            self.call_typed(&txn, false, tags.query_dma_size, "IOMFB::bics_a498", &req)?;
+        Ok(resp.get())
+    }
+
+    fn bics_poll_dma_status(&self, tags: crate::hw::BicsRpcTags, block_id: u32) -> Result<u32> {
+        let mut req = [0u8; 0x0c];
+        req[0..8].copy_from_slice(&1u64.to_le_bytes());
+        req[8..12].copy_from_slice(&block_id.to_le_bytes());
+        let txn = self.txn.lock();
+        let resp: Le32 =
+            self.call_typed(&txn, false, tags.poll_dma_read, "IOMFB::bics_a497", &req)?;
+        Ok(resp.get())
+    }
+
+    /// Performs a full large-block async DMA read (`A498` -> `A497` -> allocate
+    /// DMA buffer -> `A495` -> poll `A497` + `D453`), returning the populated
+    /// [`DcpBuffer`] and exact byte length.
+    pub(crate) fn bics_read_dma(&self, block_id: u32) -> Result<(DcpBuffer, usize)> {
+        let tags = self.bics_tags()?;
+        let exact_size = self.bics_query_dma_size(block_id)?;
+        if exact_size == 0 || exact_size > MAX_ALLOC_BUFFER_SIZE {
+            return Err(EINVAL);
+        }
+        let mapped_size = exact_size
+            .checked_next_multiple_of(IOMMU_PAGE_SIZE)
+            .ok_or(EINVAL)?;
+
+        // Ensure DMA engine for this block is idle before starting.
+        for _ in 0..1500 {
+            let st = self.bics_poll_dma_status(tags, block_id)?;
+            if st == 0 {
+                break;
+            }
+            if st != 5 {
+                return Err(EIO);
+            }
+            fsleep(Delta::from_millis(20));
+        }
+
+        let buf = DcpBuffer::alloc(self.ops.clone(), mapped_size)?;
+        let dva = buf.dva();
+
+        let mut start_req = [0u8; 0x18];
+        start_req[0..8].copy_from_slice(&1u64.to_le_bytes());
+        start_req[8..12].copy_from_slice(&block_id.to_le_bytes());
+        start_req[12..20].copy_from_slice(&dva.to_le_bytes());
+        start_req[20..24].copy_from_slice(&(mapped_size as u32).to_le_bytes());
+
+        let start_status = {
+            let txn = self.txn.lock();
+            let resp: Le32 = self.call_typed(
+                &txn,
+                false,
+                tags.start_dma_read,
+                "IOMFB::bics_a495",
+                &start_req,
+            )?;
+            resp.get()
+        };
+        if start_status != 0 {
+            pr_warn!(
+                "appledrm: engine {} BICS A495(blk={}) failed: {:#x}\n",
+                self.ops.engine_id().0,
+                block_id,
+                start_status
+            );
+            return Err(EIO);
+        }
+
+        // Poll A497 until 0 (D453 arrives inline on the final A497 poll).
+        for _ in 0..1500 {
+            let st = self.bics_poll_dma_status(tags, block_id)?;
+            if st == 0 {
+                return Ok((buf, exact_size as usize));
+            }
+            if st != 5 {
+                pr_warn!(
+                    "appledrm: engine {} BICS A497(blk={}) error: {:#x}\n",
+                    self.ops.engine_id().0,
+                    block_id,
+                    st
+                );
+                return Err(EIO);
+            }
+            fsleep(Delta::from_millis(20));
+        }
+        Err(ETIMEDOUT)
+    }
+
+    /// Executes a single `A492` (`get_block`) RPC, returning `(status, copied_len)`.
+    pub(crate) fn bics_get_block(
+        &self,
+        block_id: u32,
+        sub: u32,
+        params: &[u64],
+        req_len: usize,
+        out: &mut [u8],
+    ) -> Result<(u32, usize)> {
+        let tags = self.bics_tags()?;
+        if params.len() > 8 || req_len > 0x1000 {
+            return Err(EINVAL);
+        }
+        let mut req = [0xaa_u8; 0x5c];
+        req[0x00..0x08].copy_from_slice(&1u64.to_le_bytes());
+        req[0x08..0x0c].copy_from_slice(&block_id.to_le_bytes());
+        req[0x0c..0x10].copy_from_slice(&sub.to_le_bytes());
+        for (i, &p) in params.iter().enumerate() {
+            let off = 0x10 + i * 8;
+            req[off..off + 8].copy_from_slice(&p.to_le_bytes());
+        }
+        req[0x50..0x54].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        req[0x54..0x5c].copy_from_slice(&(req_len as u64).to_le_bytes());
+
+        let mut reply = KVec::with_capacity(0x1004, GFP_KERNEL)?;
+        reply.resize(0x1004, 0u8, GFP_KERNEL)?;
+        {
+            let txn = self.txn.lock();
+            self.call_raw_into(&txn, false, tags.get_block, "IOMFB::bics_a492", &req, &mut reply)?;
+        }
+        let status = u32::from_le_bytes([reply[0x1000], reply[0x1001], reply[0x1002], reply[0x1003]]);
+        let copy_len = req_len.min(out.len());
+        if copy_len > 0 {
+            out[..copy_len].copy_from_slice(&reply[..copy_len]);
+        }
+        Ok((status, copy_len))
+    }
+
+    /// Runs the full `A492` `fetch_machine` state machine (e.g. `save_bic` on
+    /// `block_id=13`): retries while `status == 5` (busy), handles `pending == 1`
+    /// handoff + `xfer_id`, and reads all `idx = 0..ceil(nwords/1000)-1` chunks.
+    pub(crate) fn bics_fetch_machine(
+        &self,
+        block_id: u32,
+        sub: u32,
+        params: &[u64],
+        req_len: usize,
+    ) -> Result<(u32, KVec<u8>)> {
+        let req_len = if req_len == 0 { 0xfbc } else { req_len };
+        if req_len < 0x1c || req_len > 0x1000 {
+            return Err(EINVAL);
+        }
+        let mut p = [0u64; 5];
+        for i in 0..params.len().min(5) {
+            p[i] = params[i];
+        }
+        let idx_flags = p[0] & !0x00ff_ffffu64;
+
+        let mut chunk = KVec::with_capacity(req_len, GFP_KERNEL)?;
+        chunk.resize(req_len, 0u8, GFP_KERNEL)?;
+
+        // Phase 1: kickoff / busy-poll until pending == 1 or immediate data.
+        let mut xfer_id = p[3];
+        let mut initiated = false;
+        for _ in 0..60 {
+            let (st, _) = self.bics_get_block(block_id, sub, &p, req_len, &mut chunk)?;
+            if st == 5 {
+                fsleep(Delta::from_millis(1000));
+                continue;
+            }
+            if st != 0 {
+                return Ok((st, KVec::new()));
+            }
+            let pending = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            xfer_id = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+            if pending != 0 {
+                initiated = true;
+                fsleep(Delta::from_millis(1000));
+                break;
+            }
+            initiated = true;
+            break;
+        }
+        if !initiated {
+            return Err(ETIMEDOUT);
+        }
+
+        // Phase 2: chunked read idx = 0..total_chunks.
+        let mut out = KVec::new();
+        let mut total_bytes: usize = 0;
+        let mut total_chunks: u64 = 1;
+        let mut idx: u64 = 0;
+        let max_chunk_data = req_len - 0x1c;
+
+        while idx < total_chunks {
+            p[0] = idx_flags | idx;
+            p[3] = xfer_id;
+
+            let mut got_chunk = false;
+            for _ in 0..60 {
+                let (st, _) = self.bics_get_block(block_id, sub, &p, req_len, &mut chunk)?;
+                if st == 5 {
+                    fsleep(Delta::from_millis(1000));
+                    continue;
+                }
+                if st != 0 {
+                    return Ok((st, KVec::new()));
+                }
+                let pending = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if pending != 0 {
+                    fsleep(Delta::from_millis(1000));
+                    continue;
+                }
+                got_chunk = true;
+                break;
+            }
+            if !got_chunk {
+                return Err(ETIMEDOUT);
+            }
+
+            if idx == 0 {
+                let nwords = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]) as usize;
+                total_bytes = nwords.checked_mul(4).ok_or(EINVAL)?;
+                if total_bytes == 0 || total_bytes > 16 * 1024 * 1024 {
+                    return Err(EINVAL);
+                }
+                out.reserve(total_bytes, GFP_KERNEL)?;
+                total_chunks = ((total_bytes + max_chunk_data - 1) / max_chunk_data) as u64;
+            }
+
+            let rem = total_bytes.saturating_sub(out.len());
+            let take = rem.min(max_chunk_data);
+            if take > 0 {
+                out.extend_from_slice(&chunk[0x1c..0x1c + take], GFP_KERNEL)?;
+            }
+            idx += 1;
+        }
+
+        Ok((0, out))
     }
 }
 

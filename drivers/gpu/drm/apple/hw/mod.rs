@@ -15,6 +15,25 @@ use crate::config::IomfbAbi;
 use crate::hw::wire_common::SetPowerStateReqV26;
 use crate::wire::Le64;
 
+/// Data-driven IOMFB BICS RPC method tags (`A491`..`A500`).
+#[derive(Copy, Clone)]
+pub(crate) struct BicsRpcTags {
+    /// `A491`: upload calibration/BICS block (inline, TBICS DMA, or chunked).
+    pub(crate) set_block: &'static [u8; 4],
+    /// `A492`: query calibration/BICS block or run `fetch_machine`.
+    pub(crate) get_block: &'static [u8; 4],
+    /// `A494`: synchronous TBICS DMA read-back (`dir=1`).
+    pub(crate) read_tbics: &'static [u8; 4],
+    /// `A495`: start large-block async DCP -> AP DMA transfer.
+    pub(crate) start_dma_read: &'static [u8; 4],
+    /// `A497`: poll large-block async DMA status (`0` = idle/done, `5` = busy).
+    pub(crate) poll_dma_read: &'static [u8; 4],
+    /// `A498`: query exact byte size for large-block async DMA read-back.
+    pub(crate) query_dma_size: &'static [u8; 4],
+    /// `A500`: BICS control / task command (`0x1b` session lock, `0x05` update_bic).
+    pub(crate) set_parameter: &'static [u8; 4],
+}
+
 /// Data-driven IOMFB wire ABI method tag and framing table.
 ///
 /// Expresses wire-level differences between firmware generations as pure data
@@ -42,6 +61,8 @@ pub(crate) struct IomfbAbiTable {
     pub(crate) abort_swaps: Option<&'static [u8; 4]>,
     pub(crate) set_power_state: &'static [u8; 4],
     pub(crate) retained_dcp_power: &'static [u8; 4],
+    /// Optional BICS RPC method tags supported by this ABI.
+    pub(crate) bics: Option<BicsRpcTags>,
 }
 
 impl IomfbAbiTable {
@@ -66,6 +87,7 @@ impl IomfbAbiTable {
         abort_swaps: Some(b"A469"),
         set_power_state: b"A473",
         retained_dcp_power: b"A500",
+        bics: None,
     };
 
     /// M5 / M5 Pro (macOS 27.3.0) wire method table.
@@ -89,6 +111,15 @@ impl IomfbAbiTable {
         abort_swaps: None,
         set_power_state: b"A535",
         retained_dcp_power: b"A550",
+        bics: Some(BicsRpcTags {
+            set_block: b"A491",
+            get_block: b"A492",
+            read_tbics: b"A494",
+            start_dma_read: b"A495",
+            poll_dma_read: b"A497",
+            query_dma_size: b"A498",
+            set_parameter: b"A500",
+        }),
     };
 
     /// Encodes a 4-byte padded boolean argument using this ABI's padding byte.

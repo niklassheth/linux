@@ -155,6 +155,9 @@ pub(crate) struct ChipConfig {
     /// alongside 60 / 48 Hz) whose fractional `precise_sync_rate` is unsupported
     /// by the panel's APT/PTUC mode table.
     pub(crate) skip_fractional_refresh_modes: bool,
+    /// Panel supports OLED burn-in compensation / BICS (`A491`..`A500`) and
+    /// exposes `/dev/apple-dcp-bics`.
+    pub(crate) has_bics: bool,
     /// Order in which unrouted engines are retired after boot: lower ranks
     /// first, engine index within a rank. The primary engine goes last.
     pub(crate) boot_retire_rank: u8,
@@ -180,6 +183,7 @@ impl ChipConfig {
         blank_policy: BlankPolicy::PowerOffAndPark,
         power_on_policy: PowerOnPolicy::STANDARD,
         skip_fractional_refresh_modes: false,
+        has_bics: false,
         boot_retire_rank: 0,
     };
 
@@ -209,6 +213,7 @@ impl ChipConfig {
         blank_policy: BlankPolicy::PowerOffAndPark,
         power_on_policy: PowerOnPolicy::STANDARD,
         skip_fractional_refresh_modes: false,
+        has_bics: false,
         boot_retire_rank: 0,
     };
 
@@ -256,6 +261,7 @@ impl ChipConfig {
         blank_policy: BlankPolicy::PowerOffAndPark,
         power_on_policy: PowerOnPolicy::STANDARD,
         skip_fractional_refresh_modes: false,
+        has_bics: false,
         boot_retire_rank: 0,
     };
 
@@ -286,6 +292,7 @@ impl ChipConfig {
         blank_policy: BlankPolicy::PowerOffLink,
         power_on_policy: PowerOnPolicy::OOB_RESTORE_MODE,
         skip_fractional_refresh_modes: true,
+        has_bics: true,
         ..Self::T8142_EXT
     };
 }

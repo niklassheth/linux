@@ -113,6 +113,92 @@ pub(crate) type BlSetCallback = unsafe extern "C" fn(ctx: *mut c_void, nits: u32
 pub(crate) type BlGetCallback = unsafe extern "C" fn(ctx: *mut c_void) -> u32;
 pub(crate) type BlFlushCallback = unsafe extern "C" fn(ctx: *mut c_void);
 
+pub(crate) type BicsCopyCb =
+    unsafe extern "C" fn(user_ctx: *mut c_void, src: *const u8, len: usize) -> c_int;
+
+/// Mirror of `struct appledrm_bics_ops`.
+#[repr(C)]
+pub(crate) struct BicsOps {
+    pub(crate) cmd: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        cmd: u32,
+        argc: u32,
+        args: *const u64,
+        status_out: *mut u32,
+    ) -> c_int,
+    pub(crate) upload_inline: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        block_id: u32,
+        sub: u32,
+        pcnt: u32,
+        params: *const u64,
+        data: *const u8,
+        len: usize,
+        status_out: *mut u32,
+    ) -> c_int,
+    pub(crate) upload_tbics: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        block_id: u32,
+        data: *const u8,
+        len: usize,
+        status_out: *mut u32,
+    ) -> c_int,
+    pub(crate) upload_chunk: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        block_id: u32,
+        sub: u32,
+        chunk_idx: u64,
+        scale_x: u64,
+        scale_y: u64,
+        total_nwords: u32,
+        chunk_data: *const u8,
+        chunk_len: usize,
+        status_out: *mut u32,
+    ) -> c_int,
+    pub(crate) get_block: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        block_id: u32,
+        sub: u32,
+        pcnt: u32,
+        params: *const u64,
+        req_len: u32,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+        status_out: *mut u32,
+    ) -> c_int,
+    pub(crate) fetch_machine: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        block_id: u32,
+        sub: u32,
+        pcnt: u32,
+        params: *const u64,
+        req_len: u32,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+        status_out: *mut u32,
+    ) -> c_int,
+    pub(crate) query_dma_size:
+        unsafe extern "C" fn(ctx: *mut c_void, block_id: u32, size_out: *mut u64) -> c_int,
+    pub(crate) dma_read: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        block_id: u32,
+        copy_cb: BicsCopyCb,
+        user_ctx: *mut c_void,
+        len_out: *mut u64,
+    ) -> c_int,
+    pub(crate) read_tbics: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        block_id: u32,
+        out_buf: *mut u8,
+        len: usize,
+        status_out: *mut u32,
+    ) -> c_int,
+    pub(crate) set_serial:
+        unsafe extern "C" fn(ctx: *mut c_void, serial: *const u8, len: usize) -> c_int,
+}
+
 extern "C" {
     pub(crate) fn appledrm_subsys_dma_alloc(dev: *mut c_void, size: usize, dva_out: *mut u64) -> *mut u8;
     pub(crate) fn appledrm_subsys_dma_free(dev: *mut c_void, size: usize, cpu_ptr: *mut u8, dva: u64);
@@ -301,4 +387,7 @@ extern "C" {
     pub(crate) fn appledrm_audio_unregister();
     #[cfg(CONFIG_DRM_APPLE_AUDIO)]
     pub(crate) fn appledrm_audio_notify_plug(dcp_of_node: *const c_void, connected: bool);
+
+    pub(crate) fn appledrm_bics_register(ctx: *mut c_void, ops: *const BicsOps) -> *mut c_void;
+    pub(crate) fn appledrm_bics_unregister(bdev: *mut c_void);
 }

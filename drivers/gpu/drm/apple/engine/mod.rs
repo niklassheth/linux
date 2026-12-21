@@ -13,6 +13,7 @@
 //! ports; the Layer-3 [`DisplayFabric`] coordinator dynamically routes ports
 //! onto idle engines on hotplug and retires engines when disconnected.
 
+pub(crate) mod bics;
 pub(crate) mod iomfb;
 pub(crate) mod lifecycle;
 pub(crate) mod os_parser;
@@ -1337,6 +1338,7 @@ kernel::of_device_table!(
 
 /// Platform driver registering each probed DCP / DCPEXT coprocessor with [`DisplayFabric`].
 pub(crate) struct DcpEngineDriver {
+    bics: Option<bics::BicsDevice>,
     engine: Arc<DcpEngine>,
 }
 
@@ -1643,12 +1645,29 @@ impl platform::Driver for DcpEngineDriver {
             engine.shutdown();
             return Err(e);
         }
-        Ok(DcpEngineDriver { engine })
+        let bics = if cfg.has_bics {
+            match bics::BicsDevice::register(engine.iomfb.clone()) {
+                Ok(dev) => Some(dev),
+                Err(e) => {
+                    pr_warn!(
+                        "appledrm: engine {} failed to register /dev/apple-dcp-bics: {:?}\n",
+                        engine.id.0,
+                        e
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(DcpEngineDriver { bics, engine })
     }
 }
 
 impl Drop for DcpEngineDriver {
     fn drop(&mut self) {
+        // Deregister /dev/apple-dcp-bics before taking the engine down.
+        let _ = self.bics.take();
         // Out of the fabric first, so nothing routes to the engine any more;
         // then stop it before its devm resources (MMIO, PM domains) go away.
         coordinator::unregister_engine(self.engine.id);

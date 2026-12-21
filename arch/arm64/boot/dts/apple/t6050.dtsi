@@ -403,6 +403,13 @@
 			reg = <0x23 0x80600000 0x0 0x1e8000>;
 		};
 
+		pmgr_mini_gfx: power-management@2388300000 {
+			compatible = "apple,t6050-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x23 0x88300000 0x0 0x84000>;
+		};
+
 		aic: interrupt-controller@280400000 {
 			compatible = "apple,t6050-aic3", "apple,t8122-aic3";
 			#interrupt-cells = <3>;

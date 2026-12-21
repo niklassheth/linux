@@ -452,46 +452,6 @@
 	};
 };
 
-&pmp_report_soc_ni0 {
-	apple,always-on;
-};
-
-&pmp_report_soc_ni1 {
-	apple,always-on;
-};
-
-&pmp_report_soc_ni2 {
-	apple,always-on;
-};
-
-&pmp_report_soc_ni3 {
-	apple,always-on;
-};
-
-&pmp_report_soc_ni4 {
-	apple,always-on;
-};
-
-&pmp_report_soc_ni5 {
-	apple,always-on;
-};
-
-&pmp_report_soc_ni6 {
-	apple,always-on;
-};
-
-&pmp_report_soc_ni7 {
-	apple,always-on;
-};
-
-&pmp_report_soc_ni8 {
-	apple,always-on;
-};
-
-&pmp_report_soc_ni9 {
-	apple,always-on;
-};
-
 &pmp_report_atc0 {
 	apple,always-on;
 };

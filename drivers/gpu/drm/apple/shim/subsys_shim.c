@@ -843,8 +843,34 @@ void appledrm_subsys_fw_clock_snapshot(u64 *ktime_ns_out, u64 *fw_ticks_out)
 
 int appledrm_subsys_phy_get_optional(struct device *dev, const char *name, struct phy **out)
 {
-	struct phy *phy = devm_phy_optional_get(dev, name);
+	struct phy *phy;
 
+	if (dev->of_node && of_property_present(dev->of_node, "phys")) {
+		int idx = 0;
+
+		if (name) {
+			idx = of_property_match_string(dev->of_node, "phy-names", name);
+			if (idx < 0) {
+				*out = NULL;
+				return 0;
+			}
+		}
+
+		struct of_phandle_args args;
+
+		if (of_parse_phandle_with_args(dev->of_node, "phys", "#phy-cells",
+					       idx, &args) == 0) {
+			bool avail = of_device_is_available(args.np);
+
+			of_node_put(args.np);
+			if (!avail) {
+				*out = NULL;
+				return 0;
+			}
+		}
+	}
+
+	phy = devm_phy_optional_get(dev, name);
 	if (IS_ERR(phy))
 		return PTR_ERR(phy);
 	*out = phy;

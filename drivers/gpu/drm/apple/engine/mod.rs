@@ -1108,14 +1108,16 @@ impl DcpEngine {
         }
         self.bridge.set_rtkit(ptr::null());
 
-        // Power on FE + device runtime-PM + PMP vote + shared display PMGR
-        // (which clocks the DART and PIODMA IOMMUs on the display fabric)
-        // before tearing down RTKit, AFK rings, and IOMFB DMA/PIODMA buffers;
+        // Power on FE, device runtime-PM, CPU (mailbox), PMP vote, shared
+        // display PMGR, and DART retained streams before tearing down RTKit,
+        // AFK rings, and IOMFB DMA/PIODMA buffers; accessing the mailbox or
         // unmapping DART pages while the fabric is power-gated triggers an SError.
         let _ = self.power_fe(&mut pwr, true);
         let _ = self.dev_rpm_power(&mut pwr, true);
+        let _ = self.power_cpu(&mut pwr, true);
         let _ = self.pmp_report(&mut pwr, true);
         let _ = self.shared_pmgr(&mut pwr, true);
+        let _ = self.dart_retained_streams(&mut pwr, true);
 
         // Callbacks still queued are flushed by the client's destructor; they
         // find the send side closed. Drop it outside the `rtkit` lock.
@@ -1127,8 +1129,10 @@ impl DcpEngine {
         }
         self.iomfb.free_all_dma();
 
+        let _ = self.dart_retained_streams(&mut pwr, false);
         let _ = self.shared_pmgr(&mut pwr, false);
         let _ = self.pmp_report(&mut pwr, false);
+        let _ = self.power_cpu(&mut pwr, false);
         let _ = self.dev_rpm_power(&mut pwr, false);
         let _ = self.power_fe(&mut pwr, false);
     }

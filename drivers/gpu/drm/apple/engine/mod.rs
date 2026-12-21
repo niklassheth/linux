@@ -19,7 +19,7 @@ pub(crate) mod os_parser;
 
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use kernel::{
     c_str,
@@ -39,7 +39,9 @@ use crate::common::mem::PhysRange;
 use crate::config::ChipConfig;
 use crate::coordinator;
 use crate::engine::iomfb::{IomfbCore, SwapSubmission};
-use crate::engine::lifecycle::{EngineLifecycle, EngineState};
+use crate::engine::lifecycle::{
+    EnginePower, EngineState, EngineUsability, FailKind, MAX_RECOVERY_ATTEMPTS,
+};
 use crate::iface::{ModeSelection, PowerTransition};
 use crate::shim::{self, PmHandles};
 use crate::transport::{
@@ -108,9 +110,12 @@ impl rtkit::Operations for DcpRtkitOps {
     type Buffer = DcpRtkitBuf;
 
     fn crashed(data: ArcBorrow<'_, DcpEngine>, _crashlog: Option<&[u8]>) {
-        pr_err!("engine {} ({}) RTKit crashed!\n", data.id.0, data.cfg.name);
-        data.lifecycle.lock().mark_crashed();
-        data.iomfb.mark_crashed();
+        pr_err!(
+            "appledrm: engine {} ({}) RTKit crashed!\n",
+            data.id.0,
+            data.cfg.name
+        );
+        data.record_async_failure(FailKind::RtkitCrash);
         coordinator::notify_engine_crashed(data.id);
     }
 
@@ -183,6 +188,14 @@ unsafe impl Send for EngineTransportBridge {}
 unsafe impl Sync for EngineTransportBridge {}
 
 impl EngineTransportBridge {
+    pub(crate) fn engine_id(&self) -> EngineId {
+        self.engine_id
+    }
+
+    pub(crate) fn on_rpc_timeout(&self) {
+        coordinator::notify_engine_rpc_timeout(self.engine_id);
+    }
+
     pub(crate) fn send_rtkit(&self, ep: u8, msg: u64) -> Result<()> {
         let tx = self.rtkit_tx.lock();
         if tx.0.is_null() {
@@ -359,16 +372,15 @@ pub(crate) struct DcpEngine {
     dev_raw: *mut c_void,
     /// Power domain & PMP report handles.
     pm: PmHandles,
-    /// Tracks balanced runtime-PM / domain holds across retire and wake.
-    fe_pm_held: AtomicBool,
-    cpu_pm_held: AtomicBool,
-    pmp_pm_held: AtomicBool,
-    dev_rpm_held: AtomicBool,
-    shared_pmgr_held: AtomicBool,
-    dart_streams_disabled: AtomicBool,
-    /// Serializes full cold-boot, retained-wake, and retirement transitions on this engine.
+    /// Single authoritative engine power/lifecycle state and domain hold flags.
     #[pin]
-    power_lock: Mutex<()>,
+    power_lock: Mutex<EnginePower>,
+    /// Leaf shadow of `EnginePower::state` for lock-free/non-blocking readers
+    /// (debugfs, xbar usability, and RTKit crash / RPC timeout callbacks).
+    #[pin]
+    state_shadow: SpinLock<EngineState>,
+    /// Shadow of `EnginePower::recovery_attempts` for non-blocking xbar checks.
+    recovery_attempts_shadow: AtomicU32,
     /// Coprocessor ASC MMIO mapping (`ASC_CPU_CONTROL` at `+0x44`), devm-revoked on unbind.
     asc_mmio: DevresExclusiveIoMem<ASC_MMIO_SIZE>,
     /// Shared transport bridge used by `AfkEndpoint`s and `IomfbCore`.
@@ -390,11 +402,8 @@ pub(crate) struct DcpEngine {
     /// Protected RTKit client handle.
     #[pin]
     rtkit: Mutex<Option<Pin<KBox<rtkit::RtKit<DcpRtkitOps>>>>>,
-    /// Engine power & boot lifecycle FSM.
-    #[pin]
-    lifecycle: Mutex<EngineLifecycle>,
-    /// Whether this engine has completed initial IOMFB startup.
-    started: AtomicBool,
+    /// Whether iBoot left this engine running at probe time (immutable after probe).
+    iboot_active: bool,
 }
 
 // SAFETY: raw device/MMIO pointers belong exclusively to this bound platform
@@ -419,22 +428,63 @@ impl DcpEngine {
 
     /// Returns whether this engine was already lit by iBoot at kernel probe.
     pub(crate) fn was_iboot_active(&self) -> bool {
-        self.lifecycle.lock().was_iboot_active()
+        self.iboot_active
     }
 
-    /// Returns current lifecycle state (`ColdOff`, `Booting`, `Running`, `Parked`, `Crashed`).
+    /// Returns current lifecycle state snapshot without blocking on `power_lock`.
     pub(crate) fn state(&self) -> EngineState {
-        self.lifecycle.lock().state()
+        *self.state_shadow.lock()
+    }
+
+    /// Returns whether this engine is healthy, recoverable, or dead for xbar routing.
+    pub(crate) fn usability(&self) -> EngineUsability {
+        match *self.state_shadow.lock() {
+            EngineState::Failed(_) => {
+                if self.recovery_attempts_shadow.load(Ordering::Acquire) < MAX_RECOVERY_ATTEMPTS {
+                    EngineUsability::Recoverable
+                } else {
+                    EngineUsability::Dead
+                }
+            }
+            _ => EngineUsability::Healthy,
+        }
+    }
+
+    /// Records an asynchronous failure (RTKit crash or IOMFB RPC timeout) without
+    /// taking `power_lock`, and immediately wakes all IOMFB and AFK waiters.
+    pub(crate) fn record_async_failure(&self, kind: FailKind) {
+        *self.state_shadow.lock() = EngineState::Failed(kind);
+        self.iomfb.mark_crashed();
+        for (_, afk) in self.afk_eps.iter() {
+            afk.mark_dead();
+        }
+    }
+
+    /// Synchronizes any asynchronous failure from `state_shadow` into `pwr`.
+    fn sync_async_failure(&self, pwr: &mut EnginePower) {
+        if let EngineState::Failed(kind) = *self.state_shadow.lock() {
+            if !matches!(pwr.state, EngineState::Failed(_)) {
+                pwr.mark_failed(kind);
+            }
+        }
+    }
+
+    /// Publishes `pwr`'s authoritative state and recovery count to the leaf shadows.
+    fn publish_state(&self, pwr: &EnginePower) {
+        self.recovery_attempts_shadow
+            .store(pwr.recovery_attempts, Ordering::Release);
+        *self.state_shadow.lock() = pwr.state;
     }
 
     /// Returns `(fe_held, cpu_held, pmp_held, shared_pmgr_held, dart_disabled)` for debugfs.
     pub(crate) fn pm_summary(&self) -> (bool, bool, bool, bool, bool) {
+        let pwr = self.power_lock.lock();
         (
-            self.fe_pm_held.load(Ordering::Acquire),
-            self.cpu_pm_held.load(Ordering::Acquire),
-            self.pmp_pm_held.load(Ordering::Acquire),
-            self.shared_pmgr_held.load(Ordering::Acquire),
-            self.dart_streams_disabled.load(Ordering::Acquire),
+            pwr.fe_pm_held,
+            pwr.cpu_pm_held,
+            pwr.pmp_pm_held,
+            pwr.shared_pmgr_held,
+            pwr.dart_streams_disabled,
         )
     }
 
@@ -554,58 +604,128 @@ impl DcpEngine {
         }
     }
 
-    /// Wakes the engine from `ColdOff` / `Parked`:
-    /// - From `Parked`: runs the captured retained resume order (`fe` on ->
+    /// Wakes the engine from `Unadopted` / `ColdOff` / `Parked` / recoverable `Failed`:
+    /// - From `Parked`: runs the retained resume order (`fe` on -> `dev_rpm` ->
     ///   `cpu` on -> PMP vote on -> shared display PMGR set -> DART retained
     ///   streams on -> `rearm_retained` -> ASC CPU run -> `boot_retained` ->
     ///   ascending AFK `retained_resume` -> DPTX connect).
-    /// - From `ColdOff` / initial `Booting`: powers domains + PMP + shared PMGR,
+    /// - From `Failed(_)`: if within the recovery retry budget, forces ASC stop,
+    ///   resets IOMFB/AFK, drops power votes (`ColdOff`), reinitializes RTKit,
+    ///   and performs a clean cold boot.
+    /// - From `Unadopted` / `ColdOff`: powers domains + PMP + shared PMGR,
     ///   wakes RTKit, starts IOMFB & AFK endpoints, optionally attaches `phy`
     ///   before `SET_SHMEM`, and runs IOMFB startup.
-    ///
-    /// A wake that fails part-way leaves the hardware in an unknown state, so
-    /// the engine is marked `Crashed` rather than retried along another path.
     pub(crate) fn wake_and_boot_with_phy(&self, phy: Option<Arc<dyn DptxPhyOps>>) -> Result<()> {
-        let _pwr_guard = self.power_lock.lock();
-        self.wake_and_boot_locked(phy)
+        let mut pwr = self.power_lock.lock();
+        self.wake_and_boot_locked(&mut pwr, phy)
     }
 
-    fn wake_and_boot_locked(&self, phy: Option<Arc<dyn DptxPhyOps>>) -> Result<()> {
-        let cur_state = self.lifecycle.lock().state();
+    /// Forces a fault on this engine for hardware crash-recovery testing: stops
+    /// the ASC CPU, marks IOMFB crashed and AFK endpoints dead, and transitions
+    /// to `Failed(RtkitCrash)`.
+    pub(crate) fn force_fault_for_test(&self) -> Result<()> {
+        let mut pwr = self.power_lock.lock();
+        self.sync_async_failure(&mut pwr);
+        pr_warn!(
+            "appledrm: engine {} ({}) injecting test fault from {:?}\n",
+            self.id.0,
+            self.cfg.name,
+            pwr.state
+        );
+        self.record_async_failure(FailKind::RtkitCrash);
+        let _ = self.set_asc_cpu_run(false);
+        pwr.mark_failed(FailKind::RtkitCrash);
+        self.publish_state(&pwr);
+        Ok(())
+    }
 
-        match cur_state {
+    /// Explicitly recovers a `Failed` engine back to `ColdOff` (if within retry budget).
+    pub(crate) fn recover(&self) -> Result<()> {
+        let mut pwr = self.power_lock.lock();
+        self.sync_async_failure(&mut pwr);
+        if !matches!(pwr.state, EngineState::Failed(_)) {
+            return Ok(());
+        }
+        self.recover_to_cold_off_locked(&mut pwr)
+    }
+
+    fn wake_and_boot_locked(
+        &self,
+        pwr: &mut EnginePower,
+        phy: Option<Arc<dyn DptxPhyOps>>,
+    ) -> Result<()> {
+        self.sync_async_failure(pwr);
+
+        match pwr.state {
             EngineState::Running => {
                 if let Some(p) = phy {
                     self.attach_dptx_phy(p)?;
                 }
                 return Ok(());
             }
-            EngineState::Crashed => return Err(EIO),
+            EngineState::Failed(kind) => {
+                if !pwr.can_recover() {
+                    pr_err!(
+                        "appledrm: engine {} ({}) in {:?} has exhausted recovery budget ({}/{})\n",
+                        self.id.0,
+                        self.cfg.name,
+                        kind,
+                        pwr.recovery_attempts,
+                        MAX_RECOVERY_ATTEMPTS
+                    );
+                    return Err(EIO);
+                }
+                pr_warn!(
+                    "appledrm: engine {} ({}) recovering from {:?} (attempt {}/{})\n",
+                    self.id.0,
+                    self.cfg.name,
+                    kind,
+                    pwr.recovery_attempts + 1,
+                    MAX_RECOVERY_ATTEMPTS
+                );
+                self.recover_to_cold_off_locked(pwr)?;
+            }
             _ => {}
         }
 
-        let res = if cur_state == EngineState::Parked {
-            self.resume_retained_locked()
+        let from_parked = pwr.state == EngineState::Parked;
+        let res = if from_parked {
+            pwr.begin_resume()?;
+            self.publish_state(pwr);
+            self.resume_retained_locked(pwr)
         } else {
-            // Cold boot or initial iBoot-active adoption (`ColdOff` / `Booting`).
-            self.lifecycle.lock().mark_booting();
-            self.cold_boot_locked(phy.clone())
+            pwr.begin_boot()?;
+            self.publish_state(pwr);
+            self.cold_boot_locked(pwr, phy.clone())
         };
+
         if let Err(e) = res {
+            let kind = if from_parked {
+                FailKind::ResumeFailed
+            } else {
+                FailKind::BootFailed
+            };
             pr_err!(
-                "appledrm: engine {} ({}) failed to start from {:?}: {:?}\n",
+                "appledrm: engine {} ({}) failed to start ({:?}): {:?}\n",
                 self.id.0,
                 self.cfg.name,
-                cur_state,
+                kind,
                 e
             );
-            self.lifecycle.lock().mark_crashed();
+            self.iomfb.set_offline();
+            for (_, afk) in self.afk_eps.iter() {
+                afk.mark_dead();
+            }
+            pwr.mark_failed(kind);
+            self.publish_state(pwr);
             return Err(e);
         }
-        self.iomfb.set_online();
-        self.lifecycle.lock().mark_running();
 
-        if cur_state == EngineState::Parked {
+        self.iomfb.set_online();
+        pwr.finish_running()?;
+        self.publish_state(pwr);
+
+        if from_parked {
             pr_info!(
                 "appledrm: engine {} ({}) resumed from retained Parked state\n",
                 self.id.0,
@@ -618,13 +738,38 @@ impl DcpEngine {
         Ok(())
     }
 
-    fn resume_retained_locked(&self) -> Result<()> {
-        self.power_fe(true)?;
-        self.dev_rpm_power(true)?;
-        self.power_cpu(true)?;
-        self.pmp_report(true)?;
-        self.shared_pmgr(true)?;
-        self.dart_retained_streams(true)?;
+    fn recover_to_cold_off_locked(&self, pwr: &mut EnginePower) -> Result<()> {
+        if !pwr.can_recover() {
+            return Err(EIO);
+        }
+        pwr.recovery_attempts += 1;
+        self.detach_dptx_phy();
+        self.iomfb.reset_for_cold_boot();
+        for (_, afk) in self.afk_eps.iter() {
+            afk.reset_for_cold_boot();
+        }
+        // Best-effort force stop + power drop so the next cold boot starts clean.
+        let _ = self.power_down_cold_locked(pwr);
+        pwr.needs_rtkit_reinit = true;
+        pwr.finish_cold_off()?;
+        self.publish_state(pwr);
+        pr_info!(
+            "appledrm: engine {} ({}) recovered to ColdOff (attempt {}/{})\n",
+            self.id.0,
+            self.cfg.name,
+            pwr.recovery_attempts,
+            MAX_RECOVERY_ATTEMPTS
+        );
+        Ok(())
+    }
+
+    fn resume_retained_locked(&self, pwr: &mut EnginePower) -> Result<()> {
+        self.power_fe(pwr, true)?;
+        self.dev_rpm_power(pwr, true)?;
+        self.power_cpu(pwr, true)?;
+        self.pmp_report(pwr, true)?;
+        self.shared_pmgr(pwr, true)?;
+        self.dart_retained_streams(pwr, true)?;
 
         {
             let mut rtk_guard = self.rtkit.lock();
@@ -647,13 +792,25 @@ impl DcpEngine {
         Ok(())
     }
 
-    fn cold_boot_locked(&self, phy: Option<Arc<dyn DptxPhyOps>>) -> Result<()> {
-        self.power_fe(true)?;
-        self.dev_rpm_power(true)?;
-        self.power_cpu(true)?;
-        self.pmp_report(true)?;
-        self.shared_pmgr(true)?;
-        self.dart_retained_streams(true)?;
+    fn cold_boot_locked(
+        &self,
+        pwr: &mut EnginePower,
+        phy: Option<Arc<dyn DptxPhyOps>>,
+    ) -> Result<()> {
+        self.power_fe(pwr, true)?;
+        self.dev_rpm_power(pwr, true)?;
+        self.power_cpu(pwr, true)?;
+        self.pmp_report(pwr, true)?;
+        self.shared_pmgr(pwr, true)?;
+        self.dart_retained_streams(pwr, true)?;
+
+        if pwr.needs_rtkit_reinit {
+            let mut rtk_guard = self.rtkit.lock();
+            let rtk = (*rtk_guard).as_mut().ok_or(ENODEV)?;
+            rtk.as_mut().reinit()?;
+            pwr.needs_rtkit_reinit = false;
+        }
+
         self.set_asc_cpu_run(true)?;
 
         {
@@ -718,11 +875,7 @@ impl DcpEngine {
 
         self.iomfb.set_online();
         self.iomfb.start_shmem()?;
-
-        if !self.started.load(Ordering::Acquire) {
-            self.iomfb.run_startup()?;
-            self.started.store(true, Ordering::Release);
-        }
+        self.iomfb.run_startup()?;
         Ok(())
     }
 
@@ -760,66 +913,71 @@ impl DcpEngine {
     /// Retires an unrouted engine after its sink went away: the cached sink
     /// state is dropped and the coprocessor is parked (see [`Self::park`]).
     pub(crate) fn retire(&self) -> Result<()> {
-        let _pwr_guard = self.power_lock.lock();
-        self.park_locked(false)
+        let mut pwr = self.power_lock.lock();
+        self.park_locked(&mut pwr, false)
     }
 
     /// Parks the engine while its sink stays attached (panel blanking): the
     /// connection state and mode catalog are kept for the following wake.
     pub(crate) fn park(&self) -> Result<()> {
-        let _pwr_guard = self.power_lock.lock();
-        self.park_locked(true)
+        let mut pwr = self.power_lock.lock();
+        self.park_locked(&mut pwr, true)
     }
 
     /// Powers the engine down in the captured order.
-    ///
-    /// - An engine Linux never started whose coprocessor is running is
-    ///   started first, so that its firmware can be parked like any other
-    ///   (Linux policy: the captures only show engines macOS had booted).
-    /// - An engine Linux never started whose coprocessor is stopped only has
-    ///   its votes and domains dropped.
-    /// - From `Running`: output off and PHY detached -> IOMFB retirement
-    ///   notification -> AFK `retained_idle` in descending endpoint order ->
-    ///   RTKit AP idle -> IOP idle -> park -> ASC CPU stop -> DART retained
-    ///   streams off -> PMP vote off -> shared display PMGR clear -> `cpu`
-    ///   off -> `fe` off (`Parked`).
-    fn park_locked(&self, keep_sink: bool) -> Result<()> {
-        if !self.started.load(Ordering::Acquire) && self.is_asc_running() {
-            pr_info!(
-                "appledrm: engine {} ({}) starting firmware left running at boot to park it\n",
-                self.id.0,
-                self.cfg.name
-            );
-            self.wake_and_boot_locked(None)?;
-            // Let the initial AFK service announcements drain before parking.
-            fsleep(Delta::from_millis(100));
-        }
+    fn park_locked(&self, pwr: &mut EnginePower, keep_sink: bool) -> Result<()> {
+        self.sync_async_failure(pwr);
 
-        let cur_state = self.lifecycle.lock().state();
-        if cur_state == EngineState::Crashed {
-            return Err(EIO);
-        }
-        if cur_state == EngineState::Parked {
-            return Ok(());
-        }
-        if cur_state == EngineState::ColdOff && !self.fe_pm_held.load(Ordering::Acquire) {
-            return Ok(());
-        }
-
-        if !self.started.load(Ordering::Acquire) {
-            let res = self.power_down_cold_locked();
-            if res.is_err() {
-                self.lifecycle.lock().mark_crashed();
-            } else {
-                self.lifecycle.lock().mark_cold_off();
+        match pwr.state {
+            EngineState::Unadopted { asc_running: true } => {
                 pr_info!(
-                    "appledrm: engine {} ({}) powered down cold-unused engine\n",
+                    "appledrm: engine {} ({}) starting firmware left running at boot to park it\n",
                     self.id.0,
                     self.cfg.name
                 );
+                self.wake_and_boot_locked(pwr, None)?;
+                // Let the initial AFK service announcements drain before parking.
+                fsleep(Delta::from_millis(100));
             }
-            return res;
+            EngineState::Unadopted { asc_running: false } => {
+                let res = self.power_down_cold_locked(pwr);
+                if res.is_err() {
+                    pwr.mark_failed(FailKind::ParkFailed);
+                } else {
+                    let _ = pwr.finish_cold_off();
+                    pr_info!(
+                        "appledrm: engine {} ({}) powered down cold-unused engine\n",
+                        self.id.0,
+                        self.cfg.name
+                    );
+                }
+                self.publish_state(pwr);
+                return res;
+            }
+            EngineState::Parked => return Ok(()),
+            EngineState::ColdOff => {
+                if pwr.any_power_held() {
+                    let _ = self.power_down_cold_locked(pwr);
+                }
+                return Ok(());
+            }
+            EngineState::Failed(_) => {
+                if pwr.can_recover() {
+                    return self.recover_to_cold_off_locked(pwr);
+                }
+                if pwr.any_power_held() {
+                    let _ = self.power_down_cold_locked(pwr);
+                }
+                return Err(EIO);
+            }
+            EngineState::Running => {}
+            EngineState::Booting | EngineState::Parking | EngineState::Resuming => {
+                return Err(EINVAL);
+            }
         }
+
+        pwr.begin_park()?;
+        self.publish_state(pwr);
 
         self.disable_output();
         self.detach_dptx_phy();
@@ -827,7 +985,7 @@ impl DcpEngine {
             self.iomfb.mark_disconnected();
         }
 
-        if let Err(e) = self.park_running_locked() {
+        if let Err(e) = self.park_running_locked(pwr) {
             pr_err!(
                 "appledrm: engine {} ({}) failed to park: {:?}\n",
                 self.id.0,
@@ -835,10 +993,15 @@ impl DcpEngine {
                 e
             );
             self.iomfb.set_offline();
-            self.lifecycle.lock().mark_crashed();
+            for (_, afk) in self.afk_eps.iter() {
+                afk.mark_dead();
+            }
+            pwr.mark_failed(FailKind::ParkFailed);
+            self.publish_state(pwr);
             return Err(e);
         }
-        self.lifecycle.lock().mark_parked();
+        pwr.finish_parked()?;
+        self.publish_state(pwr);
         pr_info!(
             "appledrm: engine {} ({}) retired to retained Parked state\n",
             self.id.0,
@@ -847,20 +1010,20 @@ impl DcpEngine {
         Ok(())
     }
 
-    fn power_down_cold_locked(&self) -> Result<()> {
+    fn power_down_cold_locked(&self, pwr: &mut EnginePower) -> Result<()> {
         self.iomfb.set_offline();
         self.set_asc_cpu_run(false)?;
-        self.dart_retained_streams(false)?;
-        self.pmp_report(false)?;
+        self.dart_retained_streams(pwr, false)?;
+        self.pmp_report(pwr, false)?;
         // The boot state may carry this engine's shared bits without Linux
         // having set them, so clear them unconditionally.
-        self.shared_pmgr_write(false)?;
-        self.power_cpu(false)?;
-        self.dev_rpm_power(false)?;
-        self.power_fe(false)
+        self.shared_pmgr_write(pwr, false)?;
+        self.power_cpu(pwr, false)?;
+        self.dev_rpm_power(pwr, false)?;
+        self.power_fe(pwr, false)
     }
 
-    fn park_running_locked(&self) -> Result<()> {
+    fn park_running_locked(&self, pwr: &mut EnginePower) -> Result<()> {
         // Also stops further IOMFB calls, whatever the outcome.
         self.iomfb.prepare_retained_sleep()?;
 
@@ -873,41 +1036,69 @@ impl DcpEngine {
             let mut rtk_guard = self.rtkit.lock();
             let rtk = (*rtk_guard).as_mut().ok_or(ENODEV)?;
             if let Err(e) = rtk.as_mut().idle_ap() {
-                pr_warn!("appledrm: engine {} rtkit idle_ap failed: {:?}\n", self.id.0, e);
+                pr_warn!(
+                    "appledrm: engine {} rtkit idle_ap failed: {:?}\n",
+                    self.id.0,
+                    e
+                );
                 return Err(e);
             }
             if let Err(e) = rtk.as_mut().idle_iop() {
-                pr_warn!("appledrm: engine {} rtkit idle_iop failed: {:?}\n", self.id.0, e);
+                pr_warn!(
+                    "appledrm: engine {} rtkit idle_iop failed: {:?}\n",
+                    self.id.0,
+                    e
+                );
                 return Err(e);
             }
             if let Err(e) = rtk.as_mut().park() {
-                pr_warn!("appledrm: engine {} rtkit park failed: {:?}\n", self.id.0, e);
+                pr_warn!(
+                    "appledrm: engine {} rtkit park failed: {:?}\n",
+                    self.id.0,
+                    e
+                );
                 return Err(e);
             }
         }
 
         self.set_asc_cpu_run(false)?;
-        self.dart_retained_streams(false)?;
-        self.pmp_report(false)?;
-        self.shared_pmgr(false)?;
-        self.power_cpu(false)?;
-        self.dev_rpm_power(false)?;
-        self.power_fe(false)
+        self.dart_retained_streams(pwr, false)?;
+        self.pmp_report(pwr, false)?;
+        self.shared_pmgr(pwr, false)?;
+        self.power_cpu(pwr, false)?;
+        self.dev_rpm_power(pwr, false)?;
+        self.power_fe(pwr, false)
     }
 
     /// Stops the engine for driver unbind: no further calls or messages are
-    /// sent, the coprocessor is parked if it runs, and the RTKit client is
-    /// destroyed. Destroying the client also releases the engine reference
-    /// it holds for its callbacks, which is what lets the engine be freed.
+    /// sent, the coprocessor is parked or stopped cleanly, all votes/domains
+    /// are dropped, and the RTKit client is destroyed.
     pub(crate) fn shutdown(&self) {
-        let _pwr_guard = self.power_lock.lock();
-        if self.lifecycle.lock().state() == EngineState::Running {
-            let _ = self.park_locked(false);
+        let mut pwr = self.power_lock.lock();
+        self.sync_async_failure(&mut pwr);
+        match pwr.state {
+            EngineState::Running => {
+                if self.park_locked(&mut pwr, false).is_err() {
+                    let _ = self.power_down_cold_locked(&mut pwr);
+                }
+            }
+            EngineState::Parked | EngineState::ColdOff => {
+                if pwr.any_power_held() {
+                    let _ = self.power_down_cold_locked(&mut pwr);
+                }
+            }
+            EngineState::Unadopted { .. }
+            | EngineState::Failed(_)
+            | EngineState::Booting
+            | EngineState::Parking
+            | EngineState::Resuming => {
+                let _ = self.power_down_cold_locked(&mut pwr);
+            }
         }
-        let _ = self.power_cpu(false);
-        let _ = self.dev_rpm_power(false);
-        let _ = self.power_fe(false);
         self.iomfb.set_offline();
+        for (_, afk) in self.afk_eps.iter() {
+            afk.mark_dead();
+        }
         self.bridge.set_rtkit(ptr::null());
         // Callbacks still queued are flushed by the client's destructor; they
         // find the send side closed. Drop it outside the `rtkit` lock.
@@ -936,15 +1127,15 @@ impl DcpEngine {
         self.iomfb.submit_swap(sub)
     }
 
-    fn power_fe(&self, on: bool) -> Result<()> {
-        if self.pm.fe_dev.is_null() || on == self.fe_pm_held.load(Ordering::Acquire) {
+    fn power_fe(&self, pwr: &mut EnginePower, on: bool) -> Result<()> {
+        if self.pm.fe_dev.is_null() || on == pwr.fe_pm_held {
             return Ok(());
         }
         // SAFETY: `pm.fe_dev` is an attached PM domain device.
         let ret = unsafe { shim::appledrm_subsys_pm_power(self.pm.fe_dev, on) };
         // A failed power-off has still given up this engine's reference.
         if ret >= 0 || !on {
-            self.fe_pm_held.store(on, Ordering::Release);
+            pwr.fe_pm_held = on;
         }
         if ret < 0 {
             Err(Error::from_errno(ret))
@@ -953,15 +1144,15 @@ impl DcpEngine {
         }
     }
 
-    fn power_cpu(&self, on: bool) -> Result<()> {
-        if self.pm.cpu_dev.is_null() || on == self.cpu_pm_held.load(Ordering::Acquire) {
+    fn power_cpu(&self, pwr: &mut EnginePower, on: bool) -> Result<()> {
+        if self.pm.cpu_dev.is_null() || on == pwr.cpu_pm_held {
             return Ok(());
         }
         // SAFETY: `pm.cpu_dev` is populated strictly from DT `"cpu"` power-domain presence.
         let ret = unsafe { shim::appledrm_subsys_pm_power(self.pm.cpu_dev, on) };
         // A failed power-off has still given up this engine's reference.
         if ret >= 0 || !on {
-            self.cpu_pm_held.store(on, Ordering::Release);
+            pwr.cpu_pm_held = on;
         }
         if ret < 0 {
             Err(Error::from_errno(ret))
@@ -970,15 +1161,15 @@ impl DcpEngine {
         }
     }
 
-    fn pmp_report(&self, active: bool) -> Result<()> {
-        if self.pm.pmp_dev.is_null() || active == self.pmp_pm_held.load(Ordering::Acquire) {
+    fn pmp_report(&self, pwr: &mut EnginePower, active: bool) -> Result<()> {
+        if self.pm.pmp_dev.is_null() || active == pwr.pmp_pm_held {
             return Ok(());
         }
         // SAFETY: `pm.pmp_dev` is a devm-managed PMP vote consumer device.
         let ret = unsafe { shim::appledrm_subsys_pmp_set(self.pm.pmp_dev, active) };
         // A failed vote drop has still given up this engine's reference.
         if ret >= 0 || !active {
-            self.pmp_pm_held.store(active, Ordering::Release);
+            pwr.pmp_pm_held = active;
         }
         if ret < 0 {
             Err(Error::from_errno(ret))
@@ -987,14 +1178,14 @@ impl DcpEngine {
         }
     }
 
-    fn shared_pmgr(&self, active: bool) -> Result<()> {
-        if !self.pm.has_shared_pmgr || active == self.shared_pmgr_held.load(Ordering::Acquire) {
+    fn shared_pmgr(&self, pwr: &mut EnginePower, active: bool) -> Result<()> {
+        if !self.pm.has_shared_pmgr || active == pwr.shared_pmgr_held {
             return Ok(());
         }
-        self.shared_pmgr_write(active)
+        self.shared_pmgr_write(pwr, active)
     }
 
-    fn shared_pmgr_write(&self, active: bool) -> Result<()> {
+    fn shared_pmgr_write(&self, pwr: &mut EnginePower, active: bool) -> Result<()> {
         if !self.pm.has_shared_pmgr {
             return Ok(());
         }
@@ -1003,13 +1194,13 @@ impl DcpEngine {
         if ret < 0 {
             Err(Error::from_errno(ret))
         } else {
-            self.shared_pmgr_held.store(active, Ordering::Release);
+            pwr.shared_pmgr_held = active;
             Ok(())
         }
     }
 
-    fn dev_rpm_power(&self, on: bool) -> Result<()> {
-        if on == self.dev_rpm_held.load(Ordering::Acquire) {
+    fn dev_rpm_power(&self, pwr: &mut EnginePower, on: bool) -> Result<()> {
+        if on == pwr.dev_rpm_held {
             return Ok(());
         }
         if on {
@@ -1019,27 +1210,31 @@ impl DcpEngine {
                 return Err(Error::from_errno(ret));
             }
             if !self.bridge.piodma_raw.is_null() {
+                // SAFETY: `piodma_raw` is valid for the lifetime of the bound engine.
                 let pret =
                     unsafe { shim::appledrm_subsys_dev_rpm_power(self.bridge.piodma_raw, true) };
                 if pret < 0 {
+                    // SAFETY: unwinds the `dev_raw` runtime-PM ref taken above.
                     let _ = unsafe { shim::appledrm_subsys_dev_rpm_power(self.dev_raw, false) };
                     return Err(Error::from_errno(pret));
                 }
             }
         } else {
             if !self.bridge.piodma_raw.is_null() {
+                // SAFETY: balances the runtime-PM ref taken when powering on.
                 let _ =
                     unsafe { shim::appledrm_subsys_dev_rpm_power(self.bridge.piodma_raw, false) };
             }
+            // SAFETY: balances the runtime-PM ref taken when powering on.
             let _ = unsafe { shim::appledrm_subsys_dev_rpm_power(self.dev_raw, false) };
         }
-        self.dev_rpm_held.store(on, Ordering::Release);
+        pwr.dev_rpm_held = on;
         Ok(())
     }
 
-    fn dart_retained_streams(&self, enable: bool) -> Result<()> {
+    fn dart_retained_streams(&self, pwr: &mut EnginePower, enable: bool) -> Result<()> {
         if enable {
-            if !self.dart_streams_disabled.load(Ordering::Acquire) {
+            if !pwr.dart_streams_disabled {
                 return Ok(());
             }
             // SAFETY: restores locked DART streams whose TCR/TTBR were saved on disable.
@@ -1053,9 +1248,9 @@ impl DcpEngine {
             if ret < 0 {
                 return Err(Error::from_errno(ret));
             }
-            self.dart_streams_disabled.store(false, Ordering::Release);
+            pwr.dart_streams_disabled = false;
         } else {
-            if self.dart_streams_disabled.load(Ordering::Acquire) {
+            if pwr.dart_streams_disabled {
                 return Ok(());
             }
             // SAFETY: snapshots TCR/TTBR and disables DART streams before CPU power-gate.
@@ -1069,7 +1264,7 @@ impl DcpEngine {
             if ret < 0 {
                 return Err(Error::from_errno(ret));
             }
-            self.dart_streams_disabled.store(true, Ordering::Release);
+            pwr.dart_streams_disabled = true;
         }
         Ok(())
     }
@@ -1090,12 +1285,6 @@ impl DcpEngine {
         } else {
             Ok(())
         }
-    }
-
-    fn is_asc_running(&self) -> bool {
-        self.asc_mmio
-            .try_access()
-            .is_some_and(|g| (g.read32(ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN) != 0)
     }
 }
 
@@ -1381,6 +1570,9 @@ impl platform::Driver for DcpEngineDriver {
             false
         };
         let bridge_for_rtk = bridge.clone();
+        let initial_power =
+            EnginePower::new(iboot_active, fe_held, cpu_held, pmp_held, shared_held);
+        let initial_state = initial_power.state;
         let engine = Arc::pin_init(
             try_pin_init!(DcpEngine {
                 id: engine_id,
@@ -1388,13 +1580,9 @@ impl platform::Driver for DcpEngineDriver {
                 of_phandle,
                 dev_raw,
                 pm,
-                fe_pm_held: AtomicBool::new(fe_held),
-                cpu_pm_held: AtomicBool::new(cpu_held),
-                pmp_pm_held: AtomicBool::new(pmp_held),
-                dev_rpm_held: AtomicBool::new(true),
-                shared_pmgr_held: AtomicBool::new(shared_held),
-                dart_streams_disabled: AtomicBool::new(false),
-                power_lock <- kernel::new_mutex!((), "dcp_pwr"),
+                power_lock <- kernel::new_mutex!(initial_power, "dcp_pwr"),
+                state_shadow <- kernel::new_spinlock!(initial_state, "dcp_state_shadow"),
+                recovery_attempts_shadow: AtomicU32::new(0),
                 asc_mmio,
                 bridge,
                 iomfb,
@@ -1405,11 +1593,7 @@ impl platform::Driver for DcpEngineDriver {
                 av,
                 afk_eps,
                 rtkit <- kernel::new_mutex!(None, "dcp_rtkit"),
-                lifecycle <- kernel::new_mutex!(
-                    EngineLifecycle::new(iboot_active),
-                    "dcp_lifecycle"
-                ),
-                started: AtomicBool::new(false),
+                iboot_active,
             }),
             GFP_KERNEL,
         )?;

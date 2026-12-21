@@ -32,7 +32,10 @@ use kernel::{
     workqueue::{self, impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem},
 };
 
-use crate::engine::DcpEngine;
+use crate::engine::{
+    lifecycle::{EngineUsability, FailKind},
+    DcpEngine,
+};
 use crate::kms;
 use crate::port::{
     edp::EdpPanelPort, hdmi::FixedHdmiPort, typec_dp::TypecDpPort, OutputPort, PortId, PortKind,
@@ -98,10 +101,13 @@ fn edge_for(engine: &DcpEngine, rp: &RegisteredPort) -> Option<XbarEdge> {
     None
 }
 
-/// Owned `/sys/kernel/debug/appledrm/{status,port_hpd}` handles.
+/// Owned `/sys/kernel/debug/appledrm/{status,port_hpd,engine_ctl}` handles.
 struct FabricDebugfs {
     _status: Pin<KBox<debugfs::File<()>>>,
+    #[cfg(CONFIG_DRM_APPLE_DEBUG)]
     _port_hpd: Pin<KBox<debugfs::File<()>>>,
+    #[cfg(CONFIG_DRM_APPLE_DEBUG)]
+    _engine_ctl: Pin<KBox<debugfs::File<()>>>,
     _dir: debugfs::Dir,
 }
 
@@ -424,7 +430,11 @@ fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, d
             }
         }
 
-        match xbar.claim_route(port_id, preferred_engine) {
+        match xbar.claim_route(port_id, preferred_engine, |eid| {
+            get_engine(eid)
+                .map(|e| e.usability())
+                .unwrap_or(EngineUsability::Dead)
+        }) {
             Ok(route) => {
                 if let Err(e) = port.wake_phy() {
                     pr_err!(
@@ -916,6 +926,14 @@ pub(crate) fn notify_engine_swap_complete(
     }
 }
 
+/// Escalates an IOMFB RPC timeout into engine `Failed(RpcTimeout)` state.
+pub(crate) fn notify_engine_rpc_timeout(engine_id: EngineId) {
+    if let Some(eng) = get_engine(engine_id) {
+        eng.record_async_failure(FailKind::RpcTimeout);
+    }
+    notify_engine_crashed(engine_id);
+}
+
 /// Drains any pending DRM CRTC page-flip event and notifies hotplug on RTKit crash.
 pub(crate) fn notify_engine_crashed(engine_id: EngineId) {
     let Some(f) = fabric() else {
@@ -1288,13 +1306,24 @@ fn create_debugfs() -> Result<FabricDebugfs> {
         dir.read_callback_file(c"status", (), &|_, f| format_debug_status(f)),
         GFP_KERNEL,
     )?;
+    #[cfg(CONFIG_DRM_APPLE_DEBUG)]
     let port_hpd = KBox::pin_init(
         dir.write_callback_file(c"port_hpd", (), &|_, reader| handle_debug_port_hpd(reader)),
         GFP_KERNEL,
     )?;
+    #[cfg(CONFIG_DRM_APPLE_DEBUG)]
+    let engine_ctl = KBox::pin_init(
+        dir.write_callback_file(c"engine_ctl", (), &|_, reader| {
+            handle_debug_engine_ctl(reader)
+        }),
+        GFP_KERNEL,
+    )?;
     Ok(FabricDebugfs {
         _status: status,
+        #[cfg(CONFIG_DRM_APPLE_DEBUG)]
         _port_hpd: port_hpd,
+        #[cfg(CONFIG_DRM_APPLE_DEBUG)]
+        _engine_ctl: engine_ctl,
         _dir: dir,
     })
 }
@@ -1364,6 +1393,7 @@ fn format_debug_status(w: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 
 /// Software hotplug trigger (`/sys/kernel/debug/appledrm/port_hpd`: `<port_id> <0|1>`)
 /// for exercising full engine retire -> retained wake cycles without physical cable pulls.
+#[cfg(CONFIG_DRM_APPLE_DEBUG)]
 fn handle_debug_port_hpd(reader: &mut UserSliceReader) -> Result {
     let mut kbuf = [0u8; 32];
     let n = reader.len().min(kbuf.len());
@@ -1388,4 +1418,25 @@ fn handle_debug_port_hpd(reader: &mut UserSliceReader) -> Result {
     };
     notify_port_event(pid, hpd, false, dp_mode);
     Ok(())
+}
+
+/// Engine lifecycle/fault-injection control (`/sys/kernel/debug/appledrm/engine_ctl`):
+/// `<engine_id> <wake|park|fault|recover>`.
+#[cfg(CONFIG_DRM_APPLE_DEBUG)]
+fn handle_debug_engine_ctl(reader: &mut UserSliceReader) -> Result {
+    let mut kbuf = [0u8; 32];
+    let n = reader.len().min(kbuf.len());
+    reader.read_slice(&mut kbuf[..n])?;
+    let s = core::str::from_utf8(&kbuf[..n]).map_err(|_| EINVAL)?;
+    let mut parts = s.split_whitespace();
+    let eid: u32 = parts.next().ok_or(EINVAL)?.parse().map_err(|_| EINVAL)?;
+    let cmd = parts.next().ok_or(EINVAL)?;
+    let eng = get_engine(EngineId(eid)).ok_or(ENODEV)?;
+    match cmd {
+        "wake" => eng.wake_and_boot(),
+        "park" => eng.retire(),
+        "fault" => eng.force_fault_for_test(),
+        "recover" => eng.recover(),
+        _ => Err(EINVAL),
+    }
 }

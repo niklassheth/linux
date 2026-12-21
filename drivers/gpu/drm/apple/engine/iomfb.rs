@@ -12,7 +12,7 @@
 //!   callback dispatch tables selected strictly via [`IomfbAbi`] (zero `#ifdef`,
 //!   zero chip-identity checks).
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use kernel::prelude::*;
 use kernel::sync::{Arc, CondVar, Mutex};
@@ -135,8 +135,6 @@ struct IomfbState {
     ack_seq: u64,
     last_ack_len: usize,
     last_ack_buf: [u8; MAX_RESP_LEN],
-    /// A call went unanswered; the call stacks no longer match firmware.
-    rpc_failed: bool,
     /// The coprocessor is parked or powered down and takes no calls.
     offline: bool,
     boot_cb_ctx: Option<ContextId>,
@@ -179,7 +177,6 @@ impl IomfbState {
                 ack_seq: 0,
                 last_ack_len: 0,
                 last_ack_buf <- pin_init::init_array_from_fn(|_| 0u8),
-                rpc_failed: false,
                 offline: false,
                 boot_cb_ctx: None,
                 fw_initialized: false,
@@ -327,11 +324,8 @@ type TxnGuard<'a> = kernel::sync::MutexGuard<'a, SwapScratch>;
 pub(crate) struct IomfbCore {
     cfg: &'static ChipConfig,
     ops: Arc<EngineTransportBridge>,
-    ready: AtomicBool,
     crashed: AtomicBool,
     connected_flag: AtomicBool,
-    last_swap_id: AtomicU32,
-    last_hw_ts: AtomicU64,
     /// Serializes whole outbound transactions (a modeset, a power change, a
     /// `swap_start` + `swap_submit` pair, the retirement notification) and
     /// owns the pre-allocated swap scratch buffer.
@@ -359,11 +353,8 @@ impl IomfbCore {
             try_pin_init!(Self {
                 cfg,
                 ops,
-                ready: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
                 connected_flag: AtomicBool::new(false),
-                last_swap_id: AtomicU32::new(0),
-                last_hw_ts: AtomicU64::new(0),
                 txn <- kernel::new_mutex!(scratch, "dcp_iomfb_txn"),
                 state <- kernel::new_mutex!(st, "dcp_iomfb"),
                 ack_wq <- kernel::new_condvar!("dcp_iomfb_wq"),
@@ -375,7 +366,43 @@ impl IomfbCore {
     /// Marks the IOMFB coprocessor crashed and wakes any blocked RPC waiters.
     pub(crate) fn mark_crashed(&self) {
         self.crashed.store(true, Ordering::Release);
-        self.ready.store(false, Ordering::Release);
+        self.ack_wq.notify_all();
+    }
+
+    /// Resets IOMFB protocol state while the coprocessor is stopped so a fresh
+    /// cold boot can re-establish `SET_SHMEM` and run startup from scratch.
+    pub(crate) fn reset_for_cold_boot(&self) {
+        let _txn = self.txn.lock();
+        self.crashed.store(false, Ordering::Release);
+        self.connected_flag.store(false, Ordering::Release);
+        {
+            let mut st = self.state.lock();
+            st.offline = true;
+            st.fw_initialized = false;
+            st.boot_cb_ctx = None;
+            st.ack_seq = 0;
+            st.last_ack_len = 0;
+            for ch in st.channels.iter_mut() {
+                *ch = ChannelStack::new();
+            }
+            st.cb.boot_step = BootStep::Idle;
+            st.cb.boot_1_seen = false;
+            st.cb.connected = false;
+            st.cb.timing_modes.clear();
+            st.cb.color_modes.clear();
+            st.cb.prop_buf.clear();
+            st.surfaces_cleared = false;
+            st.active_surface_mask = 0;
+            st.power_state = 0;
+            st.ever_powered_on = false;
+            st.active_mode = None;
+            if !st.shmem_cpu.is_null() {
+                // SAFETY: coprocessor is stopped and we hold `txn` + `state`.
+                unsafe {
+                    core::ptr::write_bytes(st.shmem_cpu, 0, SHMEM_SIZE);
+                }
+            }
+        }
         self.ack_wq.notify_all();
     }
 
@@ -424,7 +451,10 @@ impl IomfbCore {
                 return Err(ENODEV);
             }
             if remaining == 0 {
-                pr_err!("IOMFB firmware did not answer SET_SHMEM\n");
+                pr_err!(
+                    "appledrm: engine {} IOMFB firmware did not answer SET_SHMEM\n",
+                    self.ops.engine_id().0
+                );
                 return Err(ETIMEDOUT);
             }
             remaining = self.ack_wq.wait_timeout(&mut st, remaining);
@@ -483,9 +513,12 @@ impl IomfbCore {
                     let mut st = self.state.lock();
                     st.fw_initialized = true;
                 }
-                self.ready.store(true, Ordering::Release);
                 self.ack_wq.notify_all();
-                pr_info!("IOMFB firmware Initialized (abi={:?})\n", self.cfg.iomfb_abi);
+                pr_info!(
+                    "appledrm: engine {} IOMFB firmware Initialized (abi={:?})\n",
+                    self.ops.engine_id().0,
+                    self.cfg.iomfb_abi
+                );
                 Ok(())
             }
             IomfbRtkitMsg::Rpc {
@@ -770,10 +803,6 @@ impl IomfbCore {
             self.ops.on_timing_params(lead_nclks, period_nclks);
         }
         if let Some((swap_id, clock0, clock2)) = swap_done {
-            self.last_swap_id.store(swap_id, Ordering::Release);
-            if clock2 != 0 {
-                self.last_hw_ts.store(clock2, Ordering::Release);
-            }
             self.ops.on_swap_complete(swap_id, clock0, clock2);
         }
         if let Some(conn) = hotplug {
@@ -808,7 +837,7 @@ impl IomfbCore {
         if st.shmem_cpu.is_null() || st.offline {
             return Err(ENODEV);
         }
-        if st.rpc_failed || self.crashed.load(Ordering::Acquire) {
+        if self.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
         let shmem_ptr = st.shmem_cpu;
@@ -838,9 +867,17 @@ impl IomfbCore {
             }
             if remaining == 0 {
                 // The frame stays on the call stack and firmware may still
-                // answer it later: stop issuing calls on this channel.
-                st.rpc_failed = true;
-                pr_err!("IOMFB call {} was not answered\n", M::NAME);
+                // answer it later: mark offline + crashed and escalate to
+                // engine Failed(RpcTimeout) recovery.
+                st.offline = true;
+                self.crashed.store(true, Ordering::Release);
+                drop(st);
+                pr_err!(
+                    "appledrm: engine {} IOMFB call {} was not answered; escalating to engine failure\n",
+                    self.ops.engine_id().0,
+                    M::NAME
+                );
+                self.ops.on_rpc_timeout();
                 return Err(ETIMEDOUT);
             }
             remaining = self.ack_wq.wait_timeout(&mut st, remaining);

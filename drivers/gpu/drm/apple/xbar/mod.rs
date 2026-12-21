@@ -10,6 +10,7 @@
 use kernel::prelude::*;
 use kernel::sync::{Arc, Mutex};
 
+use crate::engine::lifecycle::EngineUsability;
 use crate::port::PortId;
 
 /// Unique identifier for a registered Layer-1 `DcpEngine`.
@@ -99,11 +100,18 @@ impl DisplayXbar {
         mask
     }
 
-    /// Claims an idle reachable engine for `port`, preferring:
-    /// 1. `preferred` if free and reachable (e.g. iBoot-lit engine for handoff),
-    /// 2. the last engine used by `port` (affinity),
-    /// 3. the lowest-ID idle reachable engine.
-    pub(crate) fn claim_route(&self, port: PortId, preferred: Option<EngineId>) -> Result<ActiveRoute> {
+    /// Claims an idle reachable engine for `port`, preferring healthy engines over
+    /// recoverable failed ones, and skipping dead engines completely:
+    /// 1. `preferred` if free, reachable, and healthy (e.g. iBoot-lit engine for handoff),
+    /// 2. the last engine used by `port` (affinity) if healthy,
+    /// 3. the lowest-ID idle reachable healthy engine,
+    /// 4. only if no healthy engine is reachable/free, a `Recoverable` idle engine.
+    pub(crate) fn claim_route(
+        &self,
+        port: PortId,
+        preferred: Option<EngineId>,
+        usability: impl Fn(EngineId) -> EngineUsability,
+    ) -> Result<ActiveRoute> {
         let mut inner = self.inner.lock();
 
         if let Some(existing) = inner.active.iter().find(|r| r.port == port) {
@@ -124,7 +132,11 @@ impl DisplayXbar {
 
         let mut chosen_edge: Option<XbarEdge> = None;
 
+        // Pass 1: healthy preferred / affinity / lowest-ID idle engine.
         for candidate in [preferred, affinity_eng].into_iter().flatten() {
+            if usability(candidate) != EngineUsability::Healthy {
+                continue;
+            }
             if let Some(edge) = inner
                 .edges
                 .iter()
@@ -138,12 +150,30 @@ impl DisplayXbar {
             }
         }
 
+        if chosen_edge.is_none() {
+            chosen_edge = inner
+                .edges
+                .iter()
+                .find(|e| {
+                    e.port == port
+                        && usability(e.engine) == EngineUsability::Healthy
+                        && !inner.active.iter().any(|r| r.engine == e.engine)
+                })
+                .copied();
+        }
+
+        // Pass 2: if no healthy engine is available, allow a recoverable engine
+        // so single-engine ports (e.g. internal panel or fixed HDMI) can recover.
         let chosen = match chosen_edge {
             Some(e) => e,
             None => inner
                 .edges
                 .iter()
-                .find(|e| e.port == port && !inner.active.iter().any(|r| r.engine == e.engine))
+                .find(|e| {
+                    e.port == port
+                        && usability(e.engine) == EngineUsability::Recoverable
+                        && !inner.active.iter().any(|r| r.engine == e.engine)
+                })
                 .copied()
                 .ok_or(EBUSY)?,
         };

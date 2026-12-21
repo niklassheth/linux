@@ -3,92 +3,190 @@
 
 //! Layer-1 DCP engine power & RTKit lifecycle state machine.
 //!
-//! Power domains (`"fe"`, `"cpu"`), PMP votes (`apple,pmp-report`), and shared
-//! display PMGR (`apple,display-shared-pmgr`) are driven purely by Device Tree
-//! presence without chip-identity conditionals.
+//! All power-domain holds, PMP votes, shared display PMGR holds, DART stream
+//! state, and lifecycle transitions live in [`EnginePower`] under
+//! `DcpEngine::power_lock`.
 
-/// Clean lifecycle state of one Layer-1 `DcpEngine`.
+use kernel::prelude::*;
+
+/// Maximum consecutive recovery attempts (`Failed -> ColdOff -> Booting`) before
+/// an engine is treated as permanently unusable until driver rebind.
+pub(crate) const MAX_RECOVERY_ATTEMPTS: u32 = 3;
+
+/// Reason an engine entered [`EngineState::Failed`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum FailKind {
+    /// Coprocessor reported an RTKit crash.
+    RtkitCrash,
+    /// An IOMFB synchronous RPC timed out.
+    RpcTimeout,
+    /// Cold boot failed part-way.
+    BootFailed,
+    /// Retained park failed part-way.
+    ParkFailed,
+    /// Retained resume failed part-way.
+    ResumeFailed,
+}
+
+/// Lifecycle state of one Layer-1 `DcpEngine`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum EngineState {
-    /// Never started by Linux and powered down.
+    /// Probed from DT; Linux has not yet adopted or powered down this engine.
+    Unadopted { asc_running: bool },
+    /// Powered down cold (ASC stopped, all power domains and votes released).
     ColdOff,
-    /// Power rails enabled, ASC released, RTKit + AFK + IOMFB startup in progress.
+    /// Cold boot in progress (powering rails, RTKit wake, AFK/IOMFB startup).
     Booting,
     /// IOMFB initialized and ready for modesets and atomic swaps.
     Running,
-    /// Retained firmware parked (`idle_ap` -> `idle_iop` -> `park`) awaiting fast wake.
+    /// Retained park in progress (`prepare_retained_sleep` -> AFK idle -> RTKit park).
+    Parking,
+    /// Retained firmware parked awaiting fast wake.
     Parked,
-    /// The coprocessor crashed or a power transition failed part-way. Terminal:
-    /// no other state is entered until the driver is rebound.
-    Crashed,
+    /// Retained resume in progress (`rearm_retained` -> `boot_retained` -> AFK resume).
+    Resuming,
+    /// Recoverable failure; `recover_to_cold_off_locked()` forces ASC stop,
+    /// drops votes, resets RTKit/AFK/IOMFB, and returns to `ColdOff`.
+    Failed(FailKind),
 }
 
-/// Deterministic lifecycle controller for one [`DcpEngine`].
-pub(crate) struct EngineLifecycle {
-    state: EngineState,
-    iboot_active: bool,
+/// Suitability of an engine for crossbar route selection.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum EngineUsability {
+    /// Engine is healthy (`Unadopted`, `ColdOff`, `Parked`, `Running`).
+    Healthy,
+    /// Engine is in `Failed(_)` but still has recovery budget remaining.
+    Recoverable,
+    /// Engine has exhausted its recovery budget and must not be routed.
+    Dead,
 }
 
-impl EngineLifecycle {
-    /// Creates a new lifecycle controller, probing whether iBoot left the engine lit.
-    pub(crate) fn new(iboot_active: bool) -> Self {
+/// Single authoritative power and lifecycle state owned by `DcpEngine::power_lock`.
+pub(crate) struct EnginePower {
+    pub(crate) state: EngineState,
+    pub(crate) recovery_attempts: u32,
+    pub(crate) needs_rtkit_reinit: bool,
+    pub(crate) fe_pm_held: bool,
+    pub(crate) cpu_pm_held: bool,
+    pub(crate) pmp_pm_held: bool,
+    pub(crate) dev_rpm_held: bool,
+    pub(crate) shared_pmgr_held: bool,
+    pub(crate) dart_streams_disabled: bool,
+}
+
+impl EnginePower {
+    /// Creates initial power state matching the probe-time hardware holds.
+    pub(crate) fn new(
+        iboot_active: bool,
+        fe_pm_held: bool,
+        cpu_pm_held: bool,
+        pmp_pm_held: bool,
+        shared_pmgr_held: bool,
+    ) -> Self {
         Self {
-            state: if iboot_active {
-                EngineState::Booting
-            } else {
-                EngineState::ColdOff
+            state: EngineState::Unadopted {
+                asc_running: iboot_active,
             },
-            iboot_active,
+            recovery_attempts: 0,
+            needs_rtkit_reinit: false,
+            fe_pm_held,
+            cpu_pm_held,
+            pmp_pm_held,
+            dev_rpm_held: true,
+            shared_pmgr_held,
+            dart_streams_disabled: false,
         }
     }
 
-    /// Returns current lifecycle state.
+    /// Returns whether any power domain, runtime-PM ref, PMP vote, or shared PMGR bit is held.
     #[inline]
-    pub(crate) fn state(&self) -> EngineState {
-        self.state
+    pub(crate) fn any_power_held(&self) -> bool {
+        self.fe_pm_held
+            || self.cpu_pm_held
+            || self.pmp_pm_held
+            || self.dev_rpm_held
+            || self.shared_pmgr_held
+            || !self.dart_streams_disabled
     }
 
-    /// Returns whether this engine was already lit by iBoot at kernel probe.
+    /// Returns whether the engine has remaining recovery budget.
     #[inline]
-    pub(crate) fn was_iboot_active(&self) -> bool {
-        self.iboot_active
+    pub(crate) fn can_recover(&self) -> bool {
+        self.recovery_attempts < MAX_RECOVERY_ATTEMPTS
     }
 
-    /// Marks the engine as booting/waking.
-    #[inline]
-    pub(crate) fn mark_booting(&mut self) {
-        if self.state != EngineState::Crashed {
-            self.state = EngineState::Booting;
+    /// Transitions `Unadopted { .. } | ColdOff -> Booting`.
+    pub(crate) fn begin_boot(&mut self) -> Result<()> {
+        match self.state {
+            EngineState::Unadopted { .. } | EngineState::ColdOff => {
+                self.state = EngineState::Booting;
+                Ok(())
+            }
+            _ => Err(EINVAL),
         }
     }
 
-    /// Marks the engine as fully running once IOMFB startup / retained wake finishes.
-    #[inline]
-    pub(crate) fn mark_running(&mut self) {
-        if self.state != EngineState::Crashed {
-            self.state = EngineState::Running;
+    /// Transitions `Parked -> Resuming`.
+    pub(crate) fn begin_resume(&mut self) -> Result<()> {
+        match self.state {
+            EngineState::Parked => {
+                self.state = EngineState::Resuming;
+                Ok(())
+            }
+            _ => Err(EINVAL),
         }
     }
 
-    /// Marks the engine as parked in retained sleep (`Parked`).
-    #[inline]
-    pub(crate) fn mark_parked(&mut self) {
-        if self.state != EngineState::Crashed {
-            self.state = EngineState::Parked;
+    /// Transitions `Booting | Resuming -> Running` and resets the recovery budget.
+    pub(crate) fn finish_running(&mut self) -> Result<()> {
+        match self.state {
+            EngineState::Booting | EngineState::Resuming => {
+                self.state = EngineState::Running;
+                self.recovery_attempts = 0;
+                Ok(())
+            }
+            _ => Err(EINVAL),
         }
     }
 
-    /// Marks the engine powered down cold (`ColdOff`).
-    #[inline]
-    pub(crate) fn mark_cold_off(&mut self) {
-        if self.state != EngineState::Crashed {
-            self.state = EngineState::ColdOff;
+    /// Transitions `Running -> Parking`.
+    pub(crate) fn begin_park(&mut self) -> Result<()> {
+        match self.state {
+            EngineState::Running => {
+                self.state = EngineState::Parking;
+                Ok(())
+            }
+            _ => Err(EINVAL),
         }
     }
 
-    /// Marks the engine crashed after an RTKit crash callback.
-    #[inline]
-    pub(crate) fn mark_crashed(&mut self) {
-        self.state = EngineState::Crashed;
+    /// Transitions `Parking -> Parked`.
+    pub(crate) fn finish_parked(&mut self) -> Result<()> {
+        match self.state {
+            EngineState::Parking => {
+                self.state = EngineState::Parked;
+                Ok(())
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// Transitions `Unadopted { .. } | Failed(_) | Parking | ColdOff -> ColdOff`.
+    pub(crate) fn finish_cold_off(&mut self) -> Result<()> {
+        match self.state {
+            EngineState::Unadopted { .. }
+            | EngineState::Failed(_)
+            | EngineState::Parking
+            | EngineState::ColdOff => {
+                self.state = EngineState::ColdOff;
+                Ok(())
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// Moves the engine to `Failed(kind)` from any state.
+    pub(crate) fn mark_failed(&mut self, kind: FailKind) {
+        self.state = EngineState::Failed(kind);
     }
 }

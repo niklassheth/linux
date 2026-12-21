@@ -36,10 +36,8 @@ pub(crate) enum PortKind {
 pub(crate) struct PortLinkState {
     /// Hotplug detect asserted.
     pub(crate) hpd: bool,
-    /// Pending short HPD IRQ pulse.
-    pub(crate) irq: bool,
-    /// Active Type-C DP pin assignment (`0` for non-Type-C ports).
-    pub(crate) dp_mode: u32,
+    /// Active Type-C DP max lane count (`0` for non-Type-C ports).
+    pub(crate) dp_max_lanes: u32,
 }
 
 /// Core trait implemented by every Layer-2 physical output port.

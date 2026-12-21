@@ -328,8 +328,7 @@ impl OutputPort for FixedHdmiPort {
         };
         PortLinkState {
             hpd,
-            irq: false,
-            dp_mode: 0,
+            dp_max_lanes: 0,
         }
     }
 

@@ -272,8 +272,7 @@ impl OutputPort for EdpPanelPort {
     fn link_state(&self) -> PortLinkState {
         PortLinkState {
             hpd: true,
-            irq: false,
-            dp_mode: 0,
+            dp_max_lanes: 0,
         }
     }
 

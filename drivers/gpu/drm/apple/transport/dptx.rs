@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) The Gravity Linux Contributors
 
-//! Rust `dcpdptx-port-epic` endpoint service (replaces `dptxep.c`).
+//! Rust `dcpdptx-port-epic` endpoint service.
 //!
 //! Decoupled from physical ports: every PHY callback (`activate`, `deactivate`,
 //! `get_max_link_rate`, `get_max_lane_count`, `set_active_lane_count`,
@@ -9,10 +9,10 @@
 //! whichever [`DptxPhyOps`] port is currently attached by the [`DisplayFabric`]
 //! coordinator.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use kernel::prelude::*;
-use kernel::sync::{Arc, CondVar, CondVarTimeoutResult, Mutex};
+use kernel::sync::{Arc, CondVar, Mutex};
 use kernel::time::msecs_to_jiffies;
 
 use crate::common::dptx::{parse_neo_drive_request, LinkRate, NeoDriveSettings};
@@ -26,9 +26,9 @@ pub(crate) trait DptxPhyOps: Send + Sync {
     fn is_typec_managed(&self) -> bool {
         false
     }
-    /// Activates standalone DPTX PHY (`phy_set_mode_ext(PHY_MODE_DP, submode)`).
-    fn activate(&self, engine_idx: u32) -> Result<()> {
-        let _ = engine_idx;
+    /// Activates standalone DPTX PHY (`phy_set_mode_ext(PHY_MODE_DP, ufp_index)`).
+    fn activate(&self, ufp_index: u32) -> Result<()> {
+        let _ = ufp_index;
         Ok(())
     }
     /// Deactivates standalone DPTX PHY (`phy_set_mode_ext(PHY_MODE_INVALID, 0)`).
@@ -41,7 +41,7 @@ pub(crate) trait DptxPhyOps: Send + Sync {
     fn max_lane_count(&self) -> Result<u32>;
     /// Configures active lane count (`0` to deactivate).
     fn set_active_lane_count(&self, lanes: u32) -> Result<()>;
-    /// Configures link rate (`LinkRate` or `None` for rate 0 / teardown).
+    /// Configures link rate (`LinkRate`).
     fn set_link_rate(&self, rate: LinkRate) -> Result<()>;
     /// Configures raw link rate in Mbps (including `0` for link teardown).
     fn set_link_rate_mbps(&self, mbps: u32) -> Result<()> {
@@ -72,7 +72,7 @@ pub(crate) mod cmd {
     pub(crate) const VALIDATE_CONNECTION: u32 = 12;
 }
 
-/// Inbound FW -> Host `dcpdptx-port-epic` AP calls (`enum dptx_apcall`).
+/// Inbound FW -> Host `dcpdptx-port-epic` AP calls.
 pub(crate) mod apcall {
     pub(crate) const ACTIVATE: u32 = 0;
     pub(crate) const DEACTIVATE: u32 = 1;
@@ -93,50 +93,72 @@ pub(crate) mod apcall {
     pub(crate) const GET_SUPPORTS_HPD: u32 = 18;
 }
 
-struct DptxAnnounceState {
+/// Explicit DPTX link training / ownership state with monotonic epochs.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum LinkState {
+    /// No active DP link.
+    Down,
+    /// Link training initiated for `epoch`; awaiting `SET_ACTIVE_LANE_COUNT > 0`.
+    Training { epoch: u64 },
+    /// Link trained and active at `(rate, lanes)` for `epoch`.
+    Up { epoch: u64, rate: u32, lanes: u32 },
+    /// Link training failed or timed out for `epoch`.
+    Failed { epoch: u64 },
+}
+
+struct AttachedPhy {
+    phy: Arc<dyn DptxPhyOps>,
+    ufp_index: u32,
+}
+
+struct DptxState {
     port0_ch: u32,
     port1_ch: u32,
-    announced_count: u8,
     port0_started: bool,
     connected: bool,
-    link_configured: bool,
-    lane_count: u32,
+    link_epoch: u64,
+    link_state: LinkState,
+    active_lanes: u32,
     drive_settings: [u32; 2],
+}
+
+impl DptxState {
+    fn announced_count(&self) -> u8 {
+        u8::from(self.port0_ch != 0) + u8::from(self.port1_ch != 0)
+    }
 }
 
 /// Rust DPTX service handler bound to a single `DcpEngine`.
 #[pin_data]
 pub(crate) struct DptxService {
-    /// Owning engine index (passed to standalone `dptxphy` `phy_set_mode_ext`).
+    /// Owning engine index (for logs only).
     engine_idx: u32,
     /// Whether `set_hpd` replies `1` regardless of state (T8132 quirk).
     hpd_reply_always_one: bool,
     /// Active link rate cached for `GET_LINK_RATE` (`LinkRate` wire byte: 0x06/0x0a/0x14/0x1e).
     active_link_rate: AtomicU32,
-    /// Currently attached physical port PHY (swapped dynamically by coordinator).
+    /// Currently attached physical port PHY and its crossbar UFP selector.
     #[pin]
-    attached_phy: Mutex<Option<Arc<dyn DptxPhyOps>>>,
+    attached_phy: Mutex<Option<AttachedPhy>>,
     /// Announcement, connection, and link-config state.
     #[pin]
-    inner: Mutex<DptxAnnounceState>,
-    /// Woken on port service announcements and `SET_ACTIVE_LANE_COUNT` completion.
+    inner: Mutex<DptxState>,
+    /// Woken on port service announcements and link state transitions.
     #[pin]
     waitq: CondVar,
-    /// Whether port 0 is ready to use.
-    port0_ready: AtomicBool,
 }
 
 impl DptxService {
     /// Creates a new DPTX service handler.
     pub(crate) fn new(engine_idx: u32, hpd_reply_always_one: bool) -> Result<Arc<Self>> {
-        let inner = DptxAnnounceState {
+        let inner = DptxState {
             port0_ch: 0,
             port1_ch: 0,
-            announced_count: 0,
             port0_started: false,
             connected: false,
-            link_configured: false,
-            lane_count: 4,
+            link_epoch: 0,
+            link_state: LinkState::Down,
+            active_lanes: 0,
             drive_settings: [0; 2],
         };
         Arc::pin_init(
@@ -147,31 +169,46 @@ impl DptxService {
                 attached_phy <- kernel::new_mutex!(None, "dcp_dptx_phy"),
                 inner <- kernel::new_mutex!(inner, "dcp_dptx_state"),
                 waitq <- kernel::new_condvar!("dcp_dptx_wq"),
-                port0_ready: AtomicBool::new(false),
             }),
             GFP_KERNEL,
         )
     }
 
-    /// Binds a physical output port's PHY callbacks to this engine's DPTX service.
-    pub(crate) fn attach_phy(&self, phy: Arc<dyn DptxPhyOps>) {
-        *self.attached_phy.lock() = Some(phy);
+    /// Binds a physical output port's PHY callbacks and crossbar `ufp_index`.
+    pub(crate) fn attach_phy(&self, phy: Arc<dyn DptxPhyOps>, ufp_index: u32) {
+        *self.attached_phy.lock() = Some(AttachedPhy { phy, ufp_index });
     }
 
-    /// Detaches any currently bound physical output port.
+    /// Detaches any currently bound physical output port and resets link state.
     pub(crate) fn detach_phy(&self) {
         {
             let mut st = self.inner.lock();
             st.connected = false;
-            st.link_configured = false;
+            st.link_state = LinkState::Down;
+            st.active_lanes = 0;
         }
-        if let Some(phy) = self.attached_phy.lock().take() {
-            let _ = phy.deactivate();
+        self.waitq.notify_all();
+        if let Some(attached) = self.attached_phy.lock().take() {
+            let _ = attached.phy.deactivate();
         }
     }
 
-    /// Waits for `expected_ports` DPTX services to announce on `ep`, then starts
-    /// deferred compact port 0 (`0x12`) just like `dptxep_init`.
+    /// Resets announced port channels on engine cold reset.
+    pub(crate) fn reset_for_cold_boot(&self) {
+        {
+            let mut st = self.inner.lock();
+            st.port0_ch = 0;
+            st.port1_ch = 0;
+            st.port0_started = false;
+            st.connected = false;
+            st.link_state = LinkState::Down;
+            st.active_lanes = 0;
+        }
+        self.waitq.notify_all();
+    }
+
+    /// Waits uninterruptibly for `expected_ports` DPTX services to announce on `ep`,
+    /// then starts deferred compact port 0 (`0x12`).
     pub(crate) fn wait_and_start_port0(
         &self,
         ep: &AfkEndpoint,
@@ -182,23 +219,20 @@ impl DptxService {
         let port0_ch = {
             let mut st = self.inner.lock();
             let mut rem = msecs_to_jiffies(timeout_ms);
-            while st.announced_count < need || st.port0_ch == 0 {
-                match self.waitq.wait_interruptible_timeout(&mut st, rem) {
-                    CondVarTimeoutResult::Woken { jiffies } => rem = jiffies,
-                    CondVarTimeoutResult::Timeout => {
-                        if st.port0_ch != 0 {
-                            break;
-                        }
-                        pr_warn!(
-                            "appledrm: engine {} DPTX announce timed out (announced={}/{})\n",
-                            self.engine_idx,
-                            st.announced_count,
-                            need
-                        );
-                        return Err(ETIMEDOUT);
+            while st.announced_count() < need || st.port0_ch == 0 {
+                if rem == 0 {
+                    if st.port0_ch != 0 {
+                        break;
                     }
-                    CondVarTimeoutResult::Signal { .. } => return Err(ERESTARTSYS),
+                    pr_warn!(
+                        "appledrm: engine {} DPTX announce timed out (announced={}/{})\n",
+                        self.engine_idx,
+                        st.announced_count(),
+                        need
+                    );
+                    return Err(ETIMEDOUT);
                 }
+                rem = self.waitq.wait_timeout(&mut st, rem);
             }
             if st.port0_started {
                 return Ok(());
@@ -208,7 +242,10 @@ impl DptxService {
         };
 
         if ep.is_compact() {
-            ep.start_service(port0_ch)?;
+            if let Err(e) = ep.start_service(port0_ch) {
+                self.inner.lock().port0_started = false;
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -223,7 +260,8 @@ impl DptxService {
     }
 
     /// Connects port 0 to `(core, atc, die)`, requests display ownership, and waits
-    /// for firmware link configuration (`SET_ACTIVE_LANE_COUNT`).
+    /// uninterruptibly for firmware link configuration (`SET_ACTIVE_LANE_COUNT > 0`)
+    /// keyed on a fresh link epoch. Unwinds `RELEASE_DISPLAY` on failure.
     pub(crate) fn connect_port(
         &self,
         ep: &AfkEndpoint,
@@ -232,7 +270,7 @@ impl DptxService {
         die: u8,
         managed: bool,
     ) -> Result<()> {
-        let ch = {
+        let (ch, epoch) = {
             let mut st = self.inner.lock();
             if st.port0_ch == 0 {
                 return Err(ENODEV);
@@ -240,8 +278,10 @@ impl DptxService {
             if st.connected {
                 return Ok(());
             }
-            st.link_configured = false;
-            st.port0_ch
+            st.link_epoch = st.link_epoch.wrapping_add(1);
+            let epoch = st.link_epoch;
+            st.link_state = LinkState::Training { epoch };
+            (st.port0_ch, epoch)
         };
 
         let target = Self::encode_target(core, atc, die);
@@ -250,7 +290,12 @@ impl DptxService {
         vcmd[0..4].copy_from_slice(&0x100u32.to_le_bytes());
         vcmd[4..8].copy_from_slice(&target.to_le_bytes());
         if managed {
-            ep.send_service_call_padded(ch, 0, cmd::VALIDATE_CONNECTION, &vcmd, 40, 8, 40)?;
+            if let Err(e) =
+                ep.send_service_call_padded(ch, 0, cmd::VALIDATE_CONNECTION, &vcmd, 40, 8, 40)
+            {
+                self.inner.lock().link_state = LinkState::Failed { epoch };
+                return Err(e);
+            }
         } else {
             let _ = ep.send_service_call_padded(ch, 0, cmd::VALIDATE_CONNECTION, &vcmd, 40, 8, 40);
         }
@@ -267,37 +312,49 @@ impl DptxService {
             die,
             target
         );
-        ep.send_service_call_padded(ch, 0, cmd::CONNECT, &ccmd, 24, 8, 24)?;
+        if let Err(e) = ep.send_service_call_padded(ch, 0, cmd::CONNECT, &ccmd, 24, 8, 24) {
+            self.inner.lock().link_state = LinkState::Failed { epoch };
+            return Err(e);
+        }
 
-        pr_info!(
-            "appledrm: engine {} DPTX requesting display (ch={})\n",
-            self.engine_idx,
-            ch
-        );
-        ep.send_service_call_padded(ch, 0, cmd::REQUEST_DISPLAY, &[], 16, 0, 16)?;
+        if let Err(e) = ep.send_service_call_padded(ch, 0, cmd::REQUEST_DISPLAY, &[], 16, 0, 16) {
+            self.inner.lock().link_state = LinkState::Failed { epoch };
+            return Err(e);
+        }
+
+        if managed {
+            if let Err(e) = self.set_hpd(ep, true) {
+                // Unwind display ownership so the next attach can retry cleanly.
+                let _ = ep.send_service_call_padded(ch, 0, cmd::RELEASE_DISPLAY, &[], 16, 0, 16);
+                let mut st = self.inner.lock();
+                st.connected = false;
+                st.link_state = LinkState::Failed { epoch };
+                return Err(e);
+            }
+        }
 
         self.inner.lock().connected = true;
 
-        if managed {
-            self.set_hpd(ep, true)?;
-        }
-
-        // Wait up to 4s for firmware to run DP link training (`SET_ACTIVE_LANE_COUNT`).
+        // Wait uninterruptibly up to 4s for firmware link training (`SET_ACTIVE_LANE_COUNT > 0`).
         {
             let mut st = self.inner.lock();
             let mut rem = msecs_to_jiffies(4000);
-            while !st.link_configured {
-                match self.waitq.wait_interruptible_timeout(&mut st, rem) {
-                    CondVarTimeoutResult::Woken { jiffies } => rem = jiffies,
-                    CondVarTimeoutResult::Timeout => {
-                        pr_warn!(
-                            "appledrm: engine {} DPTX linkcfg wait timed out (continuing)\n",
-                            self.engine_idx
-                        );
-                        break;
-                    }
-                    CondVarTimeoutResult::Signal { .. } => break,
+            loop {
+                match st.link_state {
+                    LinkState::Up { epoch: e, .. } if e >= epoch => break,
+                    LinkState::Down => break,
+                    _ => {}
                 }
+                if rem == 0 {
+                    st.link_state = LinkState::Failed { epoch };
+                    pr_warn!(
+                        "appledrm: engine {} DPTX linkcfg wait timed out (epoch={})\n",
+                        self.engine_idx,
+                        epoch
+                    );
+                    break;
+                }
+                rem = self.waitq.wait_timeout(&mut st, rem);
             }
         }
         Ok(())
@@ -311,9 +368,11 @@ impl DptxService {
                 return Ok(());
             }
             st.connected = false;
-            st.link_configured = false;
+            st.link_state = LinkState::Down;
+            st.active_lanes = 0;
             st.port0_ch
         };
+        self.waitq.notify_all();
         let _ = self.set_hpd(ep, false);
         let _ = ep.send_service_call_padded(ch, 0, cmd::RELEASE_DISPLAY, &[], 16, 0, 16);
         Ok(())
@@ -357,7 +416,7 @@ impl DptxService {
 impl AfkEndpointHandler for DptxService {
     fn on_announce(&self, svc: &AnnouncedService) -> bool {
         let name = svc.name_str();
-        if !svc.compact && name != "dcpdptx-port-epic" && name != "AppleDCPDPTXRemotePort" {
+        if name != "dcpdptx-port-epic" && name != "AppleDCPDPTXRemotePort" {
             return true;
         }
         if svc.unit < 0 || svc.unit > 1 {
@@ -367,14 +426,12 @@ impl AfkEndpointHandler for DptxService {
         if svc.unit == 0 {
             st.port0_ch = svc.channel;
             st.port0_started = !svc.compact;
-            self.port0_ready.store(true, Ordering::Release);
         } else {
             st.port1_ch = svc.channel;
         }
-        st.announced_count = st.announced_count.saturating_add(1);
         drop(st);
         self.waitq.notify_all();
-        // On compact endpoints, defer starting port 0 until all ports announce (`dptxep.c:756`).
+        // On compact endpoints, defer starting port 0 until all ports announce.
         !(svc.compact && svc.unit == 0)
     }
 
@@ -384,25 +441,21 @@ impl AfkEndpointHandler for DptxService {
             st.port0_ch = 0;
             st.port0_started = false;
             st.connected = false;
-            st.link_configured = false;
-            self.port0_ready.store(false, Ordering::Release);
+            st.link_state = LinkState::Down;
+            st.active_lanes = 0;
         } else if st.port1_ch == channel {
             st.port1_ch = 0;
         }
+        drop(st);
+        self.waitq.notify_all();
     }
 
     fn on_call(&self, msg: &IncomingEpic<'_>, reply_out: &mut [u8]) -> Result<usize> {
-        let phy = self.attached_phy.lock().clone();
-        pr_info!(
-            "appledrm: engine {} DPTX AP call group={} cmd={} len={}\n",
-            self.engine_idx,
-            msg.group,
-            msg.command,
-            msg.payload.len()
-        );
+        let attached = self.attached_phy.lock().as_ref().map(|a| (a.phy.clone(), a.ufp_index));
+        let phy = attached.as_ref().map(|(p, _)| p.clone());
+        let ufp_index = attached.as_ref().map(|(_, u)| *u).unwrap_or(0);
 
         if msg.group == 1 {
-            // Group 1 (compact 80B record or Neo drive settings): echo prefix, clear retcode.
             if (msg.command == 3 || msg.command == 4) && msg.payload.len() >= 32 {
                 if let (Some(p), Ok(settings)) =
                     (phy.as_ref(), parse_neo_drive_request(msg.command, msg.payload))
@@ -426,12 +479,12 @@ impl AfkEndpointHandler for DptxService {
 
         match msg.command {
             apcall::ACTIVATE => {
-                pr_info!("appledrm: engine {} DPTX AP call ACTIVATE\n", self.engine_idx);
                 if let Some(p) = phy.as_ref() {
-                    if let Err(e) = p.activate(self.engine_idx) {
+                    if let Err(e) = p.activate(ufp_index) {
                         pr_err!(
-                            "appledrm: engine {} DPTX PHY activate failed: {:?}\n",
+                            "appledrm: engine {} DPTX PHY activate(ufp={}) failed: {:?}\n",
                             self.engine_idx,
+                            ufp_index,
                             e
                         );
                     }
@@ -490,7 +543,7 @@ impl AfkEndpointHandler for DptxService {
                 }
                 reply_out[..44].copy_from_slice(&msg.payload[..44]);
                 let st = self.inner.lock();
-                reply_out[..4].copy_from_slice(&st.lane_count.to_le_bytes());
+                reply_out[..4].copy_from_slice(&st.active_lanes.to_le_bytes());
                 reply_out[32..36].copy_from_slice(&st.drive_settings[0].to_le_bytes());
                 reply_out[36..40].copy_from_slice(&0u32.to_le_bytes());
                 reply_out[40..44].copy_from_slice(&st.drive_settings[1].to_le_bytes());
@@ -498,7 +551,7 @@ impl AfkEndpointHandler for DptxService {
             }
             apcall::WILL_CHANGE_LINK_CONFIG => Ok(reply_out.len()),
             apcall::DID_CHANGE_LINK_CONFIG => {
-                // Wait 10ms for PHY link config to settle (`dptxep.c:410`).
+                // Brief PHY link-config settle interval expected by firmware.
                 kernel::time::delay::fsleep(kernel::time::Delta::from_millis(10));
                 Ok(reply_out.len())
             }
@@ -541,12 +594,6 @@ impl AfkEndpointHandler for DptxService {
                     0 => 0,
                     _ => return Err(EINVAL),
                 };
-                pr_info!(
-                    "appledrm: engine {} DPTX SET_LINK_RATE raw={:#x} ({} Mbps)\n",
-                    self.engine_idx,
-                    raw,
-                    mbps
-                );
                 let mut retcode = 0u32;
                 let mut applied = raw;
                 if let Some(p) = phy.as_ref() {
@@ -574,7 +621,6 @@ impl AfkEndpointHandler for DptxService {
                     .as_ref()
                     .and_then(|p| p.max_lane_count().ok())
                     .unwrap_or(4);
-                self.inner.lock().lane_count = lanes;
                 reply_out[..4].copy_from_slice(&u32::from(lanes == 0).to_le_bytes());
                 reply_out[16..24].copy_from_slice(&(lanes as u64).to_le_bytes());
                 Ok(reply_out.len())
@@ -583,7 +629,7 @@ impl AfkEndpointHandler for DptxService {
                 if reply_out.len() < 32 {
                     return Err(EINVAL);
                 }
-                let lanes = self.inner.lock().lane_count;
+                let lanes = self.inner.lock().active_lanes;
                 reply_out[..4].copy_from_slice(&0u32.to_le_bytes());
                 reply_out[16..24].copy_from_slice(&(lanes as u64).to_le_bytes());
                 Ok(reply_out.len())
@@ -602,11 +648,6 @@ impl AfkEndpointHandler for DptxService {
                     msg.payload[22],
                     msg.payload[23],
                 ]) as u32;
-                pr_info!(
-                    "appledrm: engine {} DPTX SET_ACTIVE_LANE_COUNT lanes={}\n",
-                    self.engine_idx,
-                    lanes
-                );
                 let mut retcode = 0u32;
                 let mut applied = lanes;
                 if let Some(p) = phy.as_ref() {
@@ -621,18 +662,23 @@ impl AfkEndpointHandler for DptxService {
                         applied = 0;
                     }
                 }
+                let rate = self.active_link_rate.load(Ordering::Acquire);
                 {
                     let mut st = self.inner.lock();
                     if retcode == 0 {
-                        st.lane_count = applied;
-                    }
-                    if applied > 0 {
-                        st.link_configured = true;
+                        st.active_lanes = applied;
+                        if applied > 0 {
+                            st.link_state = LinkState::Up {
+                                epoch: st.link_epoch,
+                                rate,
+                                lanes: applied,
+                            };
+                        } else {
+                            st.link_state = LinkState::Down;
+                        }
                     }
                 }
-                if applied > 0 {
-                    self.waitq.notify_all();
-                }
+                self.waitq.notify_all();
                 reply_out[..4].copy_from_slice(&retcode.to_le_bytes());
                 reply_out[16..24].copy_from_slice(&(applied as u64).to_le_bytes());
                 Ok(reply_out.len())

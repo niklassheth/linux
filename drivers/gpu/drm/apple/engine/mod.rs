@@ -615,7 +615,10 @@ impl DcpEngine {
     /// - From `Unadopted` / `ColdOff`: powers domains + PMP + shared PMGR,
     ///   wakes RTKit, starts IOMFB & AFK endpoints, optionally attaches `phy`
     ///   before `SET_SHMEM`, and runs IOMFB startup.
-    pub(crate) fn wake_and_boot_with_phy(&self, phy: Option<Arc<dyn DptxPhyOps>>) -> Result<()> {
+    pub(crate) fn wake_and_boot_with_phy(
+        &self,
+        phy: Option<(Arc<dyn DptxPhyOps>, u32)>,
+    ) -> Result<()> {
         let mut pwr = self.power_lock.lock();
         self.wake_and_boot_locked(&mut pwr, phy)
     }
@@ -652,14 +655,14 @@ impl DcpEngine {
     fn wake_and_boot_locked(
         &self,
         pwr: &mut EnginePower,
-        phy: Option<Arc<dyn DptxPhyOps>>,
+        phy: Option<(Arc<dyn DptxPhyOps>, u32)>,
     ) -> Result<()> {
         self.sync_async_failure(pwr);
 
         match pwr.state {
             EngineState::Running => {
-                if let Some(p) = phy {
-                    self.attach_dptx_phy(p)?;
+                if let Some((p, ufp)) = phy {
+                    self.attach_dptx_phy(p, ufp)?;
                 }
                 return Ok(());
             }
@@ -731,8 +734,8 @@ impl DcpEngine {
                 self.id.0,
                 self.cfg.name
             );
-            if let Some(p) = phy {
-                self.attach_dptx_phy(p)?;
+            if let Some((p, ufp)) = phy {
+                self.attach_dptx_phy(p, ufp)?;
             }
         }
         Ok(())
@@ -744,6 +747,9 @@ impl DcpEngine {
         }
         pwr.recovery_attempts += 1;
         self.detach_dptx_phy();
+        if let Some(dptx) = self.dptx.as_ref() {
+            dptx.reset_for_cold_boot();
+        }
         self.iomfb.reset_for_cold_boot();
         for (_, afk) in self.afk_eps.iter() {
             afk.reset_for_cold_boot();
@@ -795,7 +801,7 @@ impl DcpEngine {
     fn cold_boot_locked(
         &self,
         pwr: &mut EnginePower,
-        phy: Option<Arc<dyn DptxPhyOps>>,
+        phy: Option<(Arc<dyn DptxPhyOps>, u32)>,
     ) -> Result<()> {
         self.power_fe(pwr, true)?;
         self.dev_rpm_power(pwr, true)?;
@@ -863,8 +869,8 @@ impl DcpEngine {
             }
         }
 
-        if let Some(p) = phy {
-            if let Err(e) = self.attach_dptx_phy(p) {
+        if let Some((p, ufp)) = phy {
+            if let Err(e) = self.attach_dptx_phy(p, ufp) {
                 pr_warn!(
                     "appledrm: engine {} initial attach_dptx_phy err: {:?}\n",
                     self.id.0,
@@ -884,15 +890,16 @@ impl DcpEngine {
         self.wake_and_boot_with_phy(None)
     }
 
-    /// Attaches a physical output port's DPTX PHY, waits for `dcpdptx-port-epic`
-    /// announcement (starting deferred compact port 0), and connects the port.
-    pub(crate) fn attach_dptx_phy(&self, phy: Arc<dyn DptxPhyOps>) -> Result<()> {
+    /// Attaches a physical output port's DPTX PHY with its crossbar `ufp_index`,
+    /// waits for `dcpdptx-port-epic` announcement (starting deferred compact port 0),
+    /// and connects the port.
+    pub(crate) fn attach_dptx_phy(&self, phy: Arc<dyn DptxPhyOps>, ufp_index: u32) -> Result<()> {
         let Some(dptx) = self.dptx.as_ref() else {
             return Ok(());
         };
         let (core, atc) = phy.dptx_target();
         let managed = phy.is_typec_managed();
-        dptx.attach_phy(phy);
+        dptx.attach_phy(phy, ufp_index);
         if let Some(ep) = self.afk_endpoint(self.cfg.dptx_endpoint) {
             dptx.wait_and_start_port0(ep, self.cfg.num_dptx_ports, 2000)?;
             dptx.connect_port(ep, core, atc, 0, managed)?;

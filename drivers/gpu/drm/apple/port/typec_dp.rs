@@ -267,8 +267,7 @@ impl OutputPort for TypecDpPort {
     fn link_state(&self) -> PortLinkState {
         PortLinkState {
             hpd: self.hpd.load(Ordering::Acquire),
-            irq: false,
-            dp_mode: self.dp_max_lanes.load(Ordering::Acquire),
+            dp_max_lanes: self.dp_max_lanes.load(Ordering::Acquire),
         }
     }
 

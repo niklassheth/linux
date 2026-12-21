@@ -513,7 +513,7 @@ fn port_event_locked(f: &DisplayFabric, port_id: PortId, hpd: bool, irq: bool, d
                     );
                 }
                 if let Some(eng) = get_engine(route.engine) {
-                    if let Err(e) = eng.wake_and_boot_with_phy(phy) {
+                    if let Err(e) = eng.wake_and_boot_with_phy(phy.map(|p| (p, route.ufp_index))) {
                         pr_err!(
                             "appledrm: engine {} wake_and_boot_with_phy failed: {:?}\n",
                             route.engine.0,
@@ -1057,7 +1057,7 @@ fn try_bind_kms() {
             };
             let ls = p.link_state();
             if ls.hpd {
-                let _ = initial_hpd_ports.push((p.id(), ls.dp_mode), GFP_KERNEL);
+                let _ = initial_hpd_ports.push((p.id(), ls.dp_max_lanes), GFP_KERNEL);
             }
         }
         (st.parent_dev, topo, initial_hpd_ports)
@@ -1453,7 +1453,7 @@ fn format_debug_status(w: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             p.name(),
             p.kind(),
             u8::from(ls.hpd),
-            ls.dp_mode,
+            ls.dp_max_lanes,
             mask,
             routed_eng.map(|e| e.0)
         )?;
@@ -1478,8 +1478,8 @@ fn handle_debug_port_hpd(reader: &mut UserSliceReader) -> Result {
     let port = get_port(pid).ok_or(ENODEV)?;
     let dp_mode = if hpd {
         let ls = port.link_state();
-        if ls.dp_mode != 0 {
-            ls.dp_mode
+        if ls.dp_max_lanes != 0 {
+            ls.dp_max_lanes
         } else {
             4
         }

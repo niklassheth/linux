@@ -18,7 +18,7 @@
 
 use core::mem::{offset_of, size_of};
 
-use crate::common::modes::nits_to_binary64;
+use crate::common::modes::milli_nits_to_binary64;
 use crate::hw::wire_common::*;
 use crate::wire::{Le32, Le64, WireWrite};
 
@@ -111,11 +111,11 @@ pub(crate) mod wire {
     unsafe impl WireWrite for SwapSubmitReq {}
 
     impl SwapRecord {
-        /// Encodes M4 binary64 nits brightness update into this swap record.
-        pub(crate) fn set_brightness(&mut self, nits: u32) {
+        /// Encodes M4 binary64 brightness update (in milli-nits) into this swap record.
+        pub(crate) fn set_brightness(&mut self, milli_nits: u32) {
             self.bl_update = Le32::new(1);
             self.bl_flags[1] = 1;
-            self.bl_nits = Le64::new(nits_to_binary64(nits));
+            self.bl_nits = Le64::new(milli_nits_to_binary64(milli_nits));
         }
     }
 }

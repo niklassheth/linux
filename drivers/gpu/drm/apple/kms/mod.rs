@@ -445,7 +445,7 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
     port_id: u32,
     planes: *const KmsPlaneDesc,
     nr_planes: u32,
-    has_ctm: bool,
+    ctm_changed: bool,
     ctm9: *const u64,
 ) -> i64 {
     let pid = PortId(port_id);
@@ -454,10 +454,15 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
         return ENODEV.to_errno() as i64;
     };
 
-    if has_ctm && !ctm9.is_null() && eng.cfg.supports_ctm {
-        // SAFETY: `ctm9` points to 9 `u64` DRM CTM entries when `has_ctm` is true.
-        let arr: &[u64; 9] = unsafe { &*(ctm9 as *const [u64; 9]) };
-        let req = build_ctm_matrix_req(Some(arr));
+    if ctm_changed && eng.cfg.supports_ctm {
+        let req = if !ctm9.is_null() {
+            // SAFETY: `ctm9` points to 9 `u64` DRM CTM entries when non-null.
+            let arr: &[u64; 9] = unsafe { &*(ctm9 as *const [u64; 9]) };
+            build_ctm_matrix_req(Some(arr))
+        } else {
+            // CTM property was cleared: restore identity matrix.
+            build_ctm_matrix_req(None)
+        };
         let _ = eng.iomfb.set_matrix(&req);
     }
 
@@ -465,8 +470,8 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
     let mut notch = 0u32;
     let port = coordinator::get_port(pid);
     if let Some(port) = port.as_ref() {
-        sub.brightness_nits = port.take_pending_nits();
-        sub.max_nits = port.panel_max_nits();
+        sub.brightness_milli_nits = port.take_pending_milli_nits();
+        sub.max_milli_nits = port.panel_max_milli_nits();
         notch = port.panel_notch_height();
     }
 
@@ -498,7 +503,7 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
                 port_id,
                 e
             );
-            if sub.brightness_nits.is_some() {
+            if sub.brightness_milli_nits.is_some() {
                 if let Some(port) = port.as_ref() {
                     port.restage_nits();
                 }

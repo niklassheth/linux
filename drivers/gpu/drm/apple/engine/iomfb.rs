@@ -51,10 +51,10 @@ use crate::wire::{Le32, Le64, WireRead, WireWrite};
 pub(crate) struct SwapSubmission {
     /// Active hardware surfaces (`0..=4`).
     pub(crate) surfaces: [Option<(SurfaceModern, u64, Rect, Rect)>; SWAP_SURFACES],
-    /// Optional brightness update in nits (staged asynchronously by panel controller).
-    pub(crate) brightness_nits: Option<u32>,
-    /// Maximum panel nits (used by M5 `LinearNitsWithPlanes` / `OledPanel`).
-    pub(crate) max_nits: u32,
+    /// Optional brightness update in fixed-point milli-nits (`1 nit = 1000 mNits`).
+    pub(crate) brightness_milli_nits: Option<u32>,
+    /// Maximum panel brightness in milli-nits (used by M5 `LinearNitsWithPlanes` / `OledPanel`).
+    pub(crate) max_milli_nits: u32,
     /// Set true when submitting a blank / clear frame.
     pub(crate) clear: bool,
 }
@@ -63,8 +63,8 @@ impl Default for SwapSubmission {
     fn default() -> Self {
         Self {
             surfaces: [None, None, None, None],
-            brightness_nits: None,
-            max_nits: 0,
+            brightness_milli_nits: None,
+            max_milli_nits: 0,
             clear: false,
         }
     }
@@ -275,9 +275,9 @@ impl SwapScratch {
                     first_swap,
                     use_timestamps,
                 );
-                if let Some(nits) = sub.brightness_nits {
+                if let Some(milli_nits) = sub.brightness_milli_nits {
                     if backlight_model == BacklightModel::Binary64Nits {
-                        req.swap.set_brightness(nits);
+                        req.swap.set_brightness(milli_nits);
                     }
                 }
                 // SAFETY: `m4::wire::SwapSubmitReq: WireWrite` is fully initialized.
@@ -320,11 +320,15 @@ impl SwapScratch {
                     first_swap,
                     use_timestamps,
                 );
-                if let Some(nits) = sub.brightness_nits {
+                if let Some(milli_nits) = sub.brightness_milli_nits {
                     match backlight_model {
                         BacklightModel::LinearNitsWithPlanes | BacklightModel::OledPanel => {
-                            req.swap
-                                .set_brightness(nits, sub.max_nits, first_swap, limit_changed);
+                            req.swap.set_brightness(
+                                milli_nits,
+                                sub.max_milli_nits,
+                                first_swap,
+                                limit_changed,
+                            );
                         }
                         BacklightModel::Binary64Nits => {}
                     }
@@ -1226,10 +1230,10 @@ impl IomfbCore {
         }
         let (first_swap, prev_surface_mask, use_timestamps, limit_changed) = {
             let st = self.state.lock();
-            let lim_chg = sub.brightness_nits.is_some()
-                && sub.max_nits != 0
+            let lim_chg = sub.brightness_milli_nits.is_some()
+                && sub.max_milli_nits != 0
                 && st.last_max_nits != 0
-                && st.last_max_nits != sub.max_nits;
+                && st.last_max_nits != sub.max_milli_nits;
             let vrr = st.active_mode.map_or(false, |m| m.mode_vrr);
             (!st.surfaces_cleared, st.active_surface_mask, vrr, lim_chg)
         };
@@ -1260,8 +1264,8 @@ impl IomfbCore {
         let mut st = self.state.lock();
         st.surfaces_cleared = true;
         st.active_surface_mask = new_surface_mask;
-        if sub.brightness_nits.is_some() && sub.max_nits != 0 {
-            st.last_max_nits = sub.max_nits;
+        if sub.brightness_milli_nits.is_some() && sub.max_milli_nits != 0 {
+            st.last_max_nits = sub.max_milli_nits;
         }
         Ok(swap_id)
     }
@@ -1278,7 +1282,7 @@ impl IomfbCore {
             &mut txn,
             &SwapSubmission {
                 clear: true,
-                brightness_nits: if keep_link { Some(0) } else { None },
+                brightness_milli_nits: if keep_link { Some(0) } else { None },
                 ..Default::default()
             },
         );

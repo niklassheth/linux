@@ -17,7 +17,7 @@
 
 use core::mem::{offset_of, size_of};
 
-use crate::common::modes::{nits_to_binary64, BINARY64_ONE};
+use crate::common::modes::{milli_nits_to_binary64, BINARY64_ONE};
 use crate::hw::wire_common::*;
 use crate::wire::{Le32, Le64, WireWrite};
 
@@ -143,23 +143,23 @@ pub(crate) mod wire {
         /// - Plain nits update: `bl_update = 1`, `bl_flags = [0; 6]`, `bl_nits` only.
         pub(crate) fn set_brightness(
             &mut self,
-            nits: u32,
-            maximum: u32,
+            milli_nits: u32,
+            maximum_milli_nits: u32,
             first_swap: bool,
             limit_changed: bool,
         ) {
-            self.bl_nits = Le64::new(nits_to_binary64(nits));
+            self.bl_nits = Le64::new(milli_nits_to_binary64(milli_nits));
             if first_swap {
                 self.bl_update = Le32::new(0x0001_0001);
                 self.bl_flags = [0, 1, 1, 1, 1, 0];
-                if maximum != 0 {
-                    self.bl_limit_nits = Le64::new(nits_to_binary64(maximum));
+                if maximum_milli_nits != 0 {
+                    self.bl_limit_nits = Le64::new(milli_nits_to_binary64(maximum_milli_nits));
                 }
                 self.bl_scale = Le64::new(BINARY64_ONE);
                 self.bl_scale_alt = Le64::new(BINARY64_ONE);
                 self.bl_scale_inverse = Le64::new(BINARY64_ONE);
-            } else if limit_changed && maximum != 0 {
-                let lim = Le64::new(nits_to_binary64(maximum));
+            } else if limit_changed && maximum_milli_nits != 0 {
+                let lim = Le64::new(milli_nits_to_binary64(maximum_milli_nits));
                 self.bl_update = Le32::new(1);
                 self.bl_flags = [1, 1, 0, 0, 0, 0];
                 self.bl_limit_nits_alt = lim;

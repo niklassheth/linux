@@ -61,8 +61,8 @@ pub(crate) trait OutputPort: Send + Sync {
         let _ = ufp_index;
         Ok(())
     }
-    /// Returns any pending non-blocking backlight target in nits (for panel ports).
-    fn take_pending_nits(&self) -> Option<u32> {
+    /// Returns any pending non-blocking backlight target in milli-nits (for panel ports).
+    fn take_pending_milli_nits(&self) -> Option<u32> {
         None
     }
     /// Stages the current backlight target again, so that the next swap
@@ -75,8 +75,8 @@ pub(crate) trait OutputPort: Send + Sync {
     fn has_fixed_sink(&self) -> bool {
         false
     }
-    /// Maximum brightness in nits if this port has an internal panel.
-    fn panel_max_nits(&self) -> u32 {
+    /// Maximum brightness in milli-nits if this port has an internal panel.
+    fn panel_max_milli_nits(&self) -> u32 {
         0
     }
     /// Physical panel dimensions `(width_mm, height_mm)` if known from DT.

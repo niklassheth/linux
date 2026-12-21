@@ -640,6 +640,7 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 	struct drm_pending_vblank_event *new_ev = NULL, *ev = NULL, *stale;
 	bool new_ev_ref = false, ev_ref = false, stale_ref = false;
 	u64 ctm9[9];
+	bool ctm_changed = false;
 	bool has_ctm = false;
 	unsigned long flags;
 	s64 swap;
@@ -647,11 +648,14 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 	if (!crtc->state->active)
 		return;
 
-	if (crtc->state->ctm && crtc->state->ctm->data) {
-		const struct drm_color_ctm *ctm = crtc->state->ctm->data;
+	if (crtc->state->color_mgmt_changed) {
+		ctm_changed = true;
+		if (crtc->state->ctm && crtc->state->ctm->data) {
+			const struct drm_color_ctm *ctm = crtc->state->ctm->data;
 
-		memcpy(ctm9, ctm->matrix, sizeof(ctm9));
-		has_ctm = true;
+			memcpy(ctm9, ctm->matrix, sizeof(ctm9));
+			has_ctm = true;
+		}
 	}
 
 	nr_planes = collect_planes(crtc, state, planes);
@@ -679,7 +683,7 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 
 	appledrm_crtc_send_event(ac, stale, stale_ref);
 
-	swap = appledrm_rs_crtc_flush(ac->idx, ac->active_port_id, planes, nr_planes, has_ctm,
+	swap = appledrm_rs_crtc_flush(ac->idx, ac->active_port_id, planes, nr_planes, ctm_changed,
 				      has_ctm ? ctm9 : NULL);
 
 	spin_lock_irqsave(&ac->event_lock, flags);

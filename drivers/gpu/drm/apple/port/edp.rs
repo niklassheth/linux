@@ -14,6 +14,7 @@ use kernel::{
     sync::{Arc, Mutex},
 };
 
+use crate::common::modes::MILLI_NITS_PER_NIT;
 use crate::coordinator;
 use crate::iface::ConnectorType;
 use crate::port::{OutputPort, PortId, PortKind, PortLinkState};
@@ -40,7 +41,8 @@ pub(crate) struct EdpPanelPort {
     notch_height: u32,
     max_nits: u32,
     is_oled: bool,
-    target_nits: AtomicU32,
+    /// Current target brightness in fixed-point milli-nits (`1 nit = 1000 mNits`).
+    target_milli_nits: AtomicU32,
     brightness_dirty: AtomicBool,
 }
 
@@ -221,7 +223,7 @@ impl EdpPanelPort {
                 notch_height,
                 max_nits,
                 is_oled,
-                target_nits: AtomicU32::new(initial),
+                target_milli_nits: AtomicU32::new(initial.saturating_mul(MILLI_NITS_PER_NIT)),
                 brightness_dirty: AtomicBool::new(true),
             }),
             GFP_KERNEL,
@@ -241,10 +243,10 @@ impl EdpPanelPort {
         }
     }
 
-    /// Consumes any staged brightness update to embed into the next swap record.
-    pub(crate) fn take_pending_nits_inner(&self) -> Option<u32> {
+    /// Consumes any staged brightness update (in milli-nits) to embed into the next swap record.
+    pub(crate) fn take_pending_milli_nits_inner(&self) -> Option<u32> {
         if self.brightness_dirty.swap(false, Ordering::AcqRel) {
-            Some(self.target_nits.load(Ordering::Acquire))
+            Some(self.target_milli_nits.load(Ordering::Acquire))
         } else {
             None
         }
@@ -315,8 +317,8 @@ impl OutputPort for EdpPanelPort {
         Ok(())
     }
 
-    fn take_pending_nits(&self) -> Option<u32> {
-        self.take_pending_nits_inner()
+    fn take_pending_milli_nits(&self) -> Option<u32> {
+        self.take_pending_milli_nits_inner()
     }
 
     fn restage_nits(&self) {
@@ -327,8 +329,8 @@ impl OutputPort for EdpPanelPort {
         true
     }
 
-    fn panel_max_nits(&self) -> u32 {
-        self.max_nits
+    fn panel_max_milli_nits(&self) -> u32 {
+        self.max_nits.saturating_mul(MILLI_NITS_PER_NIT)
     }
 
     fn panel_size_mm(&self) -> Option<(u32, u32)> {
@@ -351,13 +353,15 @@ impl OutputPort for EdpPanelPort {
     }
 
     fn on_backlight_set(&self, nits: u32) -> c_int {
-        let clamped = nits.min(self.max_nits);
-        self.target_nits.store(clamped, Ordering::Release);
+        let clamped_milli = nits
+            .min(self.max_nits)
+            .saturating_mul(MILLI_NITS_PER_NIT);
+        self.target_milli_nits.store(clamped_milli, Ordering::Release);
         self.brightness_dirty.store(true, Ordering::Release);
         0
     }
 
     fn on_backlight_get(&self) -> u32 {
-        self.target_nits.load(Ordering::Acquire)
+        self.target_milli_nits.load(Ordering::Acquire) / MILLI_NITS_PER_NIT
     }
 }

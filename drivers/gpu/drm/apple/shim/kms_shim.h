@@ -75,7 +75,7 @@ extern void appledrm_rs_crtc_disable(u32 crtc_idx, u32 port_id);
 /* Returns the id of the submitted swap, or a negative errno if none was submitted. */
 extern s64 appledrm_rs_crtc_flush(u32 crtc_idx, u32 port_id,
 				  const struct appledrm_kms_plane_desc *planes,
-				  u32 nr_planes, bool has_ctm, const u64 *ctm9);
+				  u32 nr_planes, bool ctm_changed, const u64 *ctm9);
 
 /* C KMS lifecycle & event entrypoints called from Rust */
 struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,

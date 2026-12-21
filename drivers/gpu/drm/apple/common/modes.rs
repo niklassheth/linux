@@ -7,26 +7,47 @@
 pub(crate) const MILLI_NITS_PER_NIT: u32 = 1000;
 
 /// Encodes a fixed-point `milli_nits` value (`milli_nits / 1000.0` nits) into
-/// IEEE-754 binary64 bits without using kernel floating-point registers.
+/// IEEE-754 binary64 bits without using kernel floating-point registers or
+/// 128-bit division helpers.
 #[inline]
 pub(crate) const fn milli_nits_to_binary64(milli_nits: u32) -> u64 {
     if milli_nits == 0 {
         return 0;
     }
-    // Scale by 2^70 before dividing by 1000 so even 1 mNit (0.001 nit) retains
-    // 60+ bits of significand for exact round-to-nearest IEEE-754 binary64.
-    let q = ((milli_nits as u128) << 70) / (MILLI_NITS_PER_NIT as u128);
-    let msb = 127 - (q.leading_zeros() as i32);
-    let mut exp = msb - 70;
-    let sig_shift = (msb - 52) as u32;
-    let half = 1u128 << (sig_shift - 1);
-    let mut mant = (q + half) >> sig_shift;
-    if mant == (1u128 << 53) {
+    let mut num: u64 = milli_nits as u64;
+    let mut den: u64 = MILLI_NITS_PER_NIT as u64;
+    let mut exp: i32 = 0;
+
+    while num < den {
+        num <<= 1;
+        exp -= 1;
+    }
+    while num >= (den << 1) {
+        den <<= 1;
+        exp += 1;
+    }
+
+    // Extract 54 bits (1 implicit + 52 mantissa + 1 rounding bit) via binary long division.
+    let mut rem = num;
+    let mut bits: u64 = 0;
+    let mut i = 0;
+    while i < 54 {
+        bits <<= 1;
+        if rem >= den {
+            rem -= den;
+            bits |= 1;
+        }
+        rem <<= 1;
+        i += 1;
+    }
+
+    let mut mant = (bits + 1) >> 1;
+    if mant == (1u64 << 53) {
         mant >>= 1;
         exp += 1;
     }
     let exp_bits = ((exp + 1023) as u64) << 52;
-    let frac = (mant as u64) & ((1u64 << 52) - 1);
+    let frac = mant & ((1u64 << 52) - 1);
     exp_bits | frac
 }
 

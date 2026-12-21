@@ -207,7 +207,8 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 				genpd->name, cur);
 	}
 
-	if (ps->gate_map && pstate == APPLE_PMGR_PS_PWRGATE) {
+	if ((ps->gate_map || (reg & APPLE_PMGR_AUTO_ENABLE)) &&
+	    pstate == APPLE_PMGR_PS_PWRGATE) {
 		/* Leave AUTO at the existing target before arming real gating. */
 		reg &= ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS);
 		ret = regmap_write(ps->regmap, ps->offset, reg);
@@ -217,9 +218,11 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 			!(cur & APPLE_PMGR_AUTO_ENABLE), 1, APPLE_PMGR_PS_SET_TIMEOUT);
 		if (ret)
 			return ret;
-		ret = apple_pmgr_gate_set(ps, false);
-		if (ret)
-			return ret;
+		if (ps->gate_map) {
+			ret = apple_pmgr_gate_set(ps, false);
+			if (ret)
+				return ret;
+		}
 	}
 
 	reg &= ~(APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_PS_RESET |

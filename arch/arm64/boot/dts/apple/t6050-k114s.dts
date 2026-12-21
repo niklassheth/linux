@@ -829,6 +829,10 @@
 	status = "okay";
 };
 
+&dcp_second_host_mbox {
+	status = "okay";
+};
+
 &dptxphy {
 	status = "okay";
 };

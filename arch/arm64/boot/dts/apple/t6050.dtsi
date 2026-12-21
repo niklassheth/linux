@@ -1375,11 +1375,23 @@
 			status = "disabled";
 		};
 
+		dcp_second_host_mbox: mailbox@4cae7c000 {
+			compatible = "apple,t8140-asc-proxy-mailbox";
+			reg = <0x4 0xcae7c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1047 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1050 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_disp_fe>;
+			status = "disabled";
+		};
+
 		dcp: dcp@48ae00000 {
 			phandle = <&dcp>;
 			compatible = "apple,t6050-dcp", "apple,dcp";
-			mboxes = <&dcp_mbox>;
-			mbox-names = "mbox";
+			mboxes = <&dcp_mbox>, <&dcp_second_host_mbox>;
+			mbox-names = "mbox", "second-host";
 			iommus = <&dcp_dart 23>;
 			power-domains = <&ps_disp_fe>, <&ps_disp_cpu>;
 			power-domain-names = "fe", "cpu";

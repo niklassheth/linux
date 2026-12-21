@@ -312,7 +312,8 @@
 		#reset-cells = <0>;
 		label = "disp_sys";
 		power-domains = <&ps_fab7_soc>;
-		apple,always-on;	/* first light only: drop once retained-park is validated */
+		/* Retained park drops to S0, but disp_cpu warm-resume still needs bring-up. */
+		apple,always-on;
 	};
 
 	ps_disp_fe: power-controller@198 {
@@ -322,7 +323,7 @@
 		#reset-cells = <0>;
 		label = "disp_fe";
 		power-domains = <&ps_disp_sys>;
-		apple,always-on;	/* first light only */
+		apple,always-on;
 	};
 
 	ps_disp_adma: power-controller@1a0 {
@@ -341,7 +342,7 @@
 		#reset-cells = <0>;
 		label = "disp_cpu";
 		power-domains = <&ps_disp_fe>;
-		apple,always-on;	/* first light only */
+		apple,always-on;
 	};
 
 	ps_apcie_phy_sw: power-controller@1b0 {

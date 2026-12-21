@@ -25,7 +25,7 @@ config DRM_APPLE_AUDIO
 	bool "DisplayPort/HDMI Audio support"
 	default y
 	depends on DRM_APPLE
-	depends on SND
+	depends on SND=y || SND=DRM_APPLE
 	select APPLE_SIO
 	select SND_PCM
 	select SND_DMAENGINE_PCM

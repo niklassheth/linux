@@ -32,6 +32,10 @@
 #define DCPAUD_ELEMENTS_MAXSIZE		(256 * 1024)
 #define DCPAUD_PRODUCTATTRS_MAXSIZE	1024
 
+struct appledrm_audio_caps {
+	bool retain_48k_link;
+};
+
 struct appledrm_audio {
 	struct list_head list;
 	struct device *dev;
@@ -45,6 +49,8 @@ struct appledrm_audio {
 
 	struct mutex lock;
 	struct work_struct plug_work;
+	u64 pending_plug_seq;
+	u64 handled_plug_seq;
 	bool pending_plug;
 	bool connected;
 	bool power_held;
@@ -506,49 +512,78 @@ static void appledrm_audio_plug_work_fn(struct work_struct *work)
 {
 	struct appledrm_audio *aud = container_of(work, struct appledrm_audio, plug_work);
 	struct snd_pcm_substream *substream = aud->substream;
-	bool connected, sync_stop = false;
 
-	mutex_lock(&aud->lock);
-	connected = aud->pending_plug;
-	mutex_unlock(&aud->lock);
-
-	if (connected) {
-		int ret = appledrm_rs_audio_open(aud->dcp_np);
-
-		if (ret < 0) {
-			dev_warn(aud->dev, "appledrm audio open failed: %d\n", ret);
-			return;
-		}
-	}
-
-	mutex_lock(&aud->lock);
-	if (!aud->card || aud->connected == connected) {
-		mutex_unlock(&aud->lock);
-		return;
-	}
-	aud->connected = connected;
-	if (connected) {
-		aud->connection_cookie++;
-		aud->open_cookie = aud->connection_cookie;
-	}
-	mutex_unlock(&aud->lock);
-
-	snd_jack_report(aud->jack, connected ? SND_JACK_AVOUT : 0);
-
-	if (!connected) {
-		snd_pcm_stream_lock(substream);
-		if (substream->runtime) {
-			snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
-			sync_stop = true;
-		}
-		snd_pcm_stream_unlock(substream);
-
-		if (sync_stop)
-			snd_dmaengine_pcm_sync_stop(substream);
+	for (;;) {
+		bool connected, was_connected;
+		u64 seq;
 
 		mutex_lock(&aud->lock);
-		aud->link_started = false;
+		if (!aud->card || aud->handled_plug_seq == aud->pending_plug_seq) {
+			mutex_unlock(&aud->lock);
+			return;
+		}
+		seq = aud->pending_plug_seq;
+		connected = aud->pending_plug;
+		was_connected = aud->connected;
 		mutex_unlock(&aud->lock);
+
+		/*
+		 * If an unplug+replug was coalesced into a newer generation
+		 * while connected, first tear down the previous session so
+		 * open PCM streams see XRUN and jack state transitions cleanly.
+		 */
+		if (connected && was_connected) {
+			snd_jack_report(aud->jack, 0);
+			snd_pcm_stream_lock(substream);
+			if (substream->runtime)
+				snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
+			snd_pcm_stream_unlock(substream);
+
+			mutex_lock(&aud->lock);
+			aud->connected = false;
+			aud->link_started = false;
+			mutex_unlock(&aud->lock);
+		}
+
+		if (connected) {
+			int ret = appledrm_rs_audio_open(aud->dcp_np);
+
+			if (ret < 0) {
+				dev_warn(aud->dev, "appledrm audio open failed: %d\n", ret);
+				mutex_lock(&aud->lock);
+				aud->handled_plug_seq = seq;
+				mutex_unlock(&aud->lock);
+				continue;
+			}
+		}
+
+		mutex_lock(&aud->lock);
+		if (!aud->card) {
+			mutex_unlock(&aud->lock);
+			return;
+		}
+		aud->handled_plug_seq = seq;
+		if (aud->connected == connected) {
+			mutex_unlock(&aud->lock);
+			continue;
+		}
+		aud->connected = connected;
+		if (connected)
+			aud->connection_cookie++;
+		mutex_unlock(&aud->lock);
+
+		snd_jack_report(aud->jack, connected ? SND_JACK_AVOUT : 0);
+
+		if (!connected) {
+			snd_pcm_stream_lock(substream);
+			if (substream->runtime)
+				snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
+			snd_pcm_stream_unlock(substream);
+
+			mutex_lock(&aud->lock);
+			aud->link_started = false;
+			mutex_unlock(&aud->lock);
+		}
 	}
 }
 
@@ -564,6 +599,7 @@ void appledrm_audio_notify_plug(const void *dcp_of_node, bool connected)
 		if (aud->dcp_np == dcp_of_node) {
 			mutex_lock(&aud->lock);
 			aud->pending_plug = connected;
+			aud->pending_plug_seq++;
 			mutex_unlock(&aud->lock);
 			schedule_work(&aud->plug_work);
 		}
@@ -601,8 +637,10 @@ static int appledrm_audio_probe(struct platform_device *pdev)
 	if (!aud->productattrs)
 		return -ENOMEM;
 
+	const struct appledrm_audio_caps *caps = device_get_match_data(dev);
+
 	aud->dev = dev;
-	aud->retain_48k_link = of_device_is_compatible(dev->of_node, "apple,t8132-dpaudio");
+	aud->retain_48k_link = caps ? caps->retain_48k_link : false;
 	mutex_init(&aud->lock);
 	INIT_WORK(&aud->plug_work, appledrm_audio_plug_work_fn);
 	platform_set_drvdata(pdev, aud);
@@ -707,7 +745,10 @@ static void appledrm_audio_remove(struct platform_device *pdev)
 	mutex_unlock(&appledrm_audio_list_lock);
 
 	cancel_work_sync(&aud->plug_work);
-	snd_card_free_when_closed(aud->card);
+	if (aud->card) {
+		snd_card_free(aud->card);
+		aud->card = NULL;
+	}
 
 	if (aud->link_started) {
 		appledrm_rs_audio_stop_link(aud->dcp_np);
@@ -728,8 +769,17 @@ static void appledrm_audio_remove(struct platform_device *pdev)
 	}
 }
 
+static const struct appledrm_audio_caps appledrm_audio_caps_default = {
+	.retain_48k_link = false,
+};
+
+static const struct appledrm_audio_caps appledrm_audio_caps_t8132 = {
+	.retain_48k_link = true,
+};
+
 static const struct of_device_id appledrm_audio_of_match[] = {
-	{ .compatible = "apple,dpaudio" },
+	{ .compatible = "apple,t8132-dpaudio", .data = &appledrm_audio_caps_t8132 },
+	{ .compatible = "apple,dpaudio", .data = &appledrm_audio_caps_default },
 	{}
 };
 

@@ -2864,36 +2864,77 @@ impl<'drm> GravityExecShared<'drm> {
                     }
                 }
                 RxReport::Timeout {
-                    asid,
-                    event_grid,
-                    ..
+                    asid, event_grid, ..
                 } => {
-                    for job in active.iter() {
-                        if *asid != 0 && u32::from(job.asid) != *asid {
-                            continue;
-                        }
-                        if job.render_flights.iter().any(|fl| {
-                            u32::from(fl.event_grid_ta) == *event_grid
-                                || u32::from(fl.event_grid_fr) == *event_grid
-                        }) || job
-                            .compute_flights
-                            .iter()
-                            .any(|cf| u32::from(cf.event_grid) == *event_grid)
-                        {
-                            pr_err!(
-                                "gravity: firmware timeout on active job={} vm={} asid={} grid={}\n",
-                                job.job_id,
-                                job.queue.vm().id(),
-                                job.asid,
-                                event_grid,
-                            );
-                        }
-                    }
+                    Self::report_fw_timeout(fw, active, *asid, *event_grid);
                 }
                 _ => {}
             }
         }
         Ok(any_rx)
+    }
+
+    /// Prefix marking the stage named by a firmware timeout report.
+    const fn hang_mark(matched: bool) -> &'static str {
+        if matched {
+            "* "
+        } else {
+            ""
+        }
+    }
+
+    /// Attribute a firmware timeout report to its job and snapshot every
+    /// in-flight stage, so victims queued behind the hang can be told apart.
+    ///
+    /// Dual-ASC firmware reports `asid == 0`. Event grids are allocated
+    /// device-wide, so the grid alone identifies the job in that case.
+    fn report_fw_timeout(
+        fw: &FirmwareSession,
+        active: &[ActiveJob<'drm>],
+        asid: u32,
+        event_grid: u32,
+    ) {
+        for job in active {
+            let asid_ok = asid == 0 || u32::from(job.asid) == asid;
+            let owner = job.queue.vm().owner();
+            for fl in job.render_flights.iter() {
+                let (ta, fr) = (u32::from(fl.event_grid_ta), u32::from(fl.event_grid_fr));
+                let stamp = |va| fw.read_fw_u32(va).unwrap_or(0);
+                let ts = |va| fw.read_fw_u64(va).unwrap_or(0);
+                let mark = Self::hang_mark(asid_ok && (ta == event_grid || fr == event_grid));
+                pr_err!(
+                    "gravity: hang: {}{} asid={} job={} render ta={} fr={} stamp=[{:#x},{:#x}]/{:#x} ts=[{:#x},{:#x},{:#x},{:#x}]\n",
+                    mark,
+                    owner,
+                    job.asid,
+                    job.job_id,
+                    ta,
+                    fr,
+                    stamp(fl.ta_driver_stamp_va),
+                    stamp(fl.fr_driver_stamp_va),
+                    fl.target_stamp,
+                    ts(fl.ta_ts_start_va),
+                    ts(fl.ta_ts_end_va),
+                    ts(fl.fr_ts_start_va),
+                    ts(fl.fr_ts_end_va),
+                );
+            }
+            for fl in job.compute_flights.iter() {
+                let mark = Self::hang_mark(asid_ok && u32::from(fl.event_grid) == event_grid);
+                pr_err!(
+                    "gravity: hang: {}{} asid={} job={} compute grid={} stamp={:#x}/{:#x} ts=[{:#x},{:#x}]\n",
+                    mark,
+                    owner,
+                    job.asid,
+                    job.job_id,
+                    fl.event_grid,
+                    fw.read_fw_u32(fl.driver_stamp_va).unwrap_or(0),
+                    fl.target_stamp,
+                    fw.read_fw_u64(fl.ts_start_va).unwrap_or(0),
+                    fw.read_fw_u64(fl.ts_end_va).unwrap_or(0),
+                );
+            }
+        }
     }
 
     /// IRQ-driven completion pass executed on `system_highpri_wq`.
@@ -3806,10 +3847,11 @@ impl<'drm> GravityExecShared<'drm> {
                 let fw = self.firmware.lock();
                 dev_err!(
                     dev,
-                    "{}: JobQueue job {} (seqno={}) timed out (queue={} cl={} render={} ms={}); quarantining VM ASID {}\n",
+                    "{}: JobQueue job {} (seqno={}) from {} timed out (queue={} cl={} render={} ms={}); quarantining VM ASID {}\n",
                     self.chip.name,
                     job.job_id,
                     job.jq_seqno,
+                    job.queue.vm().owner(),
                     job.queue.id(),
                     job.compute_flights.len(),
                     job.render_flights.len(),

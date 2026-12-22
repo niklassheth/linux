@@ -1539,11 +1539,47 @@ impl VmInner<'_> {
     }
 }
 
+/// Name and process ID of the process that created a [`Vm`].
+pub(crate) struct VmOwner {
+    comm: [u8; bindings::TASK_COMM_LEN as usize],
+    tgid: i32,
+}
+
+impl VmOwner {
+    fn current() -> Self {
+        let task = kernel::current!();
+        let leader = task.group_leader();
+        let mut comm = [0u8; bindings::TASK_COMM_LEN as usize];
+        // SAFETY: `leader` is a live task and `comm` is a fixed-size array embedded in
+        // `task_struct`. A concurrent rename can at worst tear the diagnostic string.
+        let src = unsafe { core::ptr::addr_of!((*leader.as_ptr()).comm).read_volatile() };
+        for (dst, c) in comm.iter_mut().zip(src.iter()) {
+            *dst = *c as u8;
+        }
+        Self {
+            comm,
+            tgid: task.tgid(),
+        }
+    }
+}
+
+impl kernel::fmt::Display for VmOwner {
+    fn fmt(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        for &c in self.comm.iter().take_while(|&&c| c != 0) {
+            let c = if c.is_ascii_graphic() { c as char } else { '?' };
+            core::fmt::Write::write_char(f, c)?;
+        }
+        write!(f, "[{}]", self.tgid)
+    }
+}
+
 /// Per-client GPU virtual memory address space owning a single live 16 KiB
 /// [`UatPageTable`] bound to the device's `'drm` registration lifetime.
 #[pin_data(PinnedDrop)]
 pub(crate) struct Vm<'drm> {
     vm_id: u32,
+    /// Process that created this VM, for hang and fault reports.
+    owner: VmOwner,
     uat_cfg: UatConfig,
     kernel_start: u64,
     kernel_end: u64,
@@ -1643,6 +1679,7 @@ impl<'drm> Vm<'drm> {
         Arc::pin_init(
             try_pin_init!(Self {
                 vm_id,
+                owner: VmOwner::current(),
                 uat_cfg,
                 kernel_start,
                 kernel_end,
@@ -1688,6 +1725,12 @@ impl<'drm> Vm<'drm> {
     #[inline]
     pub(crate) const fn id(&self) -> u32 {
         self.vm_id
+    }
+
+    /// Process that created this VM.
+    #[inline]
+    pub(crate) fn owner(&self) -> &VmOwner {
+        &self.owner
     }
 
     /// Borrow the mapped SGX MMIO bank for control-channel cache flushes.

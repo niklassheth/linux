@@ -542,6 +542,10 @@ pub(crate) struct ScheduledProfile {
     /// before subsequent render work or ticks are published.
     pub(crate) drain_control_before_render: bool,
     pub(crate) render_needs_drain: bool,
+    /// Never let compute from two address spaces overlap. On dual-ASC G17 a
+    /// job then sometimes never starts, and firmware stops the whole GPU. One
+    /// address space may still have several compute jobs in flight.
+    pub(crate) compute_single_asid: bool,
     /// Control opcode of `CloseContext`, or `None` if firmware cannot retire a queue context.
     pub(crate) close_context_opcode: Option<crate::fw::proto::ControlOpcode>,
     /// Rotating work-slot pool depth per scheduled compute/render lane (`8` on

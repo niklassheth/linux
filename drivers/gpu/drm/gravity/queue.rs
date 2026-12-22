@@ -235,6 +235,8 @@ pub(crate) struct ScheduledLanePool {
     pub(crate) rt_in_flight: usize,
     pub(crate) rt_draining: bool,
     pub(crate) rt_yield_once: bool,
+    /// ASID whose compute was refused because another ASID's was in flight.
+    compute_waiter: Option<u16>,
     clock: u64,
 }
 
@@ -248,6 +250,7 @@ impl ScheduledLanePool {
             rt_in_flight: 0,
             rt_draining: false,
             rt_yield_once: false,
+            compute_waiter: None,
             clock: 0,
         }
     }
@@ -348,6 +351,34 @@ impl ScheduledLanePool {
         let idx = self.compute.len() - 1;
         *hint = Some(idx);
         Ok((idx, &mut self.compute[idx]))
+    }
+
+    /// True if compute from `asid` must wait because another address space has
+    /// compute in flight (see [`crate::hw::ScheduledProfile::compute_single_asid`]).
+    ///
+    /// Once some other ASID has been refused, the current one gets no further
+    /// submissions either until it drains, so it cannot starve the waiter.
+    pub(crate) fn compute_must_wait(
+        &mut self,
+        prof: &crate::hw::ScheduledProfile,
+        asid: u16,
+    ) -> bool {
+        if !prof.compute_single_asid {
+            return false;
+        }
+        match self.compute.iter().find(|l| l.in_flight != 0) {
+            None => {
+                self.compute_waiter = None;
+                false
+            }
+            Some(lane) if lane.bound_asid == asid => {
+                self.compute_waiter.is_some_and(|waiter| waiter != asid)
+            }
+            Some(_) => {
+                self.compute_waiter = Some(asid);
+                true
+            }
+        }
     }
 
     /// Acquire or reuse a hardware render lane for `queue_id`.

@@ -2040,7 +2040,10 @@ impl<'drm> GravityExecShared<'drm> {
                                 return Ok(Some(ParsedCmd::Compute(parsed)));
                             }
                             lane_pool.rt_draining = false;
-                        } else if lane_pool.rt_in_flight != 0 || lane_pool.rt_draining {
+                        } else if lane_pool.rt_in_flight != 0
+                            || lane_pool.rt_draining
+                            || lane_pool.compute_must_wait(prof, job.asid)
+                        {
                             drop(lane_pool);
                             vm.release_compute_save_slot(save_slot_idx);
                             return Ok(Some(ParsedCmd::Compute(parsed)));
@@ -2264,7 +2267,10 @@ impl<'drm> GravityExecShared<'drm> {
                             Err(e) => return Err(e),
                         };
                     let mut lane_pool = self.slots.lane_pool().lock();
-                    if lane_pool.rt_in_flight != 0 || lane_pool.rt_draining {
+                    if lane_pool.rt_in_flight != 0
+                        || lane_pool.rt_draining
+                        || lane_pool.compute_must_wait(prof, job.asid)
+                    {
                         drop(lane_pool);
                         vm.release_compute_save_slot(save_slot_idx);
                         return Ok(Some(ParsedCmd::RenderL2Flush { vdm_barrier }));

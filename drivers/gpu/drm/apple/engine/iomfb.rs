@@ -57,6 +57,8 @@ pub(crate) struct SwapSubmission {
     pub(crate) max_milli_nits: u32,
     /// Set true when submitting a blank / clear frame.
     pub(crate) clear: bool,
+    /// Present as soon as the panel allows instead of on the fixed refresh grid.
+    pub(crate) vrr: bool,
 }
 
 impl Default for SwapSubmission {
@@ -66,6 +68,7 @@ impl Default for SwapSubmission {
             brightness_milli_nits: None,
             max_milli_nits: 0,
             clear: false,
+            vrr: false,
         }
     }
 }
@@ -216,15 +219,20 @@ impl IomfbState {
             .map(|_| range)
     }
 
-    /// Chooses the timestamps of a swap whose frame is ready at `ready`.
-    fn swap_timing(&self, ready: u64) -> SwapTiming {
+    /// Chooses the timestamps of a swap whose frame is ready at `ready`. With
+    /// `vrr`, present it at once; firmware enforces the panel's intervals.
+    fn swap_timing(&self, ready: u64, vrr: bool) -> SwapTiming {
         if let Some(range) = self.active_refresh_range() {
-            let target = fixed_presentation_deadline(
-                self.cb.swaps.last_timestamp,
-                ready,
-                self.cb.m3_timing.lead_time_nclks,
-                &range,
-            );
+            let target = if vrr {
+                ready
+            } else {
+                fixed_presentation_deadline(
+                    self.cb.swaps.last_timestamp,
+                    ready,
+                    self.cb.m3_timing.lead_time_nclks,
+                    &range,
+                )
+            };
             SwapTiming::Scheduled { target, ready }
         } else if self.active_mode.is_some_and(|m| m.mode_vrr) {
             SwapTiming::Constant
@@ -242,6 +250,7 @@ struct CbHost<'a> {
     deferred_hotplug: Option<bool>,
     deferred_swap: Option<(u32, u64, u64)>,
     deferred_timing: Option<(u64, u64)>,
+    vrr_caps_changed: bool,
     deferred_cb: Option<(DeferredCbKind, KVec<u8>)>,
     deferred_drop: Option<DcpBuffer>,
     notify_wq: bool,
@@ -980,6 +989,7 @@ impl IomfbCore {
             hotplug,
             swap_done,
             timing_update,
+            vrr_caps_changed,
             deferred_drop,
             notify_wq,
         ) = {
@@ -992,13 +1002,23 @@ impl IomfbCore {
             // and is not part of `IomfbState` itself.
             let shmem = unsafe { shmem_as_mut_slice(st.shmem_cpu) };
 
-            let (res, hotplug, swap_done, timing_update, deferred_cb, deferred_drop, notify_wq) = {
+            let (
+                res,
+                hotplug,
+                swap_done,
+                timing_update,
+                vrr_caps_changed,
+                deferred_cb,
+                deferred_drop,
+                notify_wq,
+            ) = {
                 let mut host = CbHost {
                     ops: &self.ops,
                     st: &mut st.cb,
                     deferred_hotplug: None,
                     deferred_swap: None,
                     deferred_timing: None,
+                    vrr_caps_changed: false,
                     deferred_cb: None,
                     deferred_drop: None,
                     notify_wq: false,
@@ -1023,6 +1043,7 @@ impl IomfbCore {
                     host.deferred_hotplug,
                     host.deferred_swap,
                     host.deferred_timing,
+                    host.vrr_caps_changed,
                     host.deferred_cb,
                     host.deferred_drop,
                     host.notify_wq,
@@ -1070,6 +1091,7 @@ impl IomfbCore {
                 hotplug,
                 swap_done,
                 timing_update,
+                vrr_caps_changed,
                 deferred_drop,
                 notify_wq,
             )
@@ -1093,6 +1115,9 @@ impl IomfbCore {
 
         if let Some((lead_nclks, period_nclks)) = timing_update {
             self.ops.on_timing_params(lead_nclks, period_nclks);
+        }
+        if vrr_caps_changed {
+            self.ops.on_vrr_caps_changed();
         }
         if let Some((swap_id, clock0, clock2)) = swap_done {
             self.ops.on_swap_complete(swap_id, clock0, clock2);
@@ -1470,6 +1495,23 @@ impl IomfbCore {
         effective_timing_nclks(&st.cb)
     }
 
+    /// Returns the refresh range of the active mode if it is a built-in panel's
+    /// variable refresh mode.
+    pub(crate) fn active_refresh_range(&self) -> Option<RefreshIntervals> {
+        self.state.lock().active_refresh_range()
+    }
+
+    /// Returns the firmware refresh range if any advertised timing mode uses it.
+    pub(crate) fn advertised_refresh_range(&self) -> Option<RefreshIntervals> {
+        let st = self.state.lock();
+        let range = st.cb.refresh_intervals;
+        st.cb
+            .timing_modes
+            .iter()
+            .any(|m| range.matches_mode(m.period_nclks()))
+            .then_some(range)
+    }
+
     /// Submits a multi-plane atomic swap (`swap_start` + `swap_submit`) as one
     /// transaction, returning its `swap_id`. Firmware reports completion of
     /// that `swap_id` through [`EngineTransportBridge::on_swap_complete`].
@@ -1511,7 +1553,7 @@ impl IomfbCore {
                 && sub.max_milli_nits != 0
                 && st.last_max_nits != 0
                 && st.last_max_nits != sub.max_milli_nits;
-            let timing = st.swap_timing(self.ops.cntvct_ticks());
+            let timing = st.swap_timing(self.ops.cntvct_ticks(), sub.vrr);
             (!st.surfaces_cleared, st.active_surface_mask, timing, lim_chg)
         };
         let disabled_mask = prev_surface_mask & !new_surface_mask;
@@ -2330,6 +2372,7 @@ fn cb_prop_end(
                     blob_len
                 );
                 host.st.timing_modes = modes;
+                host.vrr_caps_changed = true;
             }
             Err(_) => {
                 pr_warn!("IOMFB failed to parse TimingElements ({} B)\n", blob_len);
@@ -2621,6 +2664,7 @@ fn apply_property_dict(host: &mut CbHost<'_>, key_field: &[u8], dict_bytes: &[u8
     let key = &key_field[..key_nul];
     if key == b"IOMFBDisplayRefresh" {
         if let Some(intervals) = parse_refresh_intervals(dict_bytes) {
+            host.vrr_caps_changed |= host.st.refresh_intervals != intervals;
             host.st.refresh_intervals = intervals;
             let timing = effective_timing_nclks(host.st);
             if timing.0 != 0 || timing.1 != 0 {

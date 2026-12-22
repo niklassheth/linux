@@ -249,6 +249,46 @@ unsafe extern "C" fn appledrm_rs_connector_get_modes(
     written as c_int
 }
 
+/// Connector refresh range hook called by `shim/kms_shim.c`: reports the range
+/// in Hz if the port is a built-in panel with a variable refresh mode.
+#[no_mangle]
+unsafe extern "C" fn appledrm_rs_connector_get_vrr_range(
+    port_id: u32,
+    min_hz: *mut u32,
+    max_hz: *mut u32,
+) -> bool {
+    if min_hz.is_null() || max_hz.is_null() {
+        return false;
+    }
+    let pid = PortId(port_id);
+    if !coordinator::get_port(pid).is_some_and(|p| p.has_fixed_sink()) {
+        return false;
+    }
+    let Some(range) =
+        coordinator::engine_for_port(pid).and_then(|e| e.iomfb.advertised_refresh_range())
+    else {
+        return false;
+    };
+    let hz = |interval: u64| ((APPLE_FW_CLOCK_HZ + interval / 2) / interval) as u32;
+    // SAFETY: both pointers are non-null and writable for the duration of this call.
+    unsafe {
+        *min_hz = hz(range.maximum);
+        *max_hz = hz(range.minimum);
+    }
+    true
+}
+
+/// Returns the longest frame interval in nanoseconds of the port's active mode,
+/// or `0` if its refresh rate is fixed.
+#[no_mangle]
+extern "C" fn appledrm_rs_crtc_vrr_max_interval_ns(port_id: u32) -> u64 {
+    coordinator::engine_for_port(PortId(port_id))
+        .and_then(|e| e.iomfb.active_refresh_range())
+        .map_or(0, |r| {
+            r.maximum.saturating_mul(1_000_000_000) / APPLE_FW_CLOCK_HZ
+        })
+}
+
 /// CRTC `atomic_check` hook validating active mode and planes against `PlaneCaps`.
 ///
 /// Virtual CRTC slots (`0..nr_crtcs`) bind dynamically to any advertised port;
@@ -486,6 +526,7 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
     port_id: u32,
     planes: *const KmsPlaneDesc,
     nr_planes: u32,
+    vrr: bool,
     ctm_changed: bool,
     ctm9: *const u64,
 ) -> i64 {
@@ -515,7 +556,10 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
         }
     }
 
-    let mut sub = SwapSubmission::default();
+    let mut sub = SwapSubmission {
+        vrr,
+        ..Default::default()
+    };
     let mut notch = 0u32;
     let port = coordinator::get_port(pid);
     if let Some(port) = port.as_ref() {

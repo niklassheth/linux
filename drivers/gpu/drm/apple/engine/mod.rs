@@ -332,6 +332,10 @@ impl EngineTransportBridge {
         coordinator::notify_engine_timing_params(self.engine_id, lead_nclks, period_nclks);
     }
 
+    pub(crate) fn on_vrr_caps_changed(&self) {
+        coordinator::notify_vrr_caps_changed();
+    }
+
     pub(crate) fn on_swap_submitted(
         &self,
         swap_id: u32,

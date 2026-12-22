@@ -355,6 +355,7 @@ extern "C" {
     pub(crate) fn appledrm_kms_put(kms: *mut c_void);
     pub(crate) fn appledrm_kms_unregister(kms: *mut c_void);
     pub(crate) fn appledrm_kms_hotplug_event(kms: *mut c_void, port_id: u32);
+    pub(crate) fn appledrm_kms_vrr_caps_changed(kms: *mut c_void);
     pub(crate) fn appledrm_kms_update_timing(
         kms: *mut c_void,
         crtc_idx: u32,

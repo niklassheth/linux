@@ -1277,6 +1277,18 @@ pub(crate) fn notify_engine_hotplug(engine_id: EngineId, connected: bool) {
     }
 }
 
+/// Reports that firmware published new timing modes or a new refresh range.
+pub(crate) fn notify_vrr_caps_changed() {
+    let Some(f) = fabric() else {
+        return;
+    };
+    let Some(kms) = KmsRef::from_state(&f.state.lock()) else {
+        return;
+    };
+    // SAFETY: `kms` holds a `drm_dev_get()` ref; only schedules work.
+    unsafe { shim::appledrm_kms_vrr_caps_changed(kms.as_ptr()) };
+}
+
 /// Pushes firmware `M3TimingParameters` (`display-lead-time-nclks`,
 /// `subframe-duration-nclks`) to the active virtual CRTC driving `engine_id`.
 pub(crate) fn notify_engine_timing_params(

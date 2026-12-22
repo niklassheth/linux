@@ -111,6 +111,8 @@ struct appledrm_crtc {
 	u64 fw_period_nclks;
 	u64 fw_lead_ns;
 	u64 fw_period_ns;
+	/* Longest frame interval while variable refresh is on, otherwise 0. */
+	u64 vrr_max_ns;
 	s64 vblank_offset;
 	ktime_t vblank_last_ts;
 };
@@ -122,11 +124,13 @@ struct appledrm_connector {
 	u32 port_id;
 	u32 width_mm;
 	u32 height_mm;
+	bool vrr_capable;
 };
 
 struct appledrm_kms_handle {
 	struct drm_device drm;
 	struct work_struct hpd_work;
+	struct work_struct vrr_work;
 	unsigned long hpd_port_mask;
 	struct resource scanout_pool;
 	bool scanout_pool_attached;
@@ -155,6 +159,51 @@ static inline struct appledrm_crtc *to_apple_crtc(struct drm_crtc *c)
 static inline struct appledrm_connector *to_apple_conn(struct drm_connector *c)
 {
 	return container_of(c, struct appledrm_connector, base);
+}
+
+/*
+ * Update the variable refresh properties of a connector from the range that
+ * firmware published. Returns whether the capability changed.
+ */
+static bool appledrm_conn_update_vrr(struct appledrm_connector *ac)
+{
+	struct drm_connector *conn = &ac->base;
+	u32 min_hz = 0, max_hz = 0;
+	bool capable, changed;
+
+	lockdep_assert_held(&conn->dev->mode_config.mutex);
+
+	if (!conn->vrr_capable_property)
+		return false;
+
+	capable = appledrm_rs_connector_get_vrr_range(ac->port_id, &min_hz, &max_hz);
+	if (capable) {
+		conn->display_info.monitor_range.min_vfreq = min_hz;
+		conn->display_info.monitor_range.max_vfreq = max_hz;
+	}
+	changed = capable != ac->vrr_capable;
+	ac->vrr_capable = capable;
+	drm_connector_set_vrr_capable_property(conn, capable);
+	return changed;
+}
+
+/* Firmware can publish the refresh range after the modes were probed. */
+static void appledrm_vrr_work_fn(struct work_struct *work)
+{
+	struct appledrm_kms_handle *kms =
+		container_of(work, struct appledrm_kms_handle, vrr_work);
+	u32 i;
+
+	for (i = 0; i < kms->nr_ports; i++) {
+		struct appledrm_connector *ac = &kms->conns[i];
+		bool changed;
+
+		mutex_lock(&kms->drm.mode_config.mutex);
+		changed = appledrm_conn_update_vrr(ac);
+		mutex_unlock(&kms->drm.mode_config.mutex);
+		if (changed)
+			drm_kms_helper_connector_hotplug_event(&ac->base);
+	}
 }
 
 static u32 find_port_for_crtc_state(struct drm_atomic_commit *state, struct drm_crtc *crtc)
@@ -245,6 +294,10 @@ static u32 collect_planes(struct drm_crtc *crtc, struct drm_atomic_commit *state
  * the same 24 MHz SoC crystal. Each hardware completion anchors `vblank_base`
  * directly with no software PLL, and an absolute hrtimer projects idle ticks
  * on `vblank_base + N * vblank_period`.
+ *
+ * With variable refresh a frame may be presented at any subframe, so there is
+ * no grid to project. Vblanks then follow the hardware completions, and the
+ * hrtimer only provides a tick after the longest frame interval.
  */
 
 #define APPLE_FW_CLOCK_HZ		24000000ULL
@@ -289,6 +342,12 @@ static u64 effective_period(struct appledrm_crtc *ac)
 	return ac->fw_period_ns;
 }
 
+/* Interval of the vblanks that the hrtimer generates. */
+static u64 timer_period(struct appledrm_crtc *ac)
+{
+	return ac->vrr_max_ns ? ac->vrr_max_ns : effective_period(ac);
+}
+
 /* Forget the firmware timing of the mode that is being left. */
 static void appledrm_vblank_clear_fw_timing(struct appledrm_crtc *ac)
 {
@@ -299,6 +358,7 @@ static void appledrm_vblank_clear_fw_timing(struct appledrm_crtc *ac)
 	ac->fw_period_nclks = 0;
 	ac->fw_lead_ns = 0;
 	ac->fw_period_ns = 0;
+	ac->vrr_max_ns = 0;
 	spin_unlock_irqrestore(&ac->vblank_lock, flags);
 }
 
@@ -371,7 +431,7 @@ static void appledrm_vblank_reset(struct appledrm_crtc *ac)
 	spin_lock_irqsave(&ac->vblank_lock, flags);
 	ac->vblank_synced = false;
 	ac->vblank_last_ts = 0;
-	ac->vblank_period = effective_period(ac);
+	ac->vblank_period = timer_period(ac);
 	ac->vblank_offset = completion_offset(ac);
 	ac->vblank_base = ktime_get();
 	if (ac->vblank_enabled && ac->vblank_period) {
@@ -390,7 +450,7 @@ static int appledrm_crtc_enable_vblank(struct drm_crtc *crtc)
 
 	spin_lock_irqsave(&ac->vblank_lock, flags);
 	if (!ac->vblank_period) {
-		ac->vblank_period = effective_period(ac);
+		ac->vblank_period = timer_period(ac);
 		ac->vblank_offset = completion_offset(ac);
 		ac->vblank_last_ts = 0;
 		ac->vblank_base = ktime_get();
@@ -455,6 +515,27 @@ static bool appledrm_get_vblank_timestamp(struct drm_crtc *crtc, int *max_error,
 	return ok;
 }
 
+/*
+ * Switch between the fixed grid (@max_interval_ns = 0) and variable refresh.
+ * The last hardware anchor stays valid across the switch.
+ */
+static void appledrm_vblank_set_vrr(struct appledrm_crtc *ac, u64 max_interval_ns)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ac->vblank_lock, flags);
+	if (ac->vrr_max_ns != max_interval_ns) {
+		ac->vrr_max_ns = max_interval_ns;
+		ac->vblank_period = timer_period(ac);
+		if (ac->vblank_enabled && ac->vblank_period) {
+			ktime_t next = ktime_add_ns(grid_floor(ac, ktime_get()),
+						    ac->vblank_period);
+			hrtimer_start(&ac->vblank_timer, next, HRTIMER_MODE_ABS);
+		}
+	}
+	spin_unlock_irqrestore(&ac->vblank_lock, flags);
+}
+
 /* Anchor the grid to a swap completion with presentation time @present. */
 static void appledrm_vblank_completion(struct appledrm_crtc *ac, ktime_t present,
 				       bool from_hw_ts)
@@ -475,7 +556,7 @@ static void appledrm_vblank_completion(struct appledrm_crtc *ac, ktime_t present
 	expected = grid_nearest(ac, seen);
 	error = ktime_to_ns(ktime_sub(seen, expected));
 
-	if (!ac->vblank_synced || abs(error) > (s64)DCP_RESYNC_WINDOW(period)) {
+	if (!ac->vblank_synced || ac->vrr_max_ns || abs(error) > (s64)DCP_RESYNC_WINDOW(period)) {
 		ac->vblank_synced = true;
 		ac->vblank_base = seen;
 		if (ac->vblank_enabled) {
@@ -687,6 +768,7 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 	u32 nr_planes;
 	struct drm_pending_vblank_event *new_ev = NULL, *ev = NULL, *stale;
 	bool new_ev_ref = false, ev_ref = false, stale_ref = false;
+	u64 vrr_max_ns = 0;
 	u64 ctm9[9];
 	bool ctm_changed = false;
 	bool has_ctm = false;
@@ -707,6 +789,10 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 	}
 
 	nr_planes = collect_planes(crtc, state, planes);
+
+	if (crtc->state->vrr_enabled)
+		vrr_max_ns = appledrm_rs_crtc_vrr_max_interval_ns(ac->active_port_id);
+	appledrm_vblank_set_vrr(ac, vrr_max_ns);
 
 	if (crtc->state->event) {
 		/* Keep vblanks counting until the event is retired. */
@@ -731,8 +817,8 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 
 	appledrm_crtc_send_event(ac, stale, stale_ref);
 
-	swap = appledrm_rs_crtc_flush(ac->idx, ac->active_port_id, planes, nr_planes, ctm_changed,
-				      has_ctm ? ctm9 : NULL);
+	swap = appledrm_rs_crtc_flush(ac->idx, ac->active_port_id, planes, nr_planes,
+				      vrr_max_ns != 0, ctm_changed, has_ctm ? ctm9 : NULL);
 	if (ctm_changed && swap >= 0)
 		ac->ctm_dirty = false;
 
@@ -938,6 +1024,8 @@ static int appledrm_conn_get_modes(struct drm_connector *conn)
 		conn->display_info.width_mm = ac->width_mm;
 		conn->display_info.height_mm = ac->height_mm;
 	}
+	/* The EDID update above reset the range. */
+	appledrm_conn_update_vrr(ac);
 
 	kfree(descs);
 	return added;
@@ -1260,6 +1348,7 @@ int appledrm_kms_register(struct device *parent,
 	kms->nr_crtcs = topo->nr_crtcs;
 	kms->nr_ports = topo->nr_ports;
 	INIT_WORK(&kms->hpd_work, appledrm_hpd_work_fn);
+	INIT_WORK(&kms->vrr_work, appledrm_vrr_work_fn);
 
 	ret = drmm_mode_config_init(&kms->drm);
 	if (ret)
@@ -1344,6 +1433,12 @@ int appledrm_kms_register(struct device *parent,
 		drm_connector_helper_add(&ac->base, &appledrm_conn_helper_funcs);
 		ac->base.polled = DRM_CONNECTOR_POLL_HPD;
 		drm_connector_attach_encoder(&ac->base, &ac->encoder);
+
+		if (pi->connector_type == DRM_MODE_CONNECTOR_eDP) {
+			ret = drm_connector_attach_vrr_capable_property(&ac->base);
+			if (ret)
+				return ret;
+		}
 	}
 
 	ret = drm_vblank_init(&kms->drm, topo->nr_crtcs);
@@ -1389,6 +1484,7 @@ void appledrm_kms_unregister(struct appledrm_kms_handle *kms)
 	 */
 	drm_dev_unplug(&kms->drm);
 	cancel_work_sync(&kms->hpd_work);
+	cancel_work_sync(&kms->vrr_work);
 	drm_atomic_helper_shutdown(&kms->drm);
 	for (i = 0; i < kms->nr_crtcs; i++) {
 		appledrm_crtc_drain_pending_event(&kms->crtcs[i]);
@@ -1498,6 +1594,16 @@ void appledrm_kms_hotplug_event(struct appledrm_kms_handle *kms, u32 port_id)
 	drm_dev_exit(idx);
 }
 
+void appledrm_kms_vrr_caps_changed(struct appledrm_kms_handle *kms)
+{
+	int idx;
+
+	if (!kms || !drm_dev_enter(&kms->drm, &idx))
+		return;
+	schedule_work(&kms->vrr_work);
+	drm_dev_exit(idx);
+}
+
 void appledrm_kms_update_timing(struct appledrm_kms_handle *kms, u32 crtc_idx,
 				u64 lead_nclks, u64 period_nclks)
 {
@@ -1517,7 +1623,7 @@ void appledrm_kms_update_timing(struct appledrm_kms_handle *kms, u32 crtc_idx,
 	ac->fw_lead_ns = lead_nclks ? nclks_to_ns(lead_nclks) : 0;
 	ac->fw_period_ns = period_nclks ? nclks_to_ns(period_nclks) : 0;
 	if (ac->vblank_period || ac->fw_period_ns) {
-		ac->vblank_period = effective_period(ac);
+		ac->vblank_period = timer_period(ac);
 		ac->vblank_offset = completion_offset(ac);
 	}
 	spin_unlock_irqrestore(&ac->vblank_lock, flags);
@@ -1609,6 +1715,8 @@ void appledrm_kms_crtc_crashed(struct appledrm_kms_handle *kms, u32 crtc_idx)
 	 */
 	spin_lock_irqsave(&ac->vblank_lock, flags);
 	ac->vblank_synced = false;
+	ac->vrr_max_ns = 0;
+	ac->vblank_period = timer_period(ac);
 	spin_unlock_irqrestore(&ac->vblank_lock, flags);
 	drm_dev_exit(idx);
 }

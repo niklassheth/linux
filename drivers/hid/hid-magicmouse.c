@@ -174,6 +174,9 @@ struct magicmouse_input_ops {
  * @work: Workqueue to handle initialization retry for quirky devices.
  * @battery_timer: Timer for obtaining battery level information.
  * @input_ops: Input ops based on device type.
+ * @tlv_dev_time: Device timestamp of the last MTP TLV frame, in ns.
+ * @tlv_time_offset: Estimated offset from the device clock to the monotonic
+ *	clock, in ns.
  */
 struct magicmouse_sc {
 	struct input_dev *input;
@@ -201,6 +204,9 @@ struct magicmouse_sc {
 	struct delayed_work work;
 	struct timer_list battery_timer;
 	struct magicmouse_input_ops input_ops;
+
+	u64 tlv_dev_time;
+	s64 tlv_time_offset;
 };
 
 static int magicmouse_enable_multitouch(struct hid_device *hdev);
@@ -883,6 +889,7 @@ static int magicmouse_raw_event_neo_mtp(struct hid_device *hdev,
 }
 
 #define MTP_TLV_HDR_SIZE		31
+#define MTP_TLV_HDR_TIMESTAMP		7 /* le64, in us */
 #define MTP_TLV_CHUNK_HDR_SIZE		22
 #define MTP_TLV_CONTACT_SIZE		48
 #define MTP_TLV_RAD_TO_ORIENT		10430 /* 32768 / pi */
@@ -934,6 +941,41 @@ static s32 ieee754_f32_to_s32_shift(u32 bits, int shift)
 static s32 ieee754_f32_to_s32(u32 bits)
 {
 	return ieee754_f32_to_s32_shift(bits, 0);
+}
+
+/*
+ * Convert the device timestamp of a frame to the monotonic clock.
+ *
+ * Frames are sampled at a fixed rate but reach us with a variable delay, and
+ * sometimes back to back. Userspace derives the finger speed from the event
+ * times, so using the arrival time turns that delay into speed changes.
+ *
+ * The frame with the shortest delay gives the best estimate of the clock
+ * offset. Let the estimate grow by 61 ppm, more than the clocks can drift
+ * apart, so that the reported times never fall behind. After a long pause the
+ * first frames of a touch establish it again.
+ */
+static ktime_t magicmouse_tlv_timestamp(struct magicmouse_sc *msc, u64 dev_us)
+{
+	u64 dev_time = dev_us * NSEC_PER_USEC;
+	s64 now = ktime_get_ns();
+	s64 offset = now - (s64)dev_time;
+	s64 estimate = msc->tlv_time_offset;
+
+	/* Start over on the first frame and when the device clock was reset. */
+	if (!msc->tlv_dev_time || dev_time <= msc->tlv_dev_time) {
+		estimate = offset;
+	} else {
+		estimate += (dev_time - msc->tlv_dev_time) >> 14;
+		/* Also start over if the device clock was stopped. */
+		if (offset < estimate || offset - estimate > 100 * NSEC_PER_MSEC)
+			estimate = offset;
+	}
+
+	msc->tlv_dev_time = dev_time;
+	msc->tlv_time_offset = estimate;
+
+	return ns_to_ktime((s64)dev_time + estimate);
 }
 
 static int magicmouse_raw_event_tlv_mtp(struct hid_device *hdev,
@@ -996,6 +1038,9 @@ static int magicmouse_raw_event_tlv_mtp(struct hid_device *hdev,
 
 	if (!have_contacts && !have_button)
 		return 1;
+
+	input_set_timestamp(input, magicmouse_tlv_timestamp(msc,
+			    get_unaligned_le64(data + MTP_TLV_HDR_TIMESTAMP)));
 
 	if (have_contacts) {
 		for (i = 0; i < n_fingers; i++) {

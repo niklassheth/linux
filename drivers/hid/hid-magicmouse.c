@@ -1019,8 +1019,8 @@ static int magicmouse_raw_event_tlv_mtp(struct hid_device *hdev,
 				continue;
 
 			/* Convert µm to 0.01 mm (10 µm) units matching 0xd9 bounds. */
-			x = ieee754_f32_to_s32(get_unaligned_le32(f + 4)) / 10;
-			y = -(ieee754_f32_to_s32(get_unaligned_le32(f + 8)) / 10);
+			x = DIV_ROUND_CLOSEST(ieee754_f32_to_s32(get_unaligned_le32(f + 4)), 10);
+			y = -DIV_ROUND_CLOSEST(ieee754_f32_to_s32(get_unaligned_le32(f + 8)), 10);
 			major = clamp(ieee754_f32_to_s32(get_unaligned_le32(f + 20)) / 10,
 				      0, 5000);
 			minor = clamp(ieee754_f32_to_s32(get_unaligned_le32(f + 24)) / 10,

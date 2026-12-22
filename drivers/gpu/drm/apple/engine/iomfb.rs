@@ -219,6 +219,26 @@ impl IomfbState {
             .map(|_| range)
     }
 
+    /// Computes `(lead_time_nclks, frame_period_nclks)` from firmware's latest
+    /// `M3TimingParameters` and `IOMFBDisplayRefresh` dictionaries. On VRR panels
+    /// where `subframe-duration-nclks` is a finer subframe quantum (e.g. 240 Hz on
+    /// a 120 Hz max panel), clamp the default frame period up to `minimum`.
+    ///
+    /// In a variable refresh mode, firmware settles each subframe one refresh
+    /// step ahead. A swap that arrives later than that slips by a subframe or
+    /// more, even if it still meets `display-lead-time-nclks`.
+    fn effective_timing_nclks(&self) -> (u64, u64) {
+        let mut lead = self.cb.m3_timing.lead_time_nclks;
+        let mut period = self.cb.m3_timing.subframe_duration_nclks;
+        if period != 0 && self.cb.refresh_intervals.is_valid_vrr() {
+            period = period.max(self.cb.refresh_intervals.minimum);
+        }
+        if let Some(range) = self.active_refresh_range() {
+            lead = lead.max(range.step);
+        }
+        (lead, period)
+    }
+
     /// Chooses the timestamps of a swap whose frame is ready at `ready`. With
     /// `vrr`, present it at once; firmware enforces the panel's intervals.
     fn swap_timing(&self, ready: u64, vrr: bool) -> SwapTiming {
@@ -229,7 +249,7 @@ impl IomfbState {
                 fixed_presentation_deadline(
                     self.cb.swaps.last_timestamp,
                     ready,
-                    self.cb.m3_timing.lead_time_nclks,
+                    self.effective_timing_nclks().0,
                     &range,
                 )
             };
@@ -249,7 +269,7 @@ struct CbHost<'a> {
     st: &'a mut CbState,
     deferred_hotplug: Option<bool>,
     deferred_swap: Option<(u32, u64, u64)>,
-    deferred_timing: Option<(u64, u64)>,
+    timing_changed: bool,
     vrr_caps_changed: bool,
     deferred_cb: Option<(DeferredCbKind, KVec<u8>)>,
     deferred_drop: Option<DcpBuffer>,
@@ -988,7 +1008,7 @@ impl IomfbCore {
             enqueue_alloc,
             hotplug,
             swap_done,
-            timing_update,
+            timing_changed,
             vrr_caps_changed,
             deferred_drop,
             notify_wq,
@@ -1006,7 +1026,7 @@ impl IomfbCore {
                 res,
                 hotplug,
                 swap_done,
-                timing_update,
+                timing_changed,
                 vrr_caps_changed,
                 deferred_cb,
                 deferred_drop,
@@ -1017,7 +1037,7 @@ impl IomfbCore {
                     st: &mut st.cb,
                     deferred_hotplug: None,
                     deferred_swap: None,
-                    deferred_timing: None,
+                    timing_changed: false,
                     vrr_caps_changed: false,
                     deferred_cb: None,
                     deferred_drop: None,
@@ -1042,7 +1062,7 @@ impl IomfbCore {
                     res,
                     host.deferred_hotplug,
                     host.deferred_swap,
-                    host.deferred_timing,
+                    host.timing_changed,
                     host.vrr_caps_changed,
                     host.deferred_cb,
                     host.deferred_drop,
@@ -1090,7 +1110,7 @@ impl IomfbCore {
                 enqueue_alloc,
                 hotplug,
                 swap_done,
-                timing_update,
+                timing_changed,
                 vrr_caps_changed,
                 deferred_drop,
                 notify_wq,
@@ -1113,8 +1133,11 @@ impl IomfbCore {
             self.ack_wq.notify_all();
         }
 
-        if let Some((lead_nclks, period_nclks)) = timing_update {
-            self.ops.on_timing_params(lead_nclks, period_nclks);
+        if timing_changed {
+            let (lead_nclks, period_nclks) = self.timing_params();
+            if lead_nclks != 0 || period_nclks != 0 {
+                self.ops.on_timing_params(lead_nclks, period_nclks);
+            }
         }
         if vrr_caps_changed {
             self.ops.on_vrr_caps_changed();
@@ -1492,7 +1515,7 @@ impl IomfbCore {
     /// in 24 MHz ticks (zeros when firmware has not published active timing yet).
     pub(crate) fn timing_params(&self) -> (u64, u64) {
         let st = self.state.lock();
-        effective_timing_nclks(&st.cb)
+        st.effective_timing_nclks()
     }
 
     /// Returns the refresh range of the active mode if it is a built-in panel's
@@ -2646,19 +2669,6 @@ fn cb_get_uint_prop(
     Ok(CallbackAction::AckNow)
 }
 
-/// Computes `(lead_time_nclks, frame_period_nclks)` from firmware's latest
-/// `M3TimingParameters` and `IOMFBDisplayRefresh` dictionaries. On VRR panels
-/// where `subframe-duration-nclks` is a finer subframe quantum (e.g. 240 Hz on
-/// a 120 Hz max panel), clamp the default frame period up to `minimum`.
-fn effective_timing_nclks(st: &CbState) -> (u64, u64) {
-    let lead = st.m3_timing.lead_time_nclks;
-    let mut period = st.m3_timing.subframe_duration_nclks;
-    if period != 0 && st.refresh_intervals.is_valid_vrr() {
-        period = period.max(st.refresh_intervals.minimum);
-    }
-    (lead, period)
-}
-
 fn apply_property_dict(host: &mut CbHost<'_>, key_field: &[u8], dict_bytes: &[u8]) {
     let key_nul = key_field.iter().position(|&b| b == 0).unwrap_or(key_field.len());
     let key = &key_field[..key_nul];
@@ -2666,15 +2676,12 @@ fn apply_property_dict(host: &mut CbHost<'_>, key_field: &[u8], dict_bytes: &[u8
         if let Some(intervals) = parse_refresh_intervals(dict_bytes) {
             host.vrr_caps_changed |= host.st.refresh_intervals != intervals;
             host.st.refresh_intervals = intervals;
-            let timing = effective_timing_nclks(host.st);
-            if timing.0 != 0 || timing.1 != 0 {
-                host.deferred_timing = Some(timing);
-            }
+            host.timing_changed = true;
         }
     } else if key == b"M3TimingParameters" {
         if let Some(m3) = parse_m3_timing_params(dict_bytes) {
             host.st.m3_timing = m3;
-            host.deferred_timing = Some(effective_timing_nclks(host.st));
+            host.timing_changed = true;
         }
     }
 }

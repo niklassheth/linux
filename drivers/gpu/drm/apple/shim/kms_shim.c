@@ -647,17 +647,29 @@ static void appledrm_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomi
 		container_of(crtc->dev, struct appledrm_kms_handle, drm);
 	unsigned long flags;
 
+	/*
+	 * Blank and power down hardware first: iomfb.blank() submits a clear
+	 * swap and waits for its VBI swap_complete before powering off the
+	 * pipe, ensuring DISP0 has retired the old scanout buffers before
+	 * flip_done unblocks plane cleanup.
+	 */
+	appledrm_rs_crtc_disable(ac->idx, ac->active_port_id);
+
 	/* Flush any pending event before turning vblank off so its ref drops. */
 	appledrm_crtc_drain_pending_event(ac);
 
 	drm_crtc_vblank_off(crtc);
 	/* No DRM vblank lock is held here, so a running callback can be waited for. */
 	hrtimer_cancel(&ac->vblank_timer);
-	appledrm_rs_crtc_disable(ac->idx, ac->active_port_id);
 	appledrm_notify_backlight_leds(kms, ac->active_port_id, true);
 
+	/*
+	 * Only send the commit event when the CRTC stays off; on an in-place
+	 * mode switch (active -> active), atomic_flush owns the event for the
+	 * new mode's first swap.
+	 */
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
-	if (crtc->state->event) {
+	if (crtc->state->event && !crtc->state->active) {
 		drm_crtc_send_vblank_event(crtc, crtc->state->event);
 		crtc->state->event = NULL;
 	}
@@ -945,8 +957,28 @@ static const struct drm_mode_config_funcs appledrm_mode_config_funcs = {
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
+static void appledrm_atomic_commit_tail(struct drm_atomic_commit *state)
+{
+	struct drm_device *dev = state->dev;
+
+	drm_atomic_helper_commit_modeset_disables(dev, state);
+	drm_atomic_helper_commit_modeset_enables(dev, state);
+	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	drm_atomic_helper_fake_vblank(state);
+	drm_atomic_helper_commit_hw_done(state);
+
+	/*
+	 * DCP has no hardware vblank interrupt and retires scanout surfaces
+	 * asynchronously via swap_complete (D590/D594). Waiting on synthetic
+	 * hrtimer vblanks can return before firmware switches DISP0 off the old
+	 * framebuffers (and lets blocking modesets return before flip_done).
+	 */
+	drm_atomic_helper_wait_for_flip_done(dev, state);
+	drm_atomic_helper_cleanup_planes(dev, state);
+}
+
 static const struct drm_mode_config_helper_funcs appledrm_mode_config_helper_funcs = {
-	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
+	.atomic_commit_tail = appledrm_atomic_commit_tail,
 };
 
 #define APPLEDRM_DART_PAGE_SIZE 16384

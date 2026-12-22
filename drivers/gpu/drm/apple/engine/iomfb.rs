@@ -622,6 +622,7 @@ impl IomfbCore {
     /// Marks the IOMFB coprocessor crashed and wakes any blocked RPC waiters.
     pub(crate) fn mark_crashed(&self) {
         self.crashed.store(true, Ordering::Release);
+        drop(self.state.lock());
         self.ack_wq.notify_all();
     }
 
@@ -660,6 +661,7 @@ impl IomfbCore {
             st.cb.timing_modes.clear();
             st.cb.color_modes.clear();
             st.cb.prop_buf.clear();
+            st.cb.swaps = SwapTracker::new();
             st.surfaces_cleared = false;
             st.active_surface_mask = 0;
             st.power_state = 0;
@@ -764,13 +766,16 @@ impl IomfbCore {
     /// hotplug removal so the next plug populates a fresh mode catalog.
     pub(crate) fn mark_disconnected(&self) {
         self.connected_flag.store(false, Ordering::Release);
-        let mut st = self.state.lock();
-        st.cb.connected = false;
-        st.active_mode = None;
-        st.active_surface_mask = 0;
-        st.surfaces_cleared = false;
-        st.cb.timing_modes.clear();
-        st.cb.color_modes.clear();
+        {
+            let mut st = self.state.lock();
+            st.cb.connected = false;
+            st.active_mode = None;
+            st.active_surface_mask = 0;
+            st.surfaces_cleared = false;
+            st.cb.timing_modes.clear();
+            st.cb.color_modes.clear();
+        }
+        self.ack_wq.notify_all();
     }
 
     /// Dispatches one incoming 64-bit RTKit message received on `IOMFB_ENDPOINT` (`0x37`).
@@ -1541,25 +1546,78 @@ impl IomfbCore {
         Ok(swap_id)
     }
 
-    /// Clears the scanout surfaces, aborts queued swaps and powers the display
-    /// pipe off, as one transaction.
+    /// Waits on [`Self::ack_wq`] until firmware delivers `swap_complete` for
+    /// `swap_id` (submitted under `txn`), the sink disconnects, or `timeout_ms`
+    /// expires.
+    fn wait_swap_complete_locked(
+        &self,
+        _txn: &TxnGuard<'_>,
+        seq_before: u64,
+        swap_id: u32,
+        timeout_ms: u32,
+    ) -> bool {
+        let mut st = self.state.lock();
+        let mut remaining = msecs_to_jiffies(timeout_ms);
+        while !st.cb.swaps.has_completed(seq_before, swap_id) {
+            if st.offline
+                || !st.cb.connected
+                || self.crashed.load(Ordering::Acquire)
+                || st.shmem_cpu.is_null()
+            {
+                return false;
+            }
+            if remaining == 0 {
+                pr_warn!(
+                    "appledrm: engine {} timed out waiting for swap {} completion (last={})\n",
+                    self.ops.engine_id().0,
+                    swap_id,
+                    st.cb.swaps.last_swap_id,
+                );
+                return false;
+            }
+            remaining = self.ack_wq.wait_timeout(&mut st, remaining);
+        }
+        true
+    }
+
+    /// Clears the scanout surfaces, waits for firmware to retire the previous
+    /// scanout frame at VBI (`swap_complete`), aborts any remaining queued swaps
+    /// and powers the display pipe off, as one transaction.
     pub(crate) fn blank(&self) {
+        const CLEAR_SWAP_TIMEOUT_MS: u32 = 250;
+
         let mut txn = self.txn.lock();
-        {
+        let (need_wait, seq_before) = {
             let st = self.state.lock();
-            if st.power_state == 0 && !st.cb.connected {
+            if st.offline
+                || self.crashed.load(Ordering::Acquire)
+                || (st.power_state == 0 && !st.cb.connected)
+            {
                 return;
             }
-        }
+            (
+                st.power_state != 0 && st.active_mode.is_some() && st.cb.connected,
+                st.cb.swaps.completed_seq,
+            )
+        };
         let keep_link = self.cfg.blank_policy == BlankPolicy::KeepLinkZeroNits;
-        let _ = self.submit_swap_locked(
+        if let Ok(clear_swap_id) = self.submit_swap_locked(
             &mut txn,
             &SwapSubmission {
                 clear: true,
                 brightness_milli_nits: if keep_link { Some(0) } else { None },
                 ..Default::default()
             },
-        );
+        ) {
+            if need_wait {
+                let _ = self.wait_swap_complete_locked(
+                    &txn,
+                    seq_before,
+                    clear_swap_id,
+                    CLEAR_SWAP_TIMEOUT_MS,
+                );
+            }
+        }
         if keep_link {
             return;
         }
@@ -2657,6 +2715,7 @@ fn cb_swap_complete(
         ]);
         host.st.swaps.record_complete(swap_id, Some(clock2));
         host.deferred_swap = Some((swap_id, clock0, clock2));
+        host.notify_wq = true;
     }
     Ok(CallbackAction::AckNow)
 }

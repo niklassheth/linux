@@ -826,7 +826,7 @@ pub(crate) const SCHEDULED_PROFILE_G17S: ScheduledProfile = ScheduledProfile {
     render_ctrl_waits_rx: true,
     drain_control_before_render: false,
     render_needs_drain: false,
-    compute_single_asid: true,
+    single_active_asid: true,
     // M5 Pro macOS 27.3 firmware does not retire queue contexts via CloseContext;
     // reuse live registered lanes and defer work-slot reclamation.
     close_context_opcode: None,

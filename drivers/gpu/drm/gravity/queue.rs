@@ -162,6 +162,8 @@ pub(crate) struct RenderLaneState {
     pub(crate) storage: RenderQueueStorage,
     pub(crate) free_slots: KVec<usize>,
     pub(crate) next_slot_id: usize,
+    /// ASID of the work in flight, valid while `in_flight != 0`.
+    pub(crate) work_asid: u16,
     pub(crate) in_flight: usize,
     pub(crate) ordinal: u32,
     pub(crate) local_submits: u32,
@@ -235,8 +237,8 @@ pub(crate) struct ScheduledLanePool {
     pub(crate) rt_in_flight: usize,
     pub(crate) rt_draining: bool,
     pub(crate) rt_yield_once: bool,
-    /// ASID whose compute was refused because another ASID's was in flight.
-    compute_waiter: Option<u16>,
+    /// ASID whose work was refused because another ASID's was in flight.
+    asid_waiter: Option<u16>,
     clock: u64,
 }
 
@@ -250,7 +252,7 @@ impl ScheduledLanePool {
             rt_in_flight: 0,
             rt_draining: false,
             rt_yield_once: false,
-            compute_waiter: None,
+            asid_waiter: None,
             clock: 0,
         }
     }
@@ -353,29 +355,34 @@ impl ScheduledLanePool {
         Ok((idx, &mut self.compute[idx]))
     }
 
-    /// True if compute from `asid` must wait because another address space has
-    /// compute in flight (see [`crate::hw::ScheduledProfile::compute_single_asid`]).
+    /// True if work from `asid` must wait for another address space to drain
+    /// (see [`crate::hw::ScheduledProfile::single_active_asid`]).
     ///
-    /// Once some other ASID has been refused, the current one gets no further
+    /// Once some other ASID has been refused, the active one gets no further
     /// submissions either until it drains, so it cannot starve the waiter.
-    pub(crate) fn compute_must_wait(
+    pub(crate) fn asid_must_wait(
         &mut self,
         prof: &crate::hw::ScheduledProfile,
         asid: u16,
     ) -> bool {
-        if !prof.compute_single_asid {
+        if !prof.single_active_asid {
             return false;
         }
-        match self.compute.iter().find(|l| l.in_flight != 0) {
+        let compute = self.compute.iter().find(|l| l.in_flight != 0);
+        let render = self.render.iter().find(|l| l.in_flight != 0);
+        let active = compute
+            .map(|l| l.bound_asid)
+            .or_else(|| render.map(|l| l.work_asid));
+        match active {
             None => {
-                self.compute_waiter = None;
+                self.asid_waiter = None;
                 false
             }
-            Some(lane) if lane.bound_asid == asid => {
-                self.compute_waiter.is_some_and(|waiter| waiter != asid)
+            Some(active) if active == asid => {
+                self.asid_waiter.is_some_and(|waiter| waiter != asid)
             }
             Some(_) => {
-                self.compute_waiter = Some(asid);
+                self.asid_waiter = Some(asid);
                 true
             }
         }
@@ -469,6 +476,7 @@ impl ScheduledLanePool {
                 storage,
                 free_slots,
                 next_slot_id: 0,
+                work_asid: 0,
                 in_flight: 0,
                 ordinal: init_ordinal,
                 local_submits: 0,

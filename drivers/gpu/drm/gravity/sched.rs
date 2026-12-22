@@ -2042,7 +2042,7 @@ impl<'drm> GravityExecShared<'drm> {
                             lane_pool.rt_draining = false;
                         } else if lane_pool.rt_in_flight != 0
                             || lane_pool.rt_draining
-                            || lane_pool.compute_must_wait(prof, job.asid)
+                            || lane_pool.asid_must_wait(prof, job.asid)
                         {
                             drop(lane_pool);
                             vm.release_compute_save_slot(save_slot_idx);
@@ -2269,7 +2269,7 @@ impl<'drm> GravityExecShared<'drm> {
                     let mut lane_pool = self.slots.lane_pool().lock();
                     if lane_pool.rt_in_flight != 0
                         || lane_pool.rt_draining
-                        || lane_pool.compute_must_wait(prof, job.asid)
+                        || lane_pool.asid_must_wait(prof, job.asid)
                     {
                         drop(lane_pool);
                         vm.release_compute_save_slot(save_slot_idx);
@@ -2433,7 +2433,11 @@ impl<'drm> GravityExecShared<'drm> {
                 match &mut q_inner.backend {
                     QueueBackend::Scheduled(sched_q) => {
                         let mut lane_pool = self.slots.lane_pool().lock();
-                        if lane_pool.rt_in_flight != 0 || lane_pool.rt_draining {
+                        let prof = fw.chip().scheduled_profile().ok_or(EINVAL)?;
+                        if lane_pool.rt_in_flight != 0
+                            || lane_pool.rt_draining
+                            || lane_pool.asid_must_wait(prof, job.asid)
+                        {
                             return Ok(Some(ParsedCmd::Render(parsed)));
                         }
                         let (lane_idx, r_lane) = match lane_pool.acquire_render_lane(
@@ -2584,6 +2588,7 @@ impl<'drm> GravityExecShared<'drm> {
                                 r_lane.fr_inner_write = res.new_fr_inner_write;
                                 r_lane.first_on_queue = false;
                                 r_lane.sksm_bound = true;
+                                r_lane.work_asid = job.asid;
                                 lane_pool.total_render_in_flight += 1;
                                 q_inner.last_render_dep = Some(done_dep);
                                 let _ = job.batch_vdm_deps.push_within_capacity(done_dep);

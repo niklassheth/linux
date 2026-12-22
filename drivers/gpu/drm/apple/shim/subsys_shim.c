@@ -226,7 +226,6 @@ void appledrm_subsys_piodma_unmap(struct device *piodma_dev, struct device *dcp_
 #define APPLEDRM_SHARED_ENGINES		GENMASK(2, 0)
 
 static DEFINE_MUTEX(appledrm_shared_pmgr_lock);
-static bool appledrm_shared_pmgr_inited;
 
 int appledrm_subsys_mapping_context_init(struct device *dev)
 {
@@ -393,28 +392,33 @@ static int appledrm_parse_shared_pmgr(struct device *dev,
 	out->has_shared_pmgr = true;
 
 	guard(mutex)(&appledrm_shared_pmgr_lock);
-	if (!appledrm_shared_pmgr_inited) {
-		unsigned int c028 = 0, r4000 = 0, r9c14 = 0, c020 = 0, c024 = 0;
+	{
+		unsigned int c024 = 0;
 
-		regmap_read(map, out->shared_base + APPLEDRM_SHARED_ENABLE, &c028);
-		regmap_read(map, out->shared_base + APPLEDRM_SHARED_REQUEST, &r4000);
-		regmap_read(map, out->shared_base + APPLEDRM_SHARED_COUNT, &r9c14);
-		regmap_read(map, out->shared_base + APPLEDRM_SHARED_POWER, &c020);
-		regmap_read(map, out->shared_base + APPLEDRM_SHARED_CTRL, &c024);
-		dev_info(dev,
-			 "shared PMGR boot state: c028=%#x 4000=%#x 9c14=%#x c020=%#x c024=%#x\n",
-			 c028, r4000, r9c14, c020, c024);
-
-		/*
-		 * Write 0xc024 = 0x3 at most once at early init; runtime wake
-		 * and retire only touch 0xc028 -> 0x4000 -> 0x9c14 -> 0xc020.
-		 */
-		ret = regmap_update_bits(map, out->shared_base + APPLEDRM_SHARED_CTRL,
-					 APPLEDRM_SHARED_CTRL_EN,
-					 APPLEDRM_SHARED_CTRL_EN);
+		ret = regmap_read(map, out->shared_base + APPLEDRM_SHARED_CTRL, &c024);
 		if (ret)
 			return ret;
-		appledrm_shared_pmgr_inited = true;
+		if ((c024 & APPLEDRM_SHARED_CTRL_EN) != APPLEDRM_SHARED_CTRL_EN) {
+			unsigned int c028 = 0, r4000 = 0, r9c14 = 0, c020 = 0;
+
+			regmap_read(map, out->shared_base + APPLEDRM_SHARED_ENABLE, &c028);
+			regmap_read(map, out->shared_base + APPLEDRM_SHARED_REQUEST, &r4000);
+			regmap_read(map, out->shared_base + APPLEDRM_SHARED_COUNT, &r9c14);
+			regmap_read(map, out->shared_base + APPLEDRM_SHARED_POWER, &c020);
+			dev_info(dev,
+				 "shared PMGR init: c028=%#x 4000=%#x 9c14=%#x c020=%#x c024=%#x\n",
+				 c028, r4000, r9c14, c020, c024);
+
+			/*
+			 * Program 0xc024 |= 0x3 only when hardware does not already
+			 * have it set; runtime wake/retire only touch 0xc028..0xc020.
+			 */
+			ret = regmap_update_bits(map, out->shared_base + APPLEDRM_SHARED_CTRL,
+						 APPLEDRM_SHARED_CTRL_EN,
+						 APPLEDRM_SHARED_CTRL_EN);
+			if (ret)
+				return ret;
+		}
 	}
 	return 0;
 }
@@ -698,45 +702,18 @@ int appledrm_subsys_dart_retained_streams(struct device *dcp_dev,
 	return 0;
 }
 
-static const struct of_device_id appledrm_count_engines[] = {
-	{ .compatible = "apple,t8132-dcp" },
-	{ .compatible = "apple,t8132-dcpext" },
-	{ .compatible = "apple,t6040-dcp" },
-	{ .compatible = "apple,t6040-dcpext" },
-	{ .compatible = "apple,t6041-dcp" },
-	{ .compatible = "apple,t6041-dcpext" },
-	{ .compatible = "apple,t8142-dcp" },
-	{ .compatible = "apple,t8142-dcpext" },
-	{ .compatible = "apple,t6050-dcp" },
-	{ .compatible = "apple,t6050-dcpext" },
-	{}
-};
-
-static const struct of_device_id appledrm_count_ports[] = {
-	{ .compatible = "apple,display-port-hdmi" },
-	{ .compatible = "apple,display-port-typec" },
-	{ .compatible = "apple,display-port-edp" },
-	{ .compatible = "apple,display-port-oled" },
-	{}
-};
-
-void appledrm_subsys_expected_counts(u32 *nr_engines_out, u32 *nr_ports_out)
+u32 appledrm_subsys_count_available_of(const struct of_device_id *matches)
 {
 	struct device_node *np;
-	u32 ne = 0, np_cnt = 0;
+	u32 count = 0;
 
-	for_each_matching_node(np, appledrm_count_engines) {
+	if (!matches)
+		return 0;
+	for_each_matching_node(np, matches) {
 		if (of_device_is_available(np))
-			ne++;
+			count++;
 	}
-	for_each_matching_node(np, appledrm_count_ports) {
-		if (of_device_is_available(np))
-			np_cnt++;
-	}
-	if (nr_engines_out)
-		*nr_engines_out = ne;
-	if (nr_ports_out)
-		*nr_ports_out = np_cnt;
+	return count;
 }
 
 int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *out)
@@ -1264,13 +1241,19 @@ static void appledrm_bl_flush_work_fn(struct work_struct *work)
 static int appledrm_bl_update_status(struct backlight_device *bd)
 {
 	struct appledrm_bl_ctx *bl = bl_get_data(bd);
-	u32 target = backlight_is_blank(bd) ? 0 : bd->props.brightness;
 	int ret;
 
 	if (!bl || !bl->set_cb)
 		return 0;
+	/*
+	 * Panel blanking/power is owned by DRM CRTC atomic_disable/enable;
+	 * do not clobber the saved brightness to 0 when the backlight device
+	 * is blanked.
+	 */
+	if (backlight_is_blank(bd))
+		return 0;
 	/* Strictly non-blocking: stages target nits and queues async flush. */
-	ret = bl->set_cb(bl->ctx, target);
+	ret = bl->set_cb(bl->ctx, bd->props.brightness);
 	if (!ret && bl->flush_cb)
 		schedule_work(&bl->flush_work);
 	return ret;
@@ -1293,6 +1276,7 @@ static const struct backlight_ops appledrm_bl_ops = {
 struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 							    const char *name,
 							    u32 max_nits,
+							    u32 initial_nits,
 							    appledrm_bl_set_cb_t set_cb,
 							    appledrm_bl_get_cb_t get_cb,
 							    appledrm_bl_flush_cb_t flush_cb,
@@ -1317,7 +1301,7 @@ struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 	props.type = BACKLIGHT_RAW;
 	props.scale = BACKLIGHT_SCALE_LINEAR;
 	props.max_brightness = max_nits;
-	props.brightness = max_nits / 2;
+	props.brightness = min(initial_nits, max_nits);
 
 	bd = backlight_device_register(name, dev, bl, &appledrm_bl_ops, &props);
 	return IS_ERR(bd) ? NULL : bd;

@@ -128,7 +128,6 @@ struct appledrm_kms_handle {
 	struct drm_device drm;
 	struct work_struct hpd_work;
 	unsigned long hpd_port_mask;
-	unsigned long bad_link_port_mask;
 	struct resource scanout_pool;
 	bool scanout_pool_attached;
 	u32 nr_crtcs;
@@ -141,28 +140,11 @@ static void appledrm_hpd_work_fn(struct work_struct *work)
 {
 	struct appledrm_kms_handle *kms =
 		container_of(work, struct appledrm_kms_handle, hpd_work);
-	unsigned long bad_mask = xchg(&kms->bad_link_port_mask, 0);
 	unsigned long mask = xchg(&kms->hpd_port_mask, 0);
 	unsigned int i;
 
 	for_each_set_bit(i, &mask, kms->nr_ports)
 		drm_connector_helper_hpd_irq_event(&kms->conns[i].base);
-
-	for_each_set_bit(i, &bad_mask, kms->nr_ports) {
-		struct drm_connector *conn = &kms->conns[i].base;
-		bool already_bad;
-
-		drm_modeset_lock(&kms->drm.mode_config.connection_mutex, NULL);
-		already_bad = conn->state &&
-			      conn->state->link_status == DRM_MODE_LINK_STATUS_BAD;
-		drm_modeset_unlock(&kms->drm.mode_config.connection_mutex);
-
-		if (!already_bad) {
-			drm_connector_set_link_status_property(conn,
-							       DRM_MODE_LINK_STATUS_BAD);
-			drm_kms_helper_connector_hotplug_event(conn);
-		}
-	}
 }
 
 static inline struct appledrm_crtc *to_apple_crtc(struct drm_crtc *c)
@@ -628,12 +610,9 @@ static void appledrm_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic
 
 	fill_mode_desc(&cstate->adjusted_mode, &mode_desc);
 	ret = appledrm_rs_crtc_enable(ac->idx, ac->active_port_id, &mode_desc);
-	if (ret < 0) {
+	if (ret < 0)
 		drm_err(crtc->dev, "crtc %u port %u enable failed: %d\n",
 			ac->idx, ac->active_port_id, ret);
-		if (ret != -ENODEV)
-			appledrm_kms_set_link_status_bad(kms, ac->active_port_id);
-	}
 	appledrm_notify_backlight_leds(kms, ac->active_port_id, false);
 	ac->ctm_dirty = true;
 	appledrm_vblank_reset(ac);
@@ -1217,36 +1196,39 @@ out_put:
 	return ret;
 }
 
-struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
-						  const struct appledrm_kms_topology *topo)
+int appledrm_kms_register(struct device *parent,
+			  const struct appledrm_kms_topology *topo,
+			  struct appledrm_kms_handle **out)
 {
 	struct appledrm_kms_handle *kms;
 	u32 i, p;
 	int ret;
 
-	if (!parent || !topo || topo->nr_crtcs == 0 || topo->nr_crtcs > APPLEDRM_MAX_CRTCS ||
+	if (!parent || !topo || !out || topo->nr_crtcs == 0 ||
+	    topo->nr_crtcs > APPLEDRM_MAX_CRTCS ||
 	    topo->nr_ports > APPLEDRM_MAX_PORTS)
-		return ERR_PTR(-EINVAL);
+		return -EINVAL;
 
+	*out = NULL;
 	appledrm_remove_optional_boot_fb(parent);
 
 	ret = dma_set_mask_and_coherent(parent, DMA_BIT_MASK(42));
 	if (ret)
-		return ERR_PTR(ret);
+		return ret;
 
 	kms = devm_drm_dev_alloc(parent, &appledrm_driver, struct appledrm_kms_handle, drm);
 	if (IS_ERR(kms))
-		return kms;
+		return PTR_ERR(kms);
 
 	if (parent->of_node &&
 	    of_property_read_bool(parent->of_node, "apple,scanout-memory-is-nomap")) {
 		ret = appledrm_get_scanout_pool_resource(parent, &kms->scanout_pool);
 		if (ret)
-			return ERR_PTR(ret);
+			return ret;
 		ret = of_reserved_mem_device_init_by_name(parent, parent->of_node,
 							  "scanout-pool");
 		if (ret)
-			return ERR_PTR(ret);
+			return ret;
 		kms->scanout_pool_attached = true;
 	}
 
@@ -1256,7 +1238,7 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 
 	ret = drmm_mode_config_init(&kms->drm);
 	if (ret)
-		return ERR_PTR(ret);
+		return ret;
 
 	kms->drm.mode_config.min_width = 32;
 	kms->drm.mode_config.min_height = 32;
@@ -1290,7 +1272,7 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 							   appledrm_plane_modifiers, ptype,
 							   "dcp%u-plane%u", i, p);
 			if (IS_ERR(plane))
-				return ERR_CAST(plane);
+				return PTR_ERR(plane);
 
 			drm_plane_helper_add(plane, &appledrm_plane_helper_funcs);
 			drm_plane_create_blend_mode_property(plane,
@@ -1309,7 +1291,7 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 		ret = drmm_crtc_init_with_planes(&kms->drm, &ac->base, primary, NULL,
 						 &appledrm_crtc_funcs, "dcp-crtc-%u", i);
 		if (ret)
-			return ERR_PTR(ret);
+			return ret;
 
 		drm_crtc_helper_add(&ac->base, &appledrm_crtc_helper_funcs);
 		drm_crtc_enable_color_mgmt(&ac->base, 0, true, 0);
@@ -1327,12 +1309,12 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 		ret = drmm_encoder_init(&kms->drm, &ac->encoder, NULL, DRM_MODE_ENCODER_TMDS,
 					"dcp-enc-%u", pi->port_id);
 		if (ret)
-			return ERR_PTR(ret);
+			return ret;
 
 		ret = drmm_connector_init(&kms->drm, &ac->base, &appledrm_conn_funcs,
 					  pi->connector_type, NULL);
 		if (ret)
-			return ERR_PTR(ret);
+			return ret;
 
 		drm_connector_helper_add(&ac->base, &appledrm_conn_helper_funcs);
 		ac->base.polled = DRM_CONNECTOR_POLL_HPD;
@@ -1341,17 +1323,18 @@ struct appledrm_kms_handle *appledrm_kms_register(struct device *parent,
 
 	ret = drm_vblank_init(&kms->drm, topo->nr_crtcs);
 	if (ret)
-		return ERR_PTR(ret);
+		return ret;
 
 	drm_mode_config_reset(&kms->drm);
 
 	ret = drm_dev_register(&kms->drm, 0);
 	if (ret)
-		return ERR_PTR(ret);
+		return ret;
 
 	drm_kms_helper_poll_init(&kms->drm);
 	drm_client_setup(&kms->drm, NULL);
-	return kms;
+	*out = kms;
+	return 0;
 }
 
 void appledrm_kms_get(struct appledrm_kms_handle *kms)
@@ -1602,23 +1585,5 @@ void appledrm_kms_crtc_crashed(struct appledrm_kms_handle *kms, u32 crtc_idx)
 	spin_lock_irqsave(&ac->vblank_lock, flags);
 	ac->vblank_synced = false;
 	spin_unlock_irqrestore(&ac->vblank_lock, flags);
-	drm_dev_exit(idx);
-}
-
-void appledrm_kms_set_link_status_bad(struct appledrm_kms_handle *kms, u32 port_id)
-{
-	int idx;
-	u32 i;
-
-	if (!kms || !drm_dev_enter(&kms->drm, &idx))
-		return;
-
-	for (i = 0; i < kms->nr_ports; i++) {
-		if (kms->conns[i].port_id == port_id) {
-			set_bit(i, &kms->bad_link_port_mask);
-			schedule_work(&kms->hpd_work);
-			break;
-		}
-	}
 	drm_dev_exit(idx);
 }

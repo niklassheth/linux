@@ -192,6 +192,7 @@ impl EdpPanelPort {
                     dev_raw,
                     c"apple-panel-bl".as_char_ptr(),
                     max_nits,
+                    initial,
                     bl_set_cb,
                     bl_get_cb,
                     bl_flush_cb,

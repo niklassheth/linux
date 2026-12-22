@@ -978,13 +978,10 @@ impl DcpEngine {
                         drop(rtk);
 
                         self.detach_dptx_phy();
-                        if let Some(dptx) = self.dptx.as_ref() {
-                            dptx.reset_for_cold_boot();
-                        }
-                        self.iomfb.reset_for_cold_boot();
                         for (_, afk) in self.afk_eps.iter() {
-                            afk.reset_for_cold_boot();
+                            afk.free_ring();
                         }
+                        self.iomfb.free_all_dma();
                     });
                 }
                 return Err(EIO);
@@ -1125,7 +1122,7 @@ impl DcpEngine {
             drop(rtk);
 
             for (_, afk) in self.afk_eps.iter() {
-                afk.reset_for_cold_boot();
+                afk.free_ring();
             }
             self.iomfb.free_all_dma();
         });

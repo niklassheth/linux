@@ -449,7 +449,6 @@ pub(crate) struct IomfbCore {
     cfg: &'static ChipConfig,
     ops: Arc<EngineTransportBridge>,
     crashed: AtomicBool,
-    connected_flag: AtomicBool,
     /// Serializes whole outbound transactions (a modeset, a power change, a
     /// `swap_start` + `swap_submit` pair, the retirement notification) and
     /// owns the pre-allocated swap scratch buffer.
@@ -566,7 +565,6 @@ impl IomfbCore {
                 cfg,
                 ops,
                 crashed: AtomicBool::new(false),
-                connected_flag: AtomicBool::new(false),
                 txn <- kernel::new_mutex!(scratch, "dcp_iomfb_txn"),
                 state <- kernel::new_mutex!(st, "dcp_iomfb"),
                 ack_wq <- kernel::new_condvar!("dcp_iomfb_wq"),
@@ -623,57 +621,6 @@ impl IomfbCore {
     pub(crate) fn mark_crashed(&self) {
         self.crashed.store(true, Ordering::Release);
         drop(self.state.lock());
-        self.ack_wq.notify_all();
-    }
-
-    /// Resets IOMFB protocol state while the coprocessor is stopped so a fresh
-    /// cold boot can re-establish `SET_SHMEM` and run startup from scratch.
-    pub(crate) fn reset_for_cold_boot(&self) {
-        self.crashed.store(true, Ordering::Release);
-        {
-            let mut st = self.state.lock();
-            st.offline = true;
-            st.deferred_queue.clear();
-            st.alloc_queue.clear();
-        }
-        self.ack_wq.notify_all();
-        self.cancel_deferred_work_sync();
-
-        let _txn = self.txn.lock();
-        self.crashed.store(false, Ordering::Release);
-        self.connected_flag.store(false, Ordering::Release);
-        {
-            let mut st = self.state.lock();
-            st.offline = true;
-            st.fw_initialized = false;
-            st.deferred_queue.clear();
-            st.alloc_queue.clear();
-            st.ack_seq = [0; 6];
-            for buf in st.last_ack_buf.iter_mut() {
-                buf.clear();
-            }
-            for ch in st.channels.iter_mut() {
-                *ch = ChannelStack::new();
-            }
-            st.cb.mem.clear();
-            st.cb.boot_1_seen = false;
-            st.cb.connected = false;
-            st.cb.timing_modes.clear();
-            st.cb.color_modes.clear();
-            st.cb.prop_buf.clear();
-            st.cb.swaps = SwapTracker::new();
-            st.surfaces_cleared = false;
-            st.active_surface_mask = 0;
-            st.power_state = 0;
-            st.ever_powered_on = false;
-            st.active_mode = None;
-            if !st.shmem_cpu.is_null() {
-                // SAFETY: coprocessor is stopped and we hold `txn` + `state`.
-                unsafe {
-                    core::ptr::write_bytes(st.shmem_cpu, 0, SHMEM_SIZE);
-                }
-            }
-        }
         self.ack_wq.notify_all();
     }
 
@@ -734,9 +681,8 @@ impl IomfbCore {
     }
 
     /// Returns whether firmware reports a connected display sink.
-    #[inline]
     pub(crate) fn is_connected(&self) -> bool {
-        self.connected_flag.load(Ordering::Acquire)
+        self.state.lock().cb.connected
     }
 
     /// Waits until firmware reports a sink, for at most `timeout_ms`. Returns
@@ -765,7 +711,6 @@ impl IomfbCore {
     /// Marks the display sink disconnected and clears stale cached modes on
     /// hotplug removal so the next plug populates a fresh mode catalog.
     pub(crate) fn mark_disconnected(&self) {
-        self.connected_flag.store(false, Ordering::Release);
         {
             let mut st = self.state.lock();
             st.cb.connected = false;
@@ -1099,8 +1044,7 @@ impl IomfbCore {
             self.ops.on_swap_complete(swap_id, clock0, clock2);
         }
         if let Some(conn) = hotplug {
-            self.connected_flag.store(conn, Ordering::Release);
-            // Wake `wait_sink`.
+            // Wake `wait_sink` and any `blank()` clear-swap waiter.
             self.ack_wq.notify_all();
             self.ops.on_hotplug(conn);
         }

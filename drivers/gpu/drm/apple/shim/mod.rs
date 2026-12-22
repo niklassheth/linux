@@ -245,7 +245,9 @@ extern "C" {
     ) -> c_int;
     pub(crate) fn appledrm_subsys_dev_rpm_power(dev: *mut c_void, on: bool) -> c_int;
 
-    pub(crate) fn appledrm_subsys_expected_counts(nr_engines_out: *mut u32, nr_ports_out: *mut u32);
+    pub(crate) fn appledrm_subsys_count_available_of(
+        matches: *const kernel::bindings::of_device_id,
+    ) -> u32;
     pub(crate) fn appledrm_subsys_of_alias_read_u32(
         alias: *const c_char,
         prop: *const c_char,
@@ -336,6 +338,7 @@ extern "C" {
         dev: *mut c_void,
         name: *const c_char,
         max_nits: u32,
+        initial_nits: u32,
         set_cb: BlSetCallback,
         get_cb: BlGetCallback,
         flush_cb: BlFlushCallback,
@@ -346,7 +349,8 @@ extern "C" {
     pub(crate) fn appledrm_kms_register(
         parent: *mut c_void,
         topo: *const KmsTopology,
-    ) -> *mut c_void;
+        out: *mut *mut c_void,
+    ) -> c_int;
     pub(crate) fn appledrm_kms_get(kms: *mut c_void);
     pub(crate) fn appledrm_kms_put(kms: *mut c_void);
     pub(crate) fn appledrm_kms_unregister(kms: *mut c_void);
@@ -376,7 +380,6 @@ extern "C" {
         clock2_ticks: u64,
     );
     pub(crate) fn appledrm_kms_crtc_crashed(kms: *mut c_void, crtc_idx: u32);
-    pub(crate) fn appledrm_kms_set_link_status_bad(kms: *mut c_void, port_id: u32);
     pub(crate) fn appledrm_kms_commit_crtc(kms: *mut c_void, crtc_idx: u32) -> c_int;
     pub(crate) fn appledrm_kms_suspend(kms: *mut c_void) -> c_int;
     pub(crate) fn appledrm_kms_resume(kms: *mut c_void) -> c_int;

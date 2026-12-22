@@ -351,22 +351,14 @@ impl AfkEndpoint {
         self.tx.on_endpoint_dead();
     }
 
-    /// Resets the endpoint back to `Down` while the coprocessor is stopped,
-    /// freeing any previous ring allocation so a fresh cold boot can re-handshake.
-    pub(crate) fn reset_for_cold_boot(&self) {
+    /// Marks the endpoint terminally dead and frees its DMA ring allocation
+    /// while the coprocessor is stopped (dead-engine teardown or unbind).
+    pub(crate) fn free_ring(&self) {
         let old_buf = {
             let mut st = self.state.lock();
             st.fail_all_waiters(ENODEV);
             st.pending_replies.clear();
-            st.ep_state = EpState::Down;
-            st.buf_tag = 0;
-            st.tx_layout = None;
-            st.rx_layout = None;
-            st.tx_wptr = 0;
-            st.rx_rptr = 0;
-            st.start_sent = false;
-            st.compact_tx_seq = 0;
-            st.frag_state.reset();
+            st.ep_state = EpState::Dead;
             st.frag_buf = None;
             st.control_reply = None;
             st.buf.take()

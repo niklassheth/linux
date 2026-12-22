@@ -1407,7 +1407,13 @@ pub(crate) fn notify_engine_crashed(engine_id: EngineId) {
     let _ = workqueue::system_dfl().enqueue::<_, 1>(f);
 }
 
-/// Asynchronous coordinator-owned crash failover worker.
+/// Asynchronous coordinator-owned dead-engine teardown worker.
+///
+/// Contains a crashed engine without trying to hot-failover live outputs:
+/// releases its crossbar route (if any), stops/powers down the dead engine so
+/// Linux stays responsive, and emits a normal connector hotplug event so
+/// userspace drops the dead output (a cable replug will route to a healthy
+/// engine through normal hotplug).
 fn run_crash_recovery(f: &DisplayFabric) {
     loop {
         let engine_id = {
@@ -1421,7 +1427,7 @@ fn run_crash_recovery(f: &DisplayFabric) {
             }
         };
 
-        let target = {
+        let (eng, port_info) = {
             let st = f.state.lock();
             let eng = st.engines.iter().find(|e| e.id == engine_id).cloned();
             let port_info = st.xbar.port_for_engine(engine_id).and_then(|pid| {
@@ -1435,11 +1441,8 @@ fn run_crash_recovery(f: &DisplayFabric) {
             (eng, port_info)
         };
 
-        let (eng, Some((pid, port_lock))) = target else {
-            continue;
-        };
-
-        let (kms_ref, rerouted_eng) = {
+        let mut notify_port: Option<(KmsRef, PortId)> = None;
+        if let Some((pid, port_lock)) = port_info {
             let _guard = port_lock.lock();
             let snap = {
                 let mut st = f.state.lock();
@@ -1447,33 +1450,26 @@ fn run_crash_recovery(f: &DisplayFabric) {
                     None
                 } else {
                     let _ = st.xbar.release_route(pid);
-                    let mut max_lanes = 0u32;
                     let mut port_arc = None;
                     if let Some(rp) = st.ports.iter_mut().find(|p| p.port.id() == pid) {
-                        max_lanes = rp.active_max_lanes;
                         rp.active_max_lanes = 0;
                         port_arc = Some(rp.port.clone());
                     }
-                    port_arc.map(|p| (p, max_lanes, KmsRef::from_state(&st)))
+                    port_arc.map(|p| (p, KmsRef::from_state(&st)))
                 }
             };
-            let Some((port, max_lanes, kms)) = snap else {
-                continue;
-            };
-
-            let _ = port.sleep_phy();
-            if let Some(ref e) = eng {
-                e.disable_output();
-                e.detach_dptx_phy();
-                e.iomfb.mark_disconnected();
+            if let Some((port, kms)) = snap {
+                let _ = port.sleep_phy();
+                if let Some(ref e) = eng {
+                    e.disable_output();
+                    e.detach_dptx_phy();
+                    e.iomfb.mark_disconnected();
+                }
+                if let Some(kms) = kms {
+                    notify_port = Some((kms, pid));
+                }
             }
-
-            // Re-run plug path to fail over onto any remaining healthy idle engine
-            // (with PHY attached!).
-            let _ = handle_port_plug(f, pid, max_lanes);
-            let new_eng = f.state.lock().xbar.engine_for_port(pid);
-            (kms, new_eng)
-        };
+        }
 
         // Power down the dead engine cleanly now that its route has been released.
         if let Some(ref e) = eng {
@@ -1488,27 +1484,15 @@ fn run_crash_recovery(f: &DisplayFabric) {
             }
         }
 
-        if let Some(kms) = kms_ref {
-            if let Some(new_eid) = rerouted_eng {
-                pr_info!(
-                    "appledrm: engine {} crashed on port {}; routed to engine {}, setting link-status BAD\n",
-                    engine_id.0,
-                    pid.0,
-                    new_eid.0
-                );
-                // SAFETY: marks connector `link-status = BAD` on transition and emits uevent.
-                unsafe { shim::appledrm_kms_set_link_status_bad(kms.as_ptr(), pid.0) };
-            } else {
-                pr_warn!(
-                    "appledrm: engine {} crashed on port {}; no usable failover engine available\n",
-                    engine_id.0,
-                    pid.0
-                );
-                // SAFETY: notifies connector status change without entering a BAD modeset loop.
-                unsafe { shim::appledrm_kms_hotplug_event(kms.as_ptr(), pid.0) };
-            }
+        if let Some((kms, pid)) = notify_port {
+            pr_warn!(
+                "appledrm: engine {} crashed on port {}; output detached\n",
+                engine_id.0,
+                pid.0
+            );
+            // SAFETY: notifies userspace that the dead engine's port is gone.
+            unsafe { shim::appledrm_kms_hotplug_event(kms.as_ptr(), pid.0) };
         }
-        reconcile_waiting_ports(f);
     }
 }
 
@@ -1580,9 +1564,9 @@ fn try_bind_kms() {
     // Call `appledrm_kms_register` OUTSIDE `f.state` lock because `drm_client_setup`
     // immediately invokes `connector_detect` / `get_modes` callbacks into Rust.
     // SAFETY: `parent_dev` is the bound `apple,display-subsystem` platform device.
-    let handle = unsafe { shim::appledrm_kms_register(parent_dev, &topo) };
-    // Linux `IS_ERR_OR_NULL`: error pointers occupy `[usize::MAX - 4095, usize::MAX]`.
-    if !handle.is_null() && (handle as usize) < (usize::MAX - 4095) {
+    let mut handle = core::ptr::null_mut();
+    let ret = unsafe { shim::appledrm_kms_register(parent_dev, &topo, &mut handle) };
+    if ret == 0 && !handle.is_null() {
         let dbg = create_debugfs().ok();
         {
             let mut st = f.state.lock();
@@ -1595,7 +1579,7 @@ fn try_bind_kms() {
             topo.nr_ports
         );
     } else {
-        pr_err!("appledrm: appledrm_kms_register failed: {:p}\n", handle);
+        pr_err!("appledrm: appledrm_kms_register failed: {}\n", ret);
         return;
     }
 
@@ -1816,12 +1800,17 @@ impl platform::Driver for DisplayFabricDriver {
         pdev: &'bound platform::Device<Core<'_>>,
         _info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
-        let mut expected_engines = 0u32;
-        let mut expected_ports = 0u32;
-        // SAFETY: counts available DT engine and port nodes.
-        unsafe {
-            shim::appledrm_subsys_expected_counts(&mut expected_engines, &mut expected_ports);
-        }
+        let eng_table = <crate::engine::DcpEngineDriver as platform::Driver>::OF_ID_TABLE
+            .map_or(core::ptr::null(), |t| t.as_ptr());
+        let port_table = <DisplayPortDriver as platform::Driver>::OF_ID_TABLE
+            .map_or(core::ptr::null(), |t| t.as_ptr());
+        // SAFETY: `OF_ID_TABLE` pointers are static, sentinel-terminated `of_device_id` tables.
+        let (expected_engines, expected_ports) = unsafe {
+            (
+                shim::appledrm_subsys_count_available_of(eng_table),
+                shim::appledrm_subsys_count_available_of(port_table),
+            )
+        };
         if let Some(f) = fabric() {
             let st = f.state.lock();
             if (st.engines.len() as u32) < expected_engines

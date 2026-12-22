@@ -53,8 +53,10 @@ int appledrm_subsys_dart_retained_streams(struct device *dcp_dev, struct device 
 					  bool enable);
 int appledrm_subsys_dev_rpm_power(struct device *dev, bool on);
 
+struct of_device_id;
+
 /* Device Tree & ARM64 counter helpers */
-void appledrm_subsys_expected_counts(u32 *nr_engines_out, u32 *nr_ports_out);
+u32 appledrm_subsys_count_available_of(const struct of_device_id *matches);
 int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *out);
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
 				 u8 *out_buf, size_t max_len);
@@ -102,6 +104,7 @@ typedef void (*appledrm_bl_flush_cb_t)(void *ctx);
 struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 							    const char *name,
 							    u32 max_nits,
+							    u32 initial_nits,
 							    appledrm_bl_set_cb_t set_cb,
 							    appledrm_bl_get_cb_t get_cb,
 							    appledrm_bl_flush_cb_t flush_cb,

@@ -9,8 +9,6 @@
 //! whichever [`DptxPhyOps`] port is currently attached by the [`DisplayFabric`]
 //! coordinator.
 
-use core::sync::atomic::{AtomicU32, Ordering};
-
 use kernel::prelude::*;
 use kernel::sync::{Arc, CondVar, Mutex};
 use kernel::time::msecs_to_jiffies;
@@ -118,6 +116,7 @@ struct DptxState {
     connected: bool,
     link_epoch: u64,
     link_state: LinkState,
+    active_link_rate: u32,
     active_lanes: u32,
     drive_settings: [u32; 2],
 }
@@ -135,8 +134,6 @@ pub(crate) struct DptxService {
     engine_idx: u32,
     /// Whether `set_hpd` replies `1` regardless of state (T8132 quirk).
     hpd_reply_always_one: bool,
-    /// Active link rate cached for `GET_LINK_RATE` (`LinkRate` wire byte: 0x06/0x0a/0x14/0x1e).
-    active_link_rate: AtomicU32,
     /// Currently attached physical port PHY and its crossbar UFP selector.
     #[pin]
     attached_phy: Mutex<Option<AttachedPhy>>,
@@ -158,6 +155,7 @@ impl DptxService {
             connected: false,
             link_epoch: 0,
             link_state: LinkState::Down,
+            active_link_rate: 0,
             active_lanes: 0,
             drive_settings: [0; 2],
         };
@@ -165,7 +163,6 @@ impl DptxService {
             try_pin_init!(Self {
                 engine_idx,
                 hpd_reply_always_one,
-                active_link_rate: AtomicU32::new(LinkRate::Hbr3 as u32),
                 attached_phy <- kernel::new_mutex!(None, "dcp_dptx_phy"),
                 inner <- kernel::new_mutex!(inner, "dcp_dptx_state"),
                 waitq <- kernel::new_condvar!("dcp_dptx_wq"),
@@ -185,26 +182,13 @@ impl DptxService {
             let mut st = self.inner.lock();
             st.connected = false;
             st.link_state = LinkState::Down;
+            st.active_link_rate = 0;
             st.active_lanes = 0;
         }
         self.waitq.notify_all();
         if let Some(attached) = self.attached_phy.lock().take() {
             let _ = attached.phy.deactivate();
         }
-    }
-
-    /// Resets announced port channels on engine cold reset.
-    pub(crate) fn reset_for_cold_boot(&self) {
-        {
-            let mut st = self.inner.lock();
-            st.port0_ch = 0;
-            st.port1_ch = 0;
-            st.port0_started = false;
-            st.connected = false;
-            st.link_state = LinkState::Down;
-            st.active_lanes = 0;
-        }
-        self.waitq.notify_all();
     }
 
     /// Waits uninterruptibly for `expected_ports` DPTX services to announce on `ep`,
@@ -571,7 +555,7 @@ impl AfkEndpointHandler for DptxService {
                 if reply_out.len() < 32 {
                     return Err(EINVAL);
                 }
-                let rate = self.active_link_rate.load(Ordering::Acquire);
+                let rate = self.inner.lock().active_link_rate;
                 reply_out[..4].copy_from_slice(&0u32.to_le_bytes());
                 reply_out[16..20].copy_from_slice(&rate.to_le_bytes());
                 Ok(reply_out.len())
@@ -608,7 +592,7 @@ impl AfkEndpointHandler for DptxService {
                         applied = 0;
                     }
                 }
-                self.active_link_rate.store(applied, Ordering::Release);
+                self.inner.lock().active_link_rate = applied;
                 reply_out[..4].copy_from_slice(&retcode.to_le_bytes());
                 reply_out[16..20].copy_from_slice(&applied.to_le_bytes());
                 Ok(reply_out.len())
@@ -662,10 +646,10 @@ impl AfkEndpointHandler for DptxService {
                         applied = 0;
                     }
                 }
-                let rate = self.active_link_rate.load(Ordering::Acquire);
                 {
                     let mut st = self.inner.lock();
                     if retcode == 0 {
+                        let rate = st.active_link_rate;
                         st.active_lanes = applied;
                         if applied > 0 {
                             st.link_state = LinkState::Up {

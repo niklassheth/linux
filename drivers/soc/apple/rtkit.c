@@ -597,8 +597,13 @@ static void apple_rtkit_syslog_rx_log(struct apple_rtkit *rtk, u64 msg)
 		msglen--;
 
 	rtk->syslog_msg_buffer[msglen] = 0;
-	dev_info(rtk->dev, "RTKit: syslog message: %s: %s\n", log_context,
-		 rtk->syslog_msg_buffer);
+	/*
+	 * This runs on the ordered RX workqueue, ahead of the client's own
+	 * messages. Firmware can log several lines per display frame, so never
+	 * let them reach a slow console from here.
+	 */
+	dev_dbg(rtk->dev, "RTKit: syslog message: %s: %s\n", log_context,
+		rtk->syslog_msg_buffer);
 
 done:
 	apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_SYSLOG, msg, NULL, false);

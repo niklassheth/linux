@@ -14,6 +14,7 @@
 #include <linux/device.h>
 #include <linux/hid.h>
 #include <linux/input/mt.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/slab.h>
@@ -65,6 +66,7 @@ MODULE_PARM_DESC(report_undeciphered, "Report undeciphered multi-touch state fie
 #define SPI_REPORT_ID      0x02
 #define SPI_RESET_REPORT_ID 0x60
 #define MTP_REPORT_ID      0x75
+#define MTP_TLV_REPORT_ID  0x5a
 #define SENSOR_DIMENSIONS_REPORT_ID 0xd9
 #define USB_BATTERY_TIMEOUT_SEC 60
 
@@ -880,6 +882,181 @@ static int magicmouse_raw_event_neo_mtp(struct hid_device *hdev,
 	return 1;
 }
 
+#define MTP_TLV_HDR_SIZE		31
+#define MTP_TLV_CHUNK_HDR_SIZE		22
+#define MTP_TLV_CONTACT_SIZE		48
+#define MTP_TLV_RAD_TO_ORIENT		10430 /* 32768 / pi */
+
+static const u8 mtp_tlv_uuid_contacts[16] = {
+	0x91, 0x62, 0x0e, 0x00, 0x8a, 0x5d, 0x81, 0xd5,
+	0x7e, 0xde, 0x54, 0xa8, 0x63, 0x1f, 0xdf, 0x17,
+};
+
+static const u8 mtp_tlv_uuid_button[16] = {
+	0x91, 0x62, 0x0e, 0x00, 0x8a, 0x5d, 0x81, 0xd5,
+	0xc2, 0x87, 0x93, 0x63, 0x28, 0x29, 0xc8, 0xbf,
+};
+
+static const u8 mtp_tlv_uuid_presence[16] = {
+	0x91, 0x62, 0x0e, 0x00, 0x8a, 0x5d, 0x81, 0xd5,
+	0x8b, 0x8f, 0xbd, 0xb9, 0xe1, 0xe6, 0x2e, 0xbd,
+};
+
+/*
+ * Convert an IEEE 754 binary32 value multiplied by 2^shift to a signed 32-bit
+ * integer (truncating toward zero) without using floating-point instructions.
+ */
+static s32 ieee754_f32_to_s32_shift(u32 bits, int shift)
+{
+	u32 raw_exp = (bits >> 23) & 0xff;
+	bool neg = bits >> 31;
+	int exp;
+	u32 mant, mag;
+
+	if (raw_exp == 0 || raw_exp == 0xff)
+		return 0;
+
+	exp = (int)raw_exp - 127 + shift;
+	if (exp < 0)
+		return 0;
+	if (exp >= 31)
+		return neg ? S32_MIN : S32_MAX;
+
+	mant = (bits & 0x7fffff) | BIT(23);
+	if (exp >= 23)
+		mag = mant << (exp - 23);
+	else
+		mag = mant >> (23 - exp);
+
+	return neg ? -(s32)mag : (s32)mag;
+}
+
+static s32 ieee754_f32_to_s32(u32 bits)
+{
+	return ieee754_f32_to_s32_shift(bits, 0);
+}
+
+static int magicmouse_raw_event_tlv_mtp(struct hid_device *hdev,
+		struct hid_report *report, u8 *data, int size)
+{
+	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
+	struct input_dev *input = msc->input;
+	const u8 *contacts = NULL;
+	u32 n_fingers = 0;
+	bool have_contacts = false;
+	bool have_button = false;
+	bool button = false;
+	size_t off;
+	u32 i;
+
+	if (size < MTP_TLV_HDR_SIZE || data[0] != MTP_TLV_REPORT_ID)
+		return 1;
+
+	/* Ignore non-data frames (e.g. 5a 01 01 stream registration). */
+	if (data[1] != 0x01 || data[2] != 0x02)
+		return 1;
+
+	/* Validate all TLV chunks before mutating input state. */
+	off = MTP_TLV_HDR_SIZE;
+	while (off + MTP_TLV_CHUNK_HDR_SIZE <= (size_t)size) {
+		const u8 *chunk = data + off;
+		u8 tag = chunk[0];
+		const u8 *uuid = chunk + 1;
+		u16 payload_len = get_unaligned_le16(chunk + 20);
+		const u8 *payload = chunk + MTP_TLV_CHUNK_HDR_SIZE;
+
+		if (tag != 0x02 ||
+		    payload_len > (size_t)size - off - MTP_TLV_CHUNK_HDR_SIZE)
+			return 1;
+
+		if (!memcmp(uuid, mtp_tlv_uuid_contacts, 16)) {
+			u32 count;
+
+			if (payload_len < 8)
+				return 1;
+			count = get_unaligned_le32(payload);
+			if (count > MAX_CONTACTS ||
+			    (size_t)count * MTP_TLV_CONTACT_SIZE > payload_len - 8)
+				return 1;
+			contacts = payload + 8;
+			n_fingers = count;
+			have_contacts = true;
+		} else if (!memcmp(uuid, mtp_tlv_uuid_button, 16)) {
+			if (payload_len < 4)
+				return 1;
+			button = !!(get_unaligned_le32(payload) & 1);
+			have_button = true;
+		} else if (!memcmp(uuid, mtp_tlv_uuid_presence, 16)) {
+			if (payload_len < 4)
+				return 1;
+		}
+
+		off += MTP_TLV_CHUNK_HDR_SIZE + payload_len;
+	}
+
+	if (!have_contacts && !have_button)
+		return 1;
+
+	if (have_contacts) {
+		for (i = 0; i < n_fingers; i++) {
+			const u8 *f = contacts + i * MTP_TLV_CONTACT_SIZE;
+			u8 finger_id = f[0];
+			u8 state = f[1];
+			u8 contact_type = f[2];
+			bool down = state == TP_HOVER_TOUCH_DOWN ||
+				    state == TP_HOVER_TOUCHING;
+			int tool = contact_type == TP_CONTACT_TYPE_PALM ?
+				   MT_TOOL_PALM : MT_TOOL_FINGER;
+			int slot = input_mt_get_slot_by_key(input, finger_id);
+			s32 x, y, major, minor, angle_q10, orientation, pressure;
+
+			if (slot < 0)
+				continue;
+
+			input_mt_slot(input, slot);
+			input_mt_report_slot_state(input, tool, down);
+			if (!down)
+				continue;
+
+			/* Convert µm to 0.01 mm (10 µm) units matching 0xd9 bounds. */
+			x = ieee754_f32_to_s32(get_unaligned_le32(f + 4)) / 10;
+			y = -(ieee754_f32_to_s32(get_unaligned_le32(f + 8)) / 10);
+			major = clamp(ieee754_f32_to_s32(get_unaligned_le32(f + 20)) / 10,
+				      0, 5000);
+			minor = clamp(ieee754_f32_to_s32(get_unaligned_le32(f + 24)) / 10,
+				      0, 5000);
+
+			angle_q10 = ieee754_f32_to_s32_shift(get_unaligned_le32(f + 28), 10);
+			orientation = J314_TP_MAX_FINGER_ORIENTATION -
+				      (s32)div_s64((s64)angle_q10 * MTP_TLV_RAD_TO_ORIENT, 1024);
+			orientation %= 2 * J314_TP_MAX_FINGER_ORIENTATION;
+			if (orientation > J314_TP_MAX_FINGER_ORIENTATION)
+				orientation -= 2 * J314_TP_MAX_FINGER_ORIENTATION;
+			else if (orientation < -J314_TP_MAX_FINGER_ORIENTATION)
+				orientation += 2 * J314_TP_MAX_FINGER_ORIENTATION;
+
+			pressure = clamp(ieee754_f32_to_s32(get_unaligned_le32(f + 40)),
+					 0, 6000);
+
+			input_report_abs(input, ABS_MT_POSITION_X, x);
+			input_report_abs(input, ABS_MT_POSITION_Y, y);
+			input_report_abs(input, ABS_MT_TOUCH_MAJOR, major);
+			input_report_abs(input, ABS_MT_TOUCH_MINOR, minor);
+			input_report_abs(input, ABS_MT_WIDTH_MAJOR, major);
+			input_report_abs(input, ABS_MT_WIDTH_MINOR, minor);
+			input_report_abs(input, ABS_MT_ORIENTATION, orientation);
+			input_report_abs(input, ABS_MT_PRESSURE, pressure);
+		}
+		input_mt_sync_frame(input);
+	}
+
+	if (have_button)
+		input_report_key(input, BTN_LEFT, button);
+
+	input_sync(input);
+	return 1;
+}
+
 static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 		struct hid_report *report, u8 *data, int size)
 {
@@ -892,6 +1069,9 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 	const size_t hdr_sz = sizeof(struct tp_header);
 	const size_t touch_sz = sizeof(struct tp_finger);
 	u8 map_contacs[MAX_CONTACTS];
+
+	if (size >= 1 && data[0] == MTP_TLV_REPORT_ID)
+		return magicmouse_raw_event_tlv_mtp(hdev, report, data, size);
 
 	if (msc->neo_mtp)
 		return magicmouse_raw_event_neo_mtp(hdev, report, data, size);
@@ -1183,6 +1363,8 @@ static int magicmouse_setup_input_mtp(struct input_dev *input,
 	int mt_flags = 0;
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 
+	__clear_bit(INPUT_PROP_DIRECT, input->propbit);
+	__set_bit(INPUT_PROP_POINTER, input->propbit);
 	__set_bit(INPUT_PROP_BUTTONPAD, input->propbit);
 	__clear_bit(BTN_0, input->keybit);
 	__clear_bit(BTN_RIGHT, input->keybit);
@@ -1546,7 +1728,13 @@ static int magicmouse_probe(struct hid_device *hdev,
 	default:
 		switch (id->bus) {
 		case BUS_HOST:
-			report = hid_register_report(hdev, HID_INPUT_REPORT, MTP_REPORT_ID, 0);
+			report = hid_register_report(hdev, HID_INPUT_REPORT,
+						     MTP_REPORT_ID, 0);
+			if (report) {
+				report->size = 6;
+				report = hid_register_report(hdev, HID_INPUT_REPORT,
+							     MTP_TLV_REPORT_ID, 0);
+			}
 			break;
 		case BUS_SPI:
 			report = hid_register_report(hdev, HID_INPUT_REPORT, SPI_REPORT_ID, 0);

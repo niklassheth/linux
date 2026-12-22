@@ -557,7 +557,7 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
     render_ctrl_waits_rx: false,
     drain_control_before_render: true,
     render_needs_drain: false,
-    single_active_asid: false,
+    asid_barrier: super::AsidBarrier::None,
     close_context_opcode: None,
     slot_pool_depth: 64,
     render_lane_reuse_ignores_priority: true,

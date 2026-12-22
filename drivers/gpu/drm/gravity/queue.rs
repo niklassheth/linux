@@ -41,6 +41,7 @@ use crate::{
     gem::Bo,
     hw::{
         regs::uat,
+        AsidBarrier,
         SubmissionModel,
         UscBasePolicy, //
     },
@@ -237,8 +238,8 @@ pub(crate) struct ScheduledLanePool {
     pub(crate) rt_in_flight: usize,
     pub(crate) rt_draining: bool,
     pub(crate) rt_yield_once: bool,
-    /// ASID whose work was refused because another ASID's was in flight.
-    asid_waiter: Option<u16>,
+    /// Hold new submissions until the in-flight commands drain.
+    asid_draining: bool,
     clock: u64,
 }
 
@@ -252,7 +253,7 @@ impl ScheduledLanePool {
             rt_in_flight: 0,
             rt_draining: false,
             rt_yield_once: false,
-            asid_waiter: None,
+            asid_draining: false,
             clock: 0,
         }
     }
@@ -355,37 +356,39 @@ impl ScheduledLanePool {
         Ok((idx, &mut self.compute[idx]))
     }
 
-    /// True if work from `asid` must wait for another address space to drain
-    /// (see [`crate::hw::ScheduledProfile::single_active_asid`]).
+    /// Gate admission before publishing a queue entry. A GPU grid wait orders
+    /// execution but still exposes the new ASID to the firmware scheduler.
     ///
-    /// Once some other ASID has been refused, the active one gets no further
-    /// submissions either until it drains, so it cannot starve the waiter.
+    /// Once a foreign ASID is waiting, stop refilling the blocking lanes so
+    /// they can drain even under a continuous stream of submissions.
     pub(crate) fn asid_must_wait(
         &mut self,
         prof: &crate::hw::ScheduledProfile,
         asid: u16,
+        stage: Stage,
     ) -> bool {
-        if !prof.single_active_asid {
+        if prof.asid_barrier == AsidBarrier::None {
             return false;
         }
-        let compute = self.compute.iter().find(|l| l.in_flight != 0);
-        let render = self.render.iter().find(|l| l.in_flight != 0);
-        let active = compute
-            .map(|l| l.bound_asid)
-            .or_else(|| render.map(|l| l.work_asid));
-        match active {
-            None => {
-                self.asid_waiter = None;
-                false
-            }
-            Some(active) if active == asid => {
-                self.asid_waiter.is_some_and(|waiter| waiter != asid)
-            }
-            Some(_) => {
-                self.asid_waiter = Some(asid);
-                true
-            }
+        if self.total_compute_in_flight == 0 && self.total_render_in_flight == 0 {
+            self.asid_draining = false;
+            return false;
         }
+        if self.asid_draining {
+            return true;
+        }
+        let check_render = prof.asid_barrier == AsidBarrier::All || stage == Stage::Compute;
+        let foreign_compute = self
+            .compute
+            .iter()
+            .any(|l| l.in_flight != 0 && l.bound_asid != asid);
+        let foreign_render = check_render
+            && self
+                .render
+                .iter()
+                .any(|l| l.in_flight != 0 && l.work_asid != asid);
+        self.asid_draining = foreign_compute || foreign_render;
+        self.asid_draining
     }
 
     /// Acquire or reuse a hardware render lane for `queue_id`.

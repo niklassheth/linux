@@ -500,6 +500,14 @@ pub(crate) struct NativeMeshSpec {
     pub(crate) use_compact_va: bool,
 }
 
+/// Commands that must not overlap work from another address space.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum AsidBarrier {
+    None,
+    Compute,
+    All,
+}
+
 /// Complete data-driven profile for the Scheduled submission backend (`G16S`/`G16C`/`G17P`/`G17G`).
 /// Eliminates scattered `if direct_mode` / `if is_g17` checks in `transport/`.
 #[derive(Copy, Clone, Debug)]
@@ -544,12 +552,7 @@ pub(crate) struct ScheduledProfile {
     /// before subsequent render work or ticks are published.
     pub(crate) drain_control_before_render: bool,
     pub(crate) render_needs_drain: bool,
-    /// Never have work from two address spaces in flight at once.
-    ///
-    /// On dual-ASC G17 a job otherwise sometimes never starts or never
-    /// completes, and firmware stops the whole GPU. Work from one address
-    /// space may still overlap freely.
-    pub(crate) single_active_asid: bool,
+    pub(crate) asid_barrier: AsidBarrier,
     /// Control opcode of `CloseContext`, or `None` if firmware cannot retire a queue context.
     pub(crate) close_context_opcode: Option<crate::fw::proto::ControlOpcode>,
     /// Rotating work-slot pool depth per scheduled compute/render lane (`8` on

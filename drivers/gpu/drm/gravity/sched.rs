@@ -2042,7 +2042,7 @@ impl<'drm> GravityExecShared<'drm> {
                             lane_pool.rt_draining = false;
                         } else if lane_pool.rt_in_flight != 0
                             || lane_pool.rt_draining
-                            || lane_pool.asid_must_wait(prof, job.asid)
+                            || lane_pool.asid_must_wait(prof, job.asid, Stage::Compute)
                         {
                             drop(lane_pool);
                             vm.release_compute_save_slot(save_slot_idx);
@@ -2269,7 +2269,7 @@ impl<'drm> GravityExecShared<'drm> {
                     let mut lane_pool = self.slots.lane_pool().lock();
                     if lane_pool.rt_in_flight != 0
                         || lane_pool.rt_draining
-                        || lane_pool.asid_must_wait(prof, job.asid)
+                        || lane_pool.asid_must_wait(prof, job.asid, Stage::Compute)
                     {
                         drop(lane_pool);
                         vm.release_compute_save_slot(save_slot_idx);
@@ -2436,7 +2436,7 @@ impl<'drm> GravityExecShared<'drm> {
                         let prof = fw.chip().scheduled_profile().ok_or(EINVAL)?;
                         if lane_pool.rt_in_flight != 0
                             || lane_pool.rt_draining
-                            || lane_pool.asid_must_wait(prof, job.asid)
+                            || lane_pool.asid_must_wait(prof, job.asid, Stage::Tiling)
                         {
                             return Ok(Some(ParsedCmd::Render(parsed)));
                         }

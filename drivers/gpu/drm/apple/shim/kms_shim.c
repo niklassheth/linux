@@ -273,9 +273,33 @@ static u64 mode_period(struct appledrm_crtc *ac)
 	return drm_crtc_vblank_crtc(&ac->base)->framedur_ns;
 }
 
+/*
+ * Frame period of the current mode. The firmware value is exact, but it is
+ * published asynchronously, so it can still describe the previous mode after a
+ * refresh rate switch, or a subframe. Only use it where it agrees with the mode.
+ */
 static u64 effective_period(struct appledrm_crtc *ac)
 {
-	return ac->fw_period_ns ? ac->fw_period_ns : mode_period(ac);
+	u64 mode_ns = mode_period(ac);
+
+	if (!ac->fw_period_ns)
+		return mode_ns;
+	if (mode_ns && abs_diff(ac->fw_period_ns, mode_ns) > mode_ns / 8)
+		return mode_ns;
+	return ac->fw_period_ns;
+}
+
+/* Forget the firmware timing of the mode that is being left. */
+static void appledrm_vblank_clear_fw_timing(struct appledrm_crtc *ac)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ac->vblank_lock, flags);
+	ac->fw_lead_nclks = 0;
+	ac->fw_period_nclks = 0;
+	ac->fw_lead_ns = 0;
+	ac->fw_period_ns = 0;
+	spin_unlock_irqrestore(&ac->vblank_lock, flags);
 }
 
 /* Presentation timestamp minus the reported vblank timestamp of its frame. */
@@ -640,6 +664,7 @@ static void appledrm_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomi
 	drm_crtc_vblank_off(crtc);
 	/* No DRM vblank lock is held here, so a running callback can be waited for. */
 	hrtimer_cancel(&ac->vblank_timer);
+	appledrm_vblank_clear_fw_timing(ac);
 	appledrm_notify_backlight_leds(kms, ac->active_port_id, true);
 
 	/*

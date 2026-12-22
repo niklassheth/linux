@@ -27,7 +27,7 @@ pub(crate) enum FailKind {
 }
 
 impl FailKind {
-    /// Encodes `self` into a non-zero `u8` for the sticky `pending_async_fail` atomic.
+    /// Encodes `self` into a non-zero `u8` for the monotonic `DcpEngine::dead` atomic.
     #[inline]
     pub(crate) const fn to_u8(self) -> u8 {
         match self {
@@ -40,7 +40,7 @@ impl FailKind {
         }
     }
 
-    /// Decodes a `u8` from `pending_async_fail` (`0` = no pending failure).
+    /// Decodes a `u8` from `DcpEngine::dead` (`0` = alive).
     #[inline]
     pub(crate) const fn from_u8(v: u8) -> Option<Self> {
         match v {

@@ -36,10 +36,7 @@ use kernel::{
 };
 
 use crate::config::PlaneCaps;
-use crate::engine::{
-    lifecycle::{EngineState, FailKind},
-    DcpEngine,
-};
+use crate::engine::{lifecycle::FailKind, DcpEngine};
 use crate::kms;
 use crate::port::{
     edp::EdpPanelPort, hdmi::FixedHdmiPort, typec_dp::TypecDpPort, OutputPort, PortId, PortKind,
@@ -749,7 +746,7 @@ fn handle_port_plug(f: &DisplayFabric, port_id: PortId, max_lanes: u32) -> bool 
         let preferred_engine = st
             .engines
             .iter()
-            .find(|e| matches!(e.state(), EngineState::Unadopted { asc_running: true }))
+            .find(|e| e.is_unadopted_iboot_active())
             .map(|e| e.id);
         let FabricState {
             engines,
@@ -1946,13 +1943,13 @@ fn format_debug_status(w: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         )?;
     }
     for (e, routed_port) in engines_snap.iter() {
-        let (fe, cpu, pmp, sh, dart_off) = e.pm_summary();
+        let (state, fe, cpu, pmp, sh, dart_off) = e.pm_summary();
         writeln!(
             w,
             "engine[{}] ({}): state={:?} connected={} powered={} fe={} cpu={} pmp={} shared_pmgr={} dart_off={} port={:?}",
             e.id.0,
             e.cfg.name,
-            e.state(),
+            state,
             e.iomfb.is_connected(),
             e.iomfb.is_powered_on(),
             u8::from(fe),

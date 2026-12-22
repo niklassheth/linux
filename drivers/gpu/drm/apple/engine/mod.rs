@@ -20,7 +20,7 @@ pub(crate) mod os_parser;
 
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use kernel::{
     c_str,
@@ -379,13 +379,13 @@ pub(crate) struct DcpEngine {
     /// Single authoritative engine power/lifecycle state and domain hold flags.
     #[pin]
     power_lock: Mutex<EnginePower>,
-    /// Leaf shadow of `EnginePower::state` for lock-free/non-blocking readers.
-    #[pin]
-    state_shadow: SpinLock<EngineState>,
-    /// Sticky pending asynchronous failure (`0` = none, `FailKind::to_u8()`),
-    /// written by `record_async_failure` and consumed only by `sync_async_failure`
-    /// so `publish_state` can never overwrite a concurrent crash.
-    pending_async_fail: AtomicU8,
+    /// Monotonic terminal failure latch (`0` = alive, `1..=6` = [`FailKind`]).
+    /// Set once via `compare_exchange` and never cleared, serving both
+    /// `power_lock` transitions and lock-free `is_usable()` checks.
+    dead: AtomicU8,
+    /// True only while an iBoot-lit engine is still `Unadopted` awaiting
+    /// initial boot handoff; cleared permanently once adopted, parked, or dead.
+    awaiting_iboot_handoff: AtomicBool,
     /// Coprocessor ASC MMIO mapping (`ASC_CPU_CONTROL` at `+0x44`), devm-revoked on unbind.
     asc_mmio: DevresExclusiveIoMem<ASC_MMIO_SIZE>,
     /// Shared transport bridge used by `AfkEndpoint`s and `IomfbCore`.
@@ -407,8 +407,6 @@ pub(crate) struct DcpEngine {
     /// Protected RTKit client handle.
     #[pin]
     rtkit: Mutex<Option<Pin<KBox<rtkit::RtKit<DcpRtkitOps>>>>>,
-    /// Whether iBoot left this engine running at probe time (immutable after probe).
-    iboot_active: bool,
 }
 
 // SAFETY: raw device/MMIO pointers belong exclusively to this bound platform
@@ -431,60 +429,74 @@ impl DcpEngine {
         unsafe { (*self.dev_raw.cast::<kernel::bindings::device>()).of_node.cast::<c_void>() }
     }
 
-    /// Returns whether this engine was already lit by iBoot at kernel probe.
-    pub(crate) fn was_iboot_active(&self) -> bool {
-        self.iboot_active
-    }
-
-    /// Returns current lifecycle state snapshot without blocking on `power_lock`.
-    pub(crate) fn state(&self) -> EngineState {
-        if let Some(kind) = FailKind::from_u8(self.pending_async_fail.load(Ordering::Acquire)) {
-            return EngineState::Dead(kind);
-        }
-        *self.state_shadow.lock()
-    }
-
     /// Returns whether this engine is usable for crossbar routing (not `Dead`).
+    #[inline]
     pub(crate) fn is_usable(&self) -> bool {
-        !matches!(self.state(), EngineState::Dead(_))
+        self.dead.load(Ordering::Acquire) == 0
+    }
+
+    /// Returns whether this engine was left active by iBoot and has not yet
+    /// been adopted, parked, or failed.
+    #[inline]
+    pub(crate) fn is_unadopted_iboot_active(&self) -> bool {
+        self.awaiting_iboot_handoff.load(Ordering::Acquire) && self.is_usable()
+    }
+
+    #[inline]
+    fn fail_kind(&self) -> Option<FailKind> {
+        FailKind::from_u8(self.dead.load(Ordering::Acquire))
+    }
+
+    /// Monotonically latches the first terminal failure reason into `self.dead`
+    /// and clears `awaiting_iboot_handoff`.
+    fn latch_dead(&self, kind: FailKind) -> FailKind {
+        self.awaiting_iboot_handoff.store(false, Ordering::Release);
+        match self.dead.compare_exchange(
+            0,
+            kind.to_u8(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => kind,
+            Err(existing) => FailKind::from_u8(existing).unwrap_or(kind),
+        }
+    }
+
+    /// Propagates any latched asynchronous failure into `pwr.state`.
+    fn sync_dead(&self, pwr: &mut EnginePower) -> Option<FailKind> {
+        let kind = self.fail_kind()?;
+        pwr.mark_dead(kind);
+        Some(kind)
+    }
+
+    /// Marks the engine terminally dead under `power_lock`, shutting off IOMFB
+    /// and AFK endpoints.
+    fn mark_dead_locked(&self, pwr: &mut EnginePower, kind: FailKind) {
+        let first = self.latch_dead(kind);
+        self.iomfb.set_offline();
+        for (_, afk) in self.afk_eps.iter() {
+            afk.mark_dead();
+        }
+        pwr.mark_dead(first);
     }
 
     /// Records an asynchronous failure (RTKit crash, IOMFB RPC timeout, or dead AFK
     /// endpoint) without taking `power_lock`, and immediately wakes all IOMFB and
-    /// AFK waiters. Stored in its own sticky atomic so `publish_state` cannot lose it.
+    /// AFK waiters.
     pub(crate) fn record_async_failure(&self, kind: FailKind) {
-        let _ = self.pending_async_fail.compare_exchange(
-            0,
-            kind.to_u8(),
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        );
+        let _ = self.latch_dead(kind);
         self.iomfb.mark_crashed();
         for (_, afk) in self.afk_eps.iter() {
             afk.mark_dead();
         }
     }
 
-    /// Consumes any sticky asynchronous failure into `pwr` under `power_lock`.
-    fn sync_async_failure(&self, pwr: &mut EnginePower) {
-        let raw = self.pending_async_fail.swap(0, Ordering::AcqRel);
-        if let Some(kind) = FailKind::from_u8(raw) {
-            if !matches!(pwr.state, EngineState::Dead(_)) {
-                pwr.mark_dead(kind);
-                self.publish_state(pwr);
-            }
-        }
-    }
-
-    /// Publishes `pwr`'s authoritative state to the leaf shadow.
-    fn publish_state(&self, pwr: &EnginePower) {
-        *self.state_shadow.lock() = pwr.state;
-    }
-
-    /// Returns `(fe_held, cpu_held, pmp_held, shared_pmgr_held, dart_disabled)` for debugfs.
-    pub(crate) fn pm_summary(&self) -> (bool, bool, bool, bool, bool) {
+    /// Returns `(state, fe_held, cpu_held, pmp_held, shared_pmgr_held, dart_disabled)` for debugfs.
+    pub(crate) fn pm_summary(&self) -> (EngineState, bool, bool, bool, bool, bool) {
         let pwr = self.power_lock.lock();
+        let state = self.fail_kind().map_or(pwr.state, EngineState::Dead);
         (
+            state,
             pwr.fe_pm_held,
             pwr.cpu_pm_held,
             pwr.pmp_pm_held,
@@ -631,7 +643,7 @@ impl DcpEngine {
     pub(crate) fn force_fault_for_test(&self) -> Result<()> {
         {
             let mut pwr = self.power_lock.lock();
-            self.sync_async_failure(&mut pwr);
+            let _ = self.sync_dead(&mut pwr);
             pr_warn!(
                 "appledrm: engine {} ({}) injecting test fault from {:?}\n",
                 self.id.0,
@@ -644,9 +656,7 @@ impl DcpEngine {
             if pwr.fe_pm_held && pwr.cpu_pm_held {
                 let _ = self.set_asc_cpu_run(false);
             }
-            self.sync_async_failure(&mut pwr);
-            pwr.mark_dead(FailKind::RtkitCrash);
-            self.publish_state(&pwr);
+            let _ = self.sync_dead(&mut pwr);
         }
         coordinator::notify_engine_crashed(self.id);
         Ok(())
@@ -657,7 +667,7 @@ impl DcpEngine {
         pwr: &mut EnginePower,
         phy: Option<(Arc<dyn DptxPhyOps>, u32)>,
     ) -> Result<()> {
-        self.sync_async_failure(pwr);
+        let _ = self.sync_dead(pwr);
 
         match pwr.state {
             EngineState::Running => {
@@ -678,42 +688,40 @@ impl DcpEngine {
             _ => {}
         }
 
+        self.awaiting_iboot_handoff.store(false, Ordering::Release);
         let from_parked = pwr.state == EngineState::Parked;
         let res = if from_parked {
             pwr.begin_resume()?;
-            self.publish_state(pwr);
             self.resume_retained_locked(pwr)
         } else {
             pwr.begin_boot()?;
-            self.publish_state(pwr);
             self.cold_boot_locked(pwr, phy.clone())
         };
 
         if let Err(e) = res {
-            let kind = if from_parked {
+            let fallback = if from_parked {
                 FailKind::ResumeFailed
             } else {
                 FailKind::BootFailed
             };
+            self.mark_dead_locked(pwr, fallback);
             pr_err!(
                 "appledrm: engine {} ({}) failed to start ({:?}): {:?}\n",
                 self.id.0,
                 self.cfg.name,
-                kind,
+                pwr.state,
                 e
             );
-            self.iomfb.set_offline();
-            for (_, afk) in self.afk_eps.iter() {
-                afk.mark_dead();
-            }
-            pwr.mark_dead(kind);
-            self.publish_state(pwr);
             return Err(e);
+        }
+
+        if let Some(kind) = self.sync_dead(pwr) {
+            self.mark_dead_locked(pwr, kind);
+            return Err(EIO);
         }
 
         self.iomfb.set_online();
         pwr.finish_running()?;
-        self.publish_state(pwr);
 
         if from_parked {
             pr_info!(
@@ -919,7 +927,8 @@ impl DcpEngine {
 
     /// Powers the engine down in the captured order.
     fn park_locked(self: &Arc<Self>, pwr: &mut EnginePower, keep_sink: bool) -> Result<()> {
-        self.sync_async_failure(pwr);
+        let _ = self.sync_dead(pwr);
+        self.awaiting_iboot_handoff.store(false, Ordering::Release);
 
         match pwr.state {
             EngineState::Unadopted { asc_running: true } => {
@@ -935,7 +944,7 @@ impl DcpEngine {
             EngineState::Unadopted { asc_running: false } => {
                 let res = self.power_down_cold_locked(pwr);
                 if res.is_err() {
-                    pwr.mark_dead(FailKind::ParkFailed);
+                    self.mark_dead_locked(pwr, FailKind::ParkFailed);
                 } else {
                     let _ = pwr.finish_cold_off();
                     pr_info!(
@@ -944,7 +953,6 @@ impl DcpEngine {
                         self.cfg.name
                     );
                 }
-                self.publish_state(pwr);
                 return res;
             }
             EngineState::Parked => return Ok(()),
@@ -988,7 +996,6 @@ impl DcpEngine {
         }
 
         pwr.begin_park()?;
-        self.publish_state(pwr);
 
         self.disable_output();
         self.detach_dptx_phy();
@@ -1003,16 +1010,14 @@ impl DcpEngine {
                 self.cfg.name,
                 e
             );
-            self.iomfb.set_offline();
-            for (_, afk) in self.afk_eps.iter() {
-                afk.mark_dead();
-            }
-            pwr.mark_dead(FailKind::ParkFailed);
-            self.publish_state(pwr);
+            self.mark_dead_locked(pwr, FailKind::ParkFailed);
             return Err(e);
         }
+        if let Some(kind) = self.sync_dead(pwr) {
+            self.mark_dead_locked(pwr, kind);
+            return Err(EIO);
+        }
         pwr.finish_parked()?;
-        self.publish_state(pwr);
         pr_info!(
             "appledrm: engine {} ({}) retired to retained Parked state\n",
             self.id.0,
@@ -1086,7 +1091,8 @@ impl DcpEngine {
     /// are dropped, and the RTKit client is destroyed.
     pub(crate) fn shutdown(self: &Arc<Self>) {
         let mut pwr = self.power_lock.lock();
-        self.sync_async_failure(&mut pwr);
+        self.awaiting_iboot_handoff.store(false, Ordering::Release);
+        let _ = self.sync_dead(&mut pwr);
         match pwr.state {
             EngineState::Running => {
                 if self.park_locked(&mut pwr, false).is_err() {
@@ -1596,7 +1602,6 @@ impl platform::Driver for DcpEngineDriver {
         let bridge_for_rtk = bridge.clone();
         let initial_power =
             EnginePower::new(iboot_active, fe_held, cpu_held, pmp_held, shared_held);
-        let initial_state = initial_power.state;
         let engine = Arc::pin_init(
             try_pin_init!(DcpEngine {
                 id: engine_id,
@@ -1605,8 +1610,8 @@ impl platform::Driver for DcpEngineDriver {
                 dev_raw,
                 pm,
                 power_lock <- kernel::new_mutex!(initial_power, "dcp_pwr"),
-                state_shadow <- kernel::new_spinlock!(initial_state, "dcp_state_shadow"),
-                pending_async_fail: AtomicU8::new(0),
+                dead: AtomicU8::new(0),
+                awaiting_iboot_handoff: AtomicBool::new(iboot_active),
                 asc_mmio,
                 bridge,
                 iomfb,
@@ -1617,7 +1622,6 @@ impl platform::Driver for DcpEngineDriver {
                 av,
                 afk_eps,
                 rtkit <- kernel::new_mutex!(None, "dcp_rtkit"),
-                iboot_active,
             }),
             GFP_KERNEL,
         )?;

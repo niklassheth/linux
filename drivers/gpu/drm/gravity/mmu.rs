@@ -156,6 +156,8 @@ pub(crate) struct MmuSlots {
     #[pin]
     shared_compute: Mutex<Option<SharedComputeBacking>>,
     #[pin]
+    per_asid_unified: Mutex<KVec<(u16, SharedComputeBacking)>>,
+    #[pin]
     cached_tvbs: Mutex<KVec<Option<CachedCompactTvb>>>,
     #[pin]
     cached_render_operands: Mutex<KVec<Option<CachedRenderOperand>>>,
@@ -199,6 +201,7 @@ impl MmuSlots {
                 operand_bank_tags <- new_mutex!(KBox::new([None; layout::MAX_OPERAND_BANKS], GFP_KERNEL)?),
                 fw_arena <- new_mutex!(fw_arena),
                 shared_compute <- new_mutex!(None),
+                per_asid_unified <- new_mutex!(KVec::new()),
                 cached_tvbs <- new_mutex!(cached_tvbs),
                 cached_render_operands <- new_mutex!(cached_render_operands),
                 lane_pool <- new_mutex!(crate::queue::ScheduledLanePool::new()),
@@ -219,6 +222,11 @@ impl MmuSlots {
     /// Access the device-wide shared compute operand pool mutex.
     pub(crate) fn shared_compute(&self) -> &Mutex<Option<SharedComputeBacking>> {
         &self.shared_compute
+    }
+
+    /// Access the per-ASID unified operand pool cache (`G17S`/`G17C`).
+    pub(crate) fn per_asid_unified(&self) -> &Mutex<KVec<(u16, SharedComputeBacking)>> {
+        &self.per_asid_unified
     }
 
     /// Access the device-wide pooled Scheduled compute/render lane allocator.

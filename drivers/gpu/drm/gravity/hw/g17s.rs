@@ -775,6 +775,7 @@ pub(crate) const SKSM_SPEC_G17S: SksmSpec = SksmSpec {
     start_value: None,
     send_control_kick: false,
     resume_only_after_bind: true,
+    bind_tag_low: 0x0280_0000_0000_0000,
 };
 
 /// M5 Pro (`G17S`) scheduled wrapped SKSM profile (macOS `27.3`, 2-cluster, native mesh + RT + neural).
@@ -793,10 +794,10 @@ pub(crate) const SCHEDULED_PROFILE_G17S: ScheduledProfile = ScheduledProfile {
     framing: ScheduledFraming::WrappedWithEndMarker,
     completion_mode: ScheduledCompletionMode::DriverStampAndPhase,
     grid_alloc: GridAllocSpec {
-        render_max_grid: 64,
+        render_max_grid: 32,
         render_reserved_mask: 0,
-        compute_min_grid: 64,
-        compute_max_grid: 128,
+        compute_min_grid: 32,
+        compute_max_grid: 64,
         pb_slot_per_render_pair: false,
         render_extra_grids: (0, 0),
     },
@@ -844,8 +845,8 @@ pub(crate) const OPERAND_SPEC_G17S: OperandPoolSpec = OperandPoolSpec::DeviceSha
     pool_base_va: SHARED_OPERAND_BASE_VA,
     state_size: 0x4_0000,
     stage: OperandStageSpec {
-        alloc_buffers: 32,
-        initial_registered: 32,
+        alloc_buffers: 16,
+        initial_registered: 16,
         buffer_size: 0x40_0000,
         buffer_stride: 0x40_8000,
         directory_size: 0x80_0000,
@@ -1050,18 +1051,21 @@ const NEURAL_UNIT_WATERMARK_BIT: u64 = 1 << 25;
 const MESH_TA_TILE_CTRL_BIT: u64 = 0x40_0000;
 const TA_MESH_PAYLOAD_REG: u32 = 0x1ca48;
 
-/// Encode G17S `WorkRecord::word_180`: 2-bit stage tag per wait slot (`waits[0..count]`):
-/// `1` = Tiling (`grid < 64`, even), `2` = Compute (`grid >= 64`), `3` = Fragment (`grid < 64`, odd).
+/// Encode G17S `WorkRecord::word_180`: 2-bit wait class per wait slot (`waits[0..count]`):
+/// external / prerequisite waits (`dep.grid != own_grid`) use `1`; own-grid self-ordering waits
+/// use `1` (Tiling), `2` (Compute), or `3` (Fragment).
 #[inline]
-fn encode_wait_word_180_g17s(deps: &[GridDependency]) -> u64 {
+fn encode_wait_word_180_g17s(stage: Stage, own_grid: u8, deps: &[GridDependency]) -> u64 {
     let mut word = 0u64;
     for (i, dep) in deps.iter().take(layout::MAX_WORK_DEPS).enumerate() {
-        let kind: u64 = if dep.grid >= 64 {
-            2
-        } else if (dep.grid & 1) == 0 {
-            1
+        let kind: u64 = if dep.grid == own_grid {
+            match stage {
+                Stage::Tiling => 1,
+                Stage::Compute => 2,
+                Stage::Fragment => 3,
+            }
         } else {
-            3
+            1
         };
         word |= kind << (i * 2);
     }
@@ -1108,6 +1112,7 @@ pub(super) fn encode_tib_config_g17s(g: &RenderGeometry) -> u64 {
 
 pub(super) fn encode_operand_support_g17x(
     is_render: bool,
+    operand_bank: u32,
     clusters: u32,
     pages_per_buffer: u32,
     directory_va: u64,
@@ -1118,9 +1123,7 @@ pub(super) fn encode_operand_support_g17x(
     let pages = num_buffers.checked_mul(pages_per_buffer).ok_or(WireError::Overflow)?;
     let mut buf = [0u8; 0x80];
     put_u32(&mut buf, 0x00, if is_render { 2 } else { 3 });
-    if !is_render {
-        put_u32(&mut buf, 0x08, 1);
-    }
+    put_u32(&mut buf, 0x08, operand_bank);
     put_u32(&mut buf, 0x0c, clusters);
     put_u32(&mut buf, 0x10, 2); // resource_class
     put_u64(&mut buf, 0x14, directory_va); // unaligned u64
@@ -1142,7 +1145,7 @@ pub(super) fn encode_operand_support_g17x(
 
 fn encode_compute_operand_support_g17s(
     _asid: u32,
-    _operand_bank: u32,
+    operand_bank: u32,
     directory_va: u64,
     table_va: u64,
     aux_va: u64,
@@ -1150,18 +1153,18 @@ fn encode_compute_operand_support_g17s(
     _buf_size: usize,
     _dir_size: usize,
 ) -> Result<EncodedOperandSupport, WireError> {
-    encode_operand_support_g17x(false, 2, 0x400, directory_va, table_va, aux_va, num_buffers)
+    encode_operand_support_g17x(false, operand_bank, 2, 0x400, directory_va, table_va, aux_va, num_buffers)
 }
 
 fn encode_render_operand_support_g17s(
-    _operand_bank: u32,
+    operand_bank: u32,
     directory_va: u64,
     table_va: u64,
     aux_va: u64,
     allocated_buffers: u32,
     _initial_registered: u32,
 ) -> Result<EncodedOperandSupport, WireError> {
-    encode_operand_support_g17x(true, 2, 0x400, directory_va, table_va, aux_va, allocated_buffers)
+    encode_operand_support_g17x(true, operand_bank, 2, 0x400, directory_va, table_va, aux_va, allocated_buffers)
 }
 
 pub(super) fn build_compute_program_g17s(
@@ -1177,7 +1180,7 @@ pub(super) fn build_compute_program_g17s(
         (gpu_reg::CDM_SAVE_AUX_2, save_aux[2]),
         (gpu_reg::CDM_SAVE_AUX_3, save_aux[3]),
         (gpu_reg::CDM_CONTROL, CDM_CONTROL_START),
-        (gpu_reg::CDM_TILE_CTRL, 0x54b),
+        (gpu_reg::CDM_TILE_CTRL, 0x0104_054b),
         (gpu_reg::COMPUTE_DISPATCH_FLAGS, COMPUTE_DISPATCH_FLAGS_DEFAULT),
         (
             gpu_reg::COMPUTE_PIPELINE_MODE,
@@ -1203,7 +1206,7 @@ pub(super) fn build_compute_program_g17s(
         (gpu_reg::DISPATCH_IDENTITY_CDM, p.dispatch_identity),
         (gpu_reg::DISPATCH_IDENTITY_USC, p.dispatch_identity),
         (gpu_reg::DISPATCH_IDENTITY_SCHED, p.dispatch_identity),
-        (gpu_reg::CDM_BARRIER, 1),
+        (gpu_reg::CDM_BARRIER, 3),
         (gpu_reg::CONTEXT_WORK_TAG_0, ctx_tag),
         (gpu_reg::CONTEXT_WORK_TAG_1, ctx_tag),
         (gpu_reg::COMPUTE_EXECUTION_GATE, p.execution_gate),
@@ -1387,7 +1390,7 @@ fn build_work_record_g17s(
     grid: u8,
     desc_va: u64,
     queue_va: u64,
-    is_compute: bool,
+    stage: Stage,
     ctrl: u16,
     locators: &[u64],
     deps: &[GridDependency],
@@ -1411,18 +1414,18 @@ fn build_work_record_g17s(
     for (i, dep) in deps.iter().take(layout::MAX_WORK_DEPS).enumerate() {
         rec.waits[i] = dep.encode()?.to_le_bytes();
     }
-    rec.control_130 = [0; 8];
-    rec.retire_control = if is_compute {
+    rec.control_130 = if matches!(stage, Stage::Compute) {
         2u64.to_le_bytes()
     } else {
         [0; 8]
     };
+    rec.retire_control = [0; 8];
     rec.ready = WORK_RECORD_READY_FLAG.to_le_bytes();
     for (i, &loc) in locators.iter().take(4).enumerate() {
         rec.arrays[i] = loc.to_le_bytes();
     }
     rec.execution_mask = 0x003f_ffff_ffff_ffffu64.to_le_bytes();
-    rec.word_180 = encode_wait_word_180_g17s(&deps[..count]).to_le_bytes();
+    rec.word_180 = encode_wait_word_180_g17s(stage, grid, &deps[..count]).to_le_bytes();
     Ok(rec)
 }
 
@@ -1469,7 +1472,7 @@ pub(super) fn encode_compute_work_record_g17s(
         p.event_grid,
         p.descriptor_va,
         p.queue_va,
-        true,
+        Stage::Compute,
         0x0800,
         &[loc0, loc1],
         &all_deps[..count],
@@ -1560,7 +1563,7 @@ pub(super) fn encode_render_work_record_g17s(
         p.event_grid,
         p.descriptor_va,
         p.queue_va,
-        false,
+        p.stage,
         ctrl,
         &locators_arr[..loc_count],
         &all_deps[..count],

@@ -310,6 +310,8 @@ pub(crate) struct SksmSpec {
     pub(crate) send_control_kick: bool,
     /// Only issue SKSM resume (skipping re-bind/re-arm) once a grid is already bound.
     pub(crate) resume_only_after_bind: bool,
+    /// Low tag bits OR'd with stage nibble `(1|2|3) << 60` into `SKSM_DATA` bind address.
+    pub(crate) bind_tag_low: u64,
 }
 
 /// Hardware kick framing used by the Scheduled submission backend.

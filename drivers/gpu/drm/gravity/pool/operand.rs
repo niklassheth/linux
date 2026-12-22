@@ -113,7 +113,7 @@ impl RenderOperandPool {
                     support_va: backing.render_support_va,
                     aux_va: backing.render_aux_va,
                     num_buffers: backing.num_buffers,
-                    operand_bank: 0,
+                    operand_bank: u32::from(asid) * 2,
                     bank_format: None,
                     owns_operand_bank: false,
                     owns_support_pages: false,

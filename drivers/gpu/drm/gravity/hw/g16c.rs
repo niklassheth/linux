@@ -686,6 +686,7 @@ pub(crate) const SCHEDULED_PROFILE_G16: ScheduledProfile = ScheduledProfile {
         start_value: Some(crate::hw::regs::sgx::SKSM_START_VALUE),
         send_control_kick: true,
         resume_only_after_bind: true,
+        bind_tag_low: 0x0100_0000_0000_0000,
     }),
     framing: ScheduledFraming::WrappedWithEndMarker,
     completion_mode: ScheduledCompletionMode::DriverStampAndPhase,

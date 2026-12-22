@@ -26,7 +26,7 @@ use crate::{
         FirmwareSession,
         FwLifecycleHook, //
     },
-    channel::sksm_kick_render,
+    channel::sksm_kick_stage,
     driver::SgxIoMem,
     flight::{
         ring_reached,
@@ -1267,31 +1267,13 @@ fn stage_and_kick_render_with_scratch(
     let new_fr_inner_write = (input.fr_inner_write + fr_count) % cap;
     let new_ta_inner_write = (input.ta_inner_write + ta_count) % cap;
 
-    // 8. Kick hardware: FR BEFORE TA.
-    // Ensure all descriptor, wrapper, end-marker, WorkRecord, and inner-ring
-    // writes are globally visible before arming/starting SKSM via MMIO.
+    // 8. Kick hardware: FR BEFORE TA, matching macOS interleaved order:
+    //    FR pointers + FR outer TX + SKSM FR + doorbell FR, then
+    //    TA pointers + TA outer TX + SKSM TA + doorbell TA.
     dsb_sy();
-    if let ScheduledKickMode::SksmAndDoorbell(ref sksm) = prof.kick_mode {
-        sksm_kick_render(
-            sgx_io,
-            sksm,
-            u32::from(input.fr_grid),
-            input.storage.fr_scratch_low_va,
-            u32::from(input.ta_grid),
-            input.storage.ta_scratch_low_va,
-            input.sksm_bound,
-        )?;
+    if prof.drain_control_before_render {
+        fw.wait_control_drained()?;
     }
-
-    fw.write_fw_u32(
-        input.storage.fr_pointers_va + POINTER_WRITE_OFFSET,
-        new_fr_inner_write,
-    )?;
-    fw.write_fw_u32(
-        input.storage.ta_pointers_va + POINTER_WRITE_OFFSET,
-        new_ta_inner_write,
-    )?;
-    dsb_sy();
 
     let fr_outer = OuterRingSlot::new(
         0,
@@ -1310,10 +1292,31 @@ fn stage_and_kick_render_with_scratch(
         Stage::Tiling,
     );
 
-    if prof.drain_control_before_render {
-        fw.wait_control_drained()?;
-    }
+    fw.write_fw_u32(
+        input.storage.fr_pointers_va + POINTER_WRITE_OFFSET,
+        new_fr_inner_write,
+    )?;
+    dsb_sy();
     let fr_outer_total = fw.push_work_tx(input.fr_channel_idx, &fr_outer)?;
+    dsb_sy();
+    if let ScheduledKickMode::SksmAndDoorbell(ref sksm) = prof.kick_mode {
+        sksm_kick_stage(
+            sgx_io,
+            sksm,
+            Stage::Fragment,
+            u32::from(input.fr_grid),
+            input.storage.fr_scratch_low_va,
+            input.sksm_bound,
+            false,
+        )?;
+        fw.ring_work_doorbell(input.priority, Stage::Fragment)?;
+    }
+
+    fw.write_fw_u32(
+        input.storage.ta_pointers_va + POINTER_WRITE_OFFSET,
+        new_ta_inner_write,
+    )?;
+    dsb_sy();
     let ta_outer_total = fw.push_work_tx(input.ta_channel_idx, &ta_outer)?;
     dsb_sy();
 
@@ -1322,7 +1325,15 @@ fn stage_and_kick_render_with_scratch(
             fw.ring_work_doorbell(input.priority, Stage::Tiling)?;
         }
         ScheduledKickMode::SksmAndDoorbell(ref sksm) => {
-            fw.ring_work_doorbell(input.priority, Stage::Fragment)?;
+            sksm_kick_stage(
+                sgx_io,
+                sksm,
+                Stage::Tiling,
+                u32::from(input.ta_grid),
+                input.storage.ta_scratch_low_va,
+                input.sksm_bound,
+                true,
+            )?;
             fw.ring_work_doorbell(input.priority, Stage::Tiling)?;
             if sksm.send_control_kick {
                 fw.send_rtkit(

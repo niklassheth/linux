@@ -703,7 +703,7 @@ pub(crate) fn ensure_vm_operand_pool(
                 support_va: backing.support_va,
                 aux_va: backing.aux_va,
                 num_buffers: backing.num_buffers,
-                operand_bank: 1,
+                operand_bank: u32::from(asid) * 2 + 1,
                 owns_operand_bank: false,
                 owns_support_pages: false,
                 registered_asid: Some(asid),
@@ -1179,20 +1179,9 @@ pub(crate) fn stage_and_kick_compute(
     }
     let new_inner_write = (input.inner_write + item_count) % cap;
 
-    // 7. Kick hardware according to `prof.kick_mode`.
-    // Ensure all descriptor, wrapper, end-marker, WorkRecord, and inner-ring
-    // writes are globally visible before arming/starting SKSM via MMIO.
+    // 7. Kick hardware according to `prof.kick_mode`:
+    //    inner pointers -> outer TX ring -> SKSM -> doorbell (matching macOS order).
     dsb_sy();
-    if let ScheduledKickMode::SksmAndDoorbell(ref sksm) = prof.kick_mode {
-        sksm_kick_compute(
-            sgx_io,
-            sksm,
-            u32::from(input.event_grid),
-            input.storage.scratch_low_va,
-            input.sksm_bound,
-        )?;
-    }
-
     fw.write_fw_u32(
         input.storage.pointers_va + POINTER_WRITE_OFFSET,
         new_inner_write,
@@ -1210,6 +1199,15 @@ pub(crate) fn stage_and_kick_compute(
     let outer_total = fw.push_work_tx(input.channel_idx, &outer_slot)?;
     dsb_sy();
 
+    if let ScheduledKickMode::SksmAndDoorbell(ref sksm) = prof.kick_mode {
+        sksm_kick_compute(
+            sgx_io,
+            sksm,
+            u32::from(input.event_grid),
+            input.storage.scratch_low_va,
+            input.sksm_bound,
+        )?;
+    }
     fw.ring_work_doorbell(input.priority, Stage::Compute)?;
     if let ScheduledKickMode::SksmAndDoorbell(ref sksm) = prof.kick_mode {
         if sksm.send_control_kick {
@@ -1393,8 +1391,13 @@ pub(crate) fn ensure_device_shared_operand_backing(
     let dir_size = stage.directory_size;
     let table_size = page;
 
-    let mut shared_guard = slots.shared_compute().lock();
-    if shared_guard.is_none() {
+    let rn_bank_idx = u32::from(asid) * 2;
+    let cp_bank_idx = rn_bank_idx + 1;
+    let mut cache_guard = slots.per_asid_unified().lock();
+    let existing_pos = cache_guard.iter().position(|(a, _)| *a == asid);
+    let pos = if let Some(p) = existing_pos {
+        p
+    } else {
         let pages_per_buf = buf_size / 0x1000;
         let dir_populated_bytes =
             ((num_buffers as usize) * pages_per_buf * 8 + (page - 1)) & !(page - 1);
@@ -1455,8 +1458,8 @@ pub(crate) fn ensure_device_shared_operand_backing(
             Ok((dir_va, tbl_va, if with_state { st_va } else { 0 }))
         };
 
-        // Allocate completely disjoint operand pools for Bank 0 (render) and Bank 1 (compute)
-        // so concurrent render and compute submissions never alias the same free-list ring or pages.
+        // Allocate completely disjoint per-ASID operand pools for render (`asid * 2`)
+        // and compute (`asid * 2 + 1`) so concurrent ASIDs never alias a GlobalBank.
         let (rn_dir_va, rn_tbl_va, _) =
             alloc_bank(pool_base_va, false, &mut pages_store, &mut spans)?;
         let (cp_dir_va, cp_tbl_va, cp_state_va) =
@@ -1472,7 +1475,7 @@ pub(crate) fn ensure_device_shared_operand_backing(
 
         let cp_sup = (prof.codec.encode_compute_operand_support)(
             u32::from(asid),
-            1,
+            cp_bank_idx,
             cp_dir_va,
             cp_tbl_va,
             cp_aux_va,
@@ -1482,7 +1485,7 @@ pub(crate) fn ensure_device_shared_operand_backing(
         )
         .map_err(|_| EINVAL)?;
         let rn_sup = (prof.codec.encode_render_operand_support)(
-            0,
+            rn_bank_idx,
             rn_dir_va,
             rn_tbl_va,
             rn_aux_va,
@@ -1495,7 +1498,7 @@ pub(crate) fn ensure_device_shared_operand_backing(
         fw.write_fw_u32(cp_aux_va, 1)?;
         fw.write_fw_u32(rn_aux_va, 2)?;
 
-        // Seed GlobalBank[0] (render) at `+0x00` and GlobalBank[1] (compute) at `+0x40`.
+        // Seed GlobalBank[rn_bank_idx] (render) and GlobalBank[cp_bank_idx] (compute).
         let total_4k_pages = num_buffers * (pages_per_buf as u32);
         let encode_global_bank = |dir_va: u64, tbl_va: u64| -> [u8; 0x40] {
             let mut b = [0u8; 0x40];
@@ -1511,27 +1514,32 @@ pub(crate) fn ensure_device_shared_operand_backing(
         };
         let rn_bank = encode_global_bank(rn_dir_va, rn_tbl_va);
         let cp_bank = encode_global_bank(cp_dir_va, cp_tbl_va);
-        fw.write_fw_bytes(global_bank_va, &rn_bank)?;
-        fw.write_fw_bytes(global_bank_va + 0x40, &cp_bank)?;
+        fw.write_fw_bytes(global_bank_va + u64::from(rn_bank_idx) * 0x40, &rn_bank)?;
+        fw.write_fw_bytes(global_bank_va + u64::from(cp_bank_idx) * 0x40, &cp_bank)?;
         dsb_sy();
 
-        *shared_guard = Some(
-            SharedComputeBacking::new(
-                cp_dir_va,
-                cp_tbl_va,
-                cp_state_va,
-                cp_support_va,
-                cp_aux_va,
-                num_buffers,
-                spans,
-                KVec::new(),
-                pages_store,
-            )
-            .with_render_bank(rn_dir_va, rn_tbl_va, rn_support_va, rn_aux_va),
-        );
-    }
+        cache_guard.push(
+            (
+                asid,
+                SharedComputeBacking::new(
+                    cp_dir_va,
+                    cp_tbl_va,
+                    cp_state_va,
+                    cp_support_va,
+                    cp_aux_va,
+                    num_buffers,
+                    spans,
+                    KVec::new(),
+                    pages_store,
+                )
+                .with_render_bank(rn_dir_va, rn_tbl_va, rn_support_va, rn_aux_va),
+            ),
+            GFP_KERNEL,
+        )?;
+        cache_guard.len() - 1
+    };
 
-    let backing = shared_guard.as_ref().ok_or(ENOMEM)?;
+    let backing = &cache_guard[pos].1;
     if vm.claim_device_shared_operand_map() {
         for (va, phys, writable) in backing.spans.iter() {
             vm.map_existing_kernel_pages(*va, phys, *writable)?;

@@ -370,7 +370,7 @@ pub(crate) const CHIP_T6050_G17C: ChipConfig = ChipConfig {
 
 fn encode_compute_operand_support_g17c(
     _asid: u32,
-    _operand_bank: u32,
+    operand_bank: u32,
     directory_va: u64,
     table_va: u64,
     aux_va: u64,
@@ -378,18 +378,18 @@ fn encode_compute_operand_support_g17c(
     _buf_size: usize,
     _dir_size: usize,
 ) -> Result<EncodedOperandSupport, WireError> {
-    g17s::encode_operand_support_g17x(false, 4, 0x800, directory_va, table_va, aux_va, num_buffers)
+    g17s::encode_operand_support_g17x(false, operand_bank, 4, 0x800, directory_va, table_va, aux_va, num_buffers)
 }
 
 fn encode_render_operand_support_g17c(
-    _operand_bank: u32,
+    operand_bank: u32,
     directory_va: u64,
     table_va: u64,
     aux_va: u64,
     allocated_buffers: u32,
     _initial_registered: u32,
 ) -> Result<EncodedOperandSupport, WireError> {
-    g17s::encode_operand_support_g17x(true, 4, 0x800, directory_va, table_va, aux_va, allocated_buffers)
+    g17s::encode_operand_support_g17x(true, operand_bank, 4, 0x800, directory_va, table_va, aux_va, allocated_buffers)
 }
 
 /// Build the 4-cluster M5 Max (`G17C`) tiling register program:

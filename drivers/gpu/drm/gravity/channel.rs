@@ -363,12 +363,13 @@ fn sksm_bind_arm_resume_one(
     }
 
     if !resume_only {
-        let tag = match stage {
-            Stage::Tiling => sgx::SKSM_BIND_ADDR_TAG_TILING,
-            Stage::Fragment => sgx::SKSM_BIND_ADDR_TAG_FRAGMENT,
-            Stage::Compute => sgx::SKSM_BIND_ADDR_TAG_COMPUTE,
+        let stage_nibble = match stage {
+            Stage::Tiling => 0x1000_0000_0000_0000u64,
+            Stage::Fragment => 0x2000_0000_0000_0000u64,
+            Stage::Compute => 0x3000_0000_0000_0000u64,
         };
-        let data = (work_record_low_va & !sgx::SKSM_BIND_ADDR_TAG_MASK) | tag;
+        let tag = stage_nibble | sksm.bind_tag_low;
+        let data = (work_record_low_va & 0x0000_ffff_ffff_ffff) | tag;
         let (arm_high, arm_low) = if event_grid >= 64 {
             (1u64 << (event_grid - 64), 0u64)
         } else {
@@ -421,6 +422,32 @@ pub(crate) fn sksm_kick_compute(
     if let Some(start_val) = sksm.start_value {
         sgx_io.try_write_reg(sgx::SKSM_START::zeroed().with_value(start_val))?;
         dsb_sy();
+    }
+    Ok(())
+}
+
+pub(crate) fn sksm_kick_stage(
+    sgx_io: &SgxIoMem<'_>,
+    sksm: &SksmSpec,
+    stage: Stage,
+    event_grid: u32,
+    work_record_low_va: u64,
+    resume_only: bool,
+    emit_start: bool,
+) -> Result {
+    sksm_bind_arm_resume_one(
+        sgx_io,
+        sksm,
+        stage,
+        event_grid,
+        work_record_low_va,
+        sksm.resume_only_after_bind && resume_only,
+    )?;
+    if emit_start {
+        if let Some(start_val) = sksm.start_value {
+            sgx_io.try_write_reg(sgx::SKSM_START::zeroed().with_value(start_val))?;
+            dsb_sy();
+        }
     }
     Ok(())
 }

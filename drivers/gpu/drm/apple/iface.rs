@@ -32,6 +32,15 @@ impl RefreshIntervals {
     pub(crate) const fn is_valid_vrr(&self) -> bool {
         self.minimum != 0 && self.maximum > self.minimum && self.step != 0
     }
+
+    /// Returns `true` if a mode with frame period `period_nclks` runs at the
+    /// top of this range (within 0.5%), i.e. firmware can stretch its frames.
+    #[inline]
+    pub(crate) const fn matches_mode(&self, period_nclks: u64) -> bool {
+        self.is_valid_vrr()
+            && period_nclks != 0
+            && period_nclks.abs_diff(self.minimum) <= self.minimum / 200
+    }
 }
 
 /// Firmware `M3TimingParameters` (`D413`/`D561`) TSQ lead-time and subframe
@@ -66,6 +75,10 @@ pub(crate) struct ModeSelection {
     pub(crate) color_mode_id: u32,
     /// Optional bootstrap color mode ID (for 26.6 two-step modeset).
     pub(crate) bootstrap_color_mode_id: Option<u32>,
-    /// Whether this timing mode requires VRR-style presentation timestamps.
+    /// Whether firmware flags this timing mode as variable refresh.
     pub(crate) mode_vrr: bool,
+    /// Whether the mode drives a built-in panel.
+    pub(crate) built_in: bool,
+    /// Frame period of the mode in 24 MHz native ticks (`0` if unknown).
+    pub(crate) period_nclks: u64,
 }

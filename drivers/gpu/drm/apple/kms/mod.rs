@@ -427,6 +427,8 @@ unsafe extern "C" fn appledrm_rs_crtc_enable(
         color_mode_id: color_id,
         bootstrap_color_mode_id: boot_color_id,
         mode_vrr: tm.is_vrr(),
+        built_in: port.as_ref().is_some_and(|p| p.has_fixed_sink()),
+        period_nclks: tm.period_nclks(),
     };
     if let Err(e) = eng.enable_output(sel) {
         pr_warn!(

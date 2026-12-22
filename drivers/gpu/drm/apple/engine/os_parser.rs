@@ -249,6 +249,15 @@ impl ParsedTimingMode {
         (((self.v.precise_sync_rate as u64) + 0x8000) >> 16) as u32
     }
 
+    /// Computes the frame period in 24 MHz firmware clock ticks, or `0` if
+    /// firmware did not report a refresh rate.
+    pub(crate) fn period_nclks(&self) -> u64 {
+        if self.v.precise_sync_rate <= 0 {
+            return 0;
+        }
+        (24_000_000u64 << 16) / self.v.precise_sync_rate as u64
+    }
+
     /// Computes DRM pixel clock in kHz from `h.total * v.total * v.precise_sync_rate / 2^16 / 1000`.
     pub(crate) fn clock_khz(&self) -> u32 {
         let pixels = (self.h.total as u64).saturating_mul(self.v.total as u64);

@@ -21,7 +21,7 @@ use kernel::workqueue::{self, impl_has_work, new_work, Work, WorkItem};
 
 use crate::common::mem::{DcpBuffer, MemTable, PhysRange, IOMMU_PAGE_SIZE};
 use crate::common::parser::{parse_m3_timing_params, parse_refresh_intervals};
-use crate::common::swap::SwapTracker;
+use crate::common::swap::{fixed_presentation_deadline, SwapTiming, SwapTracker};
 use crate::config::{BacklightModel, BlankPolicy, ChipConfig, IomfbAbi};
 use crate::engine::EngineTransportBridge;
 use crate::engine::os_parser::{
@@ -203,6 +203,35 @@ impl IomfbState {
         }
         Ok(boxed)
     }
+
+    /// Refresh range of the active mode, if firmware can vary its frame time.
+    ///
+    /// Some built-in panels report no variable refresh rates in their timing
+    /// modes and publish the range only in `IOMFBDisplayRefresh`, which may
+    /// arrive after the modeset. Evaluate it on use.
+    fn active_refresh_range(&self) -> Option<RefreshIntervals> {
+        let range = self.cb.refresh_intervals;
+        self.active_mode
+            .filter(|m| m.built_in && range.matches_mode(m.period_nclks))
+            .map(|_| range)
+    }
+
+    /// Chooses the timestamps of a swap whose frame is ready at `ready`.
+    fn swap_timing(&self, ready: u64) -> SwapTiming {
+        if let Some(range) = self.active_refresh_range() {
+            let target = fixed_presentation_deadline(
+                self.cb.swaps.last_timestamp,
+                ready,
+                self.cb.m3_timing.lead_time_nclks,
+                &range,
+            );
+            SwapTiming::Scheduled { target, ready }
+        } else if self.active_mode.is_some_and(|m| m.mode_vrr) {
+            SwapTiming::Constant
+        } else {
+            SwapTiming::None
+        }
+    }
 }
 
 /// Callback host handed to `dispatch_rx_callback`: the callback-visible state
@@ -259,7 +288,7 @@ impl SwapScratch {
         swap_id: u32,
         disabled_mask: u32,
         first_swap: bool,
-        use_timestamps: bool,
+        timing: SwapTiming,
         limit_changed: bool,
     ) -> &[u8] {
         match self {
@@ -284,7 +313,10 @@ impl SwapScratch {
                         dst_rect: &mut req.swap.dst_rect,
                         ts1: &mut req.swap.ts1,
                         ts2: &mut req.swap.ts2,
+                        ts64_unk: &mut req.swap.ts64_unk,
                         ts3: &mut req.swap.ts3,
+                        flags1: &mut req.swap.flags1,
+                        flags2: &mut req.swap.flags2,
                         swap_enabled: &mut req.swap.swap_enabled,
                         swap_completed: &mut req.swap.swap_completed,
                         presents_surface: &mut req.swap.presents_surface,
@@ -293,7 +325,7 @@ impl SwapScratch {
                     swap_id,
                     disabled_mask,
                     first_swap,
-                    use_timestamps,
+                    timing,
                 );
                 if let Some(milli_nits) = sub.brightness_milli_nits {
                     if backlight_model == BacklightModel::Binary64Nits {
@@ -329,7 +361,10 @@ impl SwapScratch {
                         dst_rect: &mut req.swap.dst_rect,
                         ts1: &mut req.swap.ts1,
                         ts2: &mut req.swap.ts2,
+                        ts64_unk: &mut req.swap.ts64_unk,
                         ts3: &mut req.swap.ts3,
+                        flags1: &mut req.swap.flags1,
+                        flags2: &mut req.swap.flags2,
                         swap_enabled: &mut req.swap.swap_enabled,
                         swap_completed: &mut req.swap.swap_completed,
                         presents_surface: &mut req.swap.presents_surface,
@@ -338,7 +373,7 @@ impl SwapScratch {
                     swap_id,
                     disabled_mask,
                     first_swap,
-                    use_timestamps,
+                    timing,
                 );
                 if let Some(milli_nits) = sub.brightness_milli_nits {
                     match backlight_model {
@@ -382,7 +417,10 @@ struct SwapCommonFields<'a> {
     dst_rect: &'a mut [RectWire; SWAP_SURFACES],
     ts1: &'a mut Le64,
     ts2: &'a mut Le64,
+    ts64_unk: &'a mut Le64,
     ts3: &'a mut Le64,
+    flags1: &'a mut Le64,
+    flags2: &'a mut Le64,
     swap_enabled: &'a mut Le32,
     swap_completed: &'a mut Le32,
     presents_surface: &'a mut u8,
@@ -394,9 +432,12 @@ fn populate_swap_common(
     swap_id: u32,
     disabled_mask: u32,
     first_swap: bool,
-    use_timestamps: bool,
+    timing: SwapTiming,
 ) {
     const IOMFB_SET_BACKGROUND: u32 = 1 << 31;
+    // Mark the timestamps as real presentation times.
+    const SWAP_FLAGS1_TIMED: u64 = 1 << 26;
+    const SWAP_FLAGS2_TIMED: u64 = 1 << 2;
 
     *out.swap_id = Le32::new(swap_id);
     *out.has_completion = 1;
@@ -430,10 +471,23 @@ fn populate_swap_common(
         swap_enabled |= IOMFB_SET_BACKGROUND | 0x7;
         *out.bg_color = Le32::new(0xFF00_0000);
         *out.clear = Le32::new(1);
-    } else if use_timestamps {
-        *out.ts1 = Le64::new(120);
-        *out.ts2 = Le64::new(120);
-        *out.ts3 = Le64::new(120);
+    } else {
+        match timing {
+            SwapTiming::None => {}
+            SwapTiming::Constant => {
+                *out.ts1 = Le64::new(120);
+                *out.ts2 = Le64::new(120);
+                *out.ts3 = Le64::new(120);
+            }
+            SwapTiming::Scheduled { target, ready } => {
+                *out.ts1 = Le64::new(target);
+                *out.ts2 = Le64::new(ready);
+                *out.ts64_unk = Le64::new(ready);
+                *out.ts3 = Le64::new(ready);
+                *out.flags1 = Le64::new(SWAP_FLAGS1_TIMED);
+                *out.flags2 = Le64::new(SWAP_FLAGS2_TIMED);
+            }
+        }
     }
     *out.swap_enabled = Le32::new(swap_enabled);
     *out.swap_completed = Le32::new(swap_enabled);
@@ -1388,7 +1442,10 @@ impl IomfbCore {
             "IOMFB::set_digital_out_mode",
             &req,
         )?;
-        self.state.lock().active_mode = Some(sel);
+        let mut st = self.state.lock();
+        st.active_mode = Some(sel);
+        // The new mode starts with a new presentation phase.
+        st.cb.swaps.last_timestamp = 0;
         Ok(())
     }
 
@@ -1448,14 +1505,14 @@ impl IomfbCore {
                 }
             }
         }
-        let (first_swap, prev_surface_mask, use_timestamps, limit_changed) = {
+        let (first_swap, prev_surface_mask, timing, limit_changed) = {
             let st = self.state.lock();
             let lim_chg = sub.brightness_milli_nits.is_some()
                 && sub.max_milli_nits != 0
                 && st.last_max_nits != 0
                 && st.last_max_nits != sub.max_milli_nits;
-            let vrr = st.active_mode.map_or(false, |m| m.mode_vrr);
-            (!st.surfaces_cleared, st.active_surface_mask, vrr, lim_chg)
+            let timing = st.swap_timing(self.ops.cntvct_ticks());
+            (!st.surfaces_cleared, st.active_surface_mask, timing, lim_chg)
         };
         let disabled_mask = prev_surface_mask & !new_surface_mask;
 
@@ -1465,7 +1522,7 @@ impl IomfbCore {
             swap_id,
             disabled_mask,
             first_swap,
-            use_timestamps,
+            timing,
             limit_changed,
         );
         let submit_ticks = self.ops.cntvct_ticks();

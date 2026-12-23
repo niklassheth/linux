@@ -1820,6 +1820,71 @@ impl VmInner<'_> {
     }
 }
 
+/// A few VA spans that cover every kernel-owned range outside the fixed windows.
+///
+/// Spans only ever grow, so lockless readers may see too large a span but never
+/// miss a range recorded before. An address outside all of them is not
+/// kernel-owned; one inside must be checked against the exact ranges.
+struct ExclusionSpans {
+    /// `(start, end)` of each span, with `end == 0` from the first unused one on.
+    spans: [(AtomicU64, AtomicU64); 8],
+}
+
+impl ExclusionSpans {
+    const fn new() -> Self {
+        Self {
+            spans: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 8],
+        }
+    }
+
+    /// Cover `[start, end)`. Callers must serialize through the `Vm::inner` lock.
+    fn record(&self, start: u64, end: u64) {
+        let mut nearest = None;
+        for span in self.spans.iter() {
+            let s_start = span.0.load(Ordering::Relaxed);
+            let s_end = span.1.load(Ordering::Relaxed);
+            let gap = if s_end == 0 {
+                // Prefer an unused span to covering a gap between two ranges.
+                1
+            } else {
+                start.saturating_sub(s_end).max(s_start.saturating_sub(end))
+            };
+            if nearest.is_none_or(|(best, _, _)| gap < best) {
+                nearest = Some((gap, span, s_end == 0));
+            }
+            if s_end == 0 {
+                break;
+            }
+        }
+        let Some((_, span, unused)) = nearest else {
+            return;
+        };
+        if unused {
+            // Publishing `end` makes the span visible, so it goes last.
+            span.0.store(start, Ordering::Relaxed);
+            span.1.store(end, Ordering::Release);
+        } else {
+            span.0.fetch_min(start, Ordering::Release);
+            span.1.fetch_max(end, Ordering::Release);
+        }
+    }
+
+    /// Returns `true` if `[start, end)` overlaps any span.
+    #[inline]
+    fn overlaps(&self, start: u64, end: u64) -> bool {
+        for (s_start, s_end) in self.spans.iter() {
+            let s_end = s_end.load(Ordering::Acquire);
+            if s_end == 0 {
+                break;
+            }
+            if start < s_end && end > s_start.load(Ordering::Acquire) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Name and process ID of the process that created a [`Vm`].
 pub(crate) struct VmOwner {
     comm: [u8; bindings::TASK_COMM_LEN as usize],
@@ -1871,9 +1936,9 @@ pub(crate) struct Vm<'drm> {
     slots: Arc<MmuSlots>,
     sgx: Arc<crate::driver::SgxIoMem<'drm>>,
     power: Arc<crate::power::PowerController>,
-    /// Set once any kernel/alias/overflow allocation falls outside the static
-    /// excluded windows checked locklessly in [`Self::is_valid_user_va`].
-    has_extra_user_exclusions: AtomicBool,
+    /// Covers the kernel/alias/overflow allocations outside the static excluded
+    /// windows, so that [`Self::is_valid_user_range`] rarely needs the lock.
+    extra_exclusions: ExclusionSpans,
     /// Resident bytes backed by driver-owned `KernelPage` regions in this VM.
     kernel_pool_bytes: AtomicU64,
     /// Resident pages in evictable regions (what the shrinker could free).
@@ -1969,7 +2034,7 @@ impl<'drm> Vm<'drm> {
                 slots,
                 sgx,
                 power,
-                has_extra_user_exclusions: AtomicBool::new(false),
+                extra_exclusions: ExclusionSpans::new(),
                 kernel_pool_bytes: AtomicU64::new(dummy_bytes),
                 evictable_pages: AtomicU64::new(0),
                 has_evicted: AtomicBool::new(false),
@@ -2279,9 +2344,9 @@ impl<'drm> Vm<'drm> {
 
     #[inline]
     fn note_extra_exclusion_if_needed(&self, va: u64, len: u64) {
-        if !self.is_in_static_excluded_window(va, va.saturating_add(len)) {
-            self.has_extra_user_exclusions
-                .store(true, Ordering::Release);
+        let end = va.saturating_add(len);
+        if !self.is_in_static_excluded_window(va, end) {
+            self.extra_exclusions.record(va, end);
         }
     }
 
@@ -2289,73 +2354,66 @@ impl<'drm> Vm<'drm> {
     /// control stream, sampler heap, depth/stencil target, or helper buffer)
     /// falls inside the user-controlled VA space and never points into kernel-
     /// reserved regions (including `compact_high_va` TVB overflow blocks).
+    #[inline]
     pub(crate) fn is_valid_user_va(&self, va: u64) -> bool {
-        if va < self.uat_cfg.vm_start || va >= self.uat_cfg.vm_end {
+        va.checked_add(1)
+            .is_some_and(|end| self.is_valid_user_range(va, end))
+    }
+
+    /// Check that the non-empty half-open user GPU VA range `[start, end)` lies
+    /// entirely inside user space and touches no kernel-owned range.
+    pub(crate) fn is_valid_user_range(&self, start: u64, end: u64) -> bool {
+        if end <= start || !self.is_outside_static_windows(start, end) {
             return false;
         }
-        if va >= self.kernel_start && va < self.kernel_end {
-            return false;
-        }
-        if let Some((res_base, res_size)) = self.uat_cfg.reserved_user_va {
-            let res_end = res_base.saturating_add(res_size);
-            if va >= res_base && va < res_end {
-                return false;
-            }
-        }
-        if self.reserves_low_compact_window()
-            && va >= COMPACT_RESERVED_START
-            && va < self.compact_reserved_end
-        {
-            return false;
-        }
-        if !self.has_extra_user_exclusions.load(Ordering::Acquire) {
+        if !self.extra_exclusions.overlaps(start, end) {
             return true;
         }
         let inner = self.inner.lock();
-        if inner
+        !(inner
             .kernel_regions
             .iter()
-            .any(|r| va >= r.va && va < r.va.saturating_add(r.size))
+            .any(|r| start < r.va.saturating_add(r.size) && end > r.va)
             || inner
                 .aliased_render_ranges
                 .iter()
-                .any(|&(r_va, r_len)| va >= r_va && va < r_va.saturating_add(r_len))
+                .any(|&(r_va, r_len)| start < r_va.saturating_add(r_len) && end > r_va)
             || inner
                 .compact_high_allocs
                 .iter()
-                .any(|&(c_va, c_len)| va >= c_va && va < c_va.saturating_add(c_len))
-        {
-            return false;
-        }
-        true
+                .any(|&(c_va, c_len)| start < c_va.saturating_add(c_len) && end > c_va))
     }
 
-    /// Validate that `[addr, addr + range)` is 16 KiB-aligned, inside
-    /// `[uat_cfg.vm_start, uat_cfg.vm_end]`, disjoint from `[kernel_start, kernel_end)`,
-    /// disjoint from any chip-reserved user VA range, and disjoint from the
+    /// Returns `true` if `[start, end)` is inside the VA space of this chip and
+    /// disjoint from the kernel window, any chip-reserved user VA range, and the
     /// low compact render aperture when owned by the kernel in `ttb0`.
+    #[inline]
+    fn is_outside_static_windows(&self, start: u64, end: u64) -> bool {
+        if start < self.uat_cfg.vm_start || end > self.uat_cfg.vm_end {
+            return false;
+        }
+        if start < self.kernel_end && end > self.kernel_start {
+            return false;
+        }
+        if let Some((res_base, res_size)) = self.uat_cfg.reserved_user_va {
+            if start < res_base.saturating_add(res_size) && end > res_base {
+                return false;
+            }
+        }
+        !(self.reserves_low_compact_window()
+            && start < self.compact_reserved_end
+            && end > COMPACT_RESERVED_START)
+    }
+
+    /// Validate that `[addr, addr + range)` is 16 KiB-aligned and passes
+    /// [`Self::is_outside_static_windows`], and return its end.
     fn validate_user_range(&self, addr: u64, range: u64) -> Result<u64> {
         let mask = uat::PAGE_OFFSET_MASK;
         if range == 0 || (addr & mask) != 0 || (range & mask) != 0 {
             return Err(EINVAL);
         }
         let end = addr.checked_add(range).ok_or(EINVAL)?;
-        if addr < self.uat_cfg.vm_start || end > self.uat_cfg.vm_end {
-            return Err(EINVAL);
-        }
-        if addr < self.kernel_end && end > self.kernel_start {
-            return Err(EINVAL);
-        }
-        if let Some((res_base, res_size)) = self.uat_cfg.reserved_user_va {
-            let res_end = res_base.saturating_add(res_size);
-            if addr < res_end && end > res_base {
-                return Err(EINVAL);
-            }
-        }
-        if self.reserves_low_compact_window()
-            && addr < self.compact_reserved_end
-            && end > COMPACT_RESERVED_START
-        {
+        if !self.is_outside_static_windows(addr, end) {
             return Err(EINVAL);
         }
         Ok(end)
@@ -2758,30 +2816,6 @@ impl<'drm> Vm<'drm> {
                 self.account_pages_removed(reg.evictable, reg.pages.len());
             }
         }
-    }
-
-    /// Check that the non-empty half-open user GPU VA range `[start, end)` lies
-    /// entirely inside user space and does not straddle kernel/compact windows.
-    #[inline]
-    pub(crate) fn is_valid_user_range(&self, start: u64, end: u64) -> bool {
-        if end <= start || !self.is_valid_user_va(start) || !self.is_valid_user_va(end - 1) {
-            return false;
-        }
-        if start < self.kernel_end && end > self.kernel_start {
-            return false;
-        }
-        if self.reserves_low_compact_window()
-            && start < self.compact_reserved_end
-            && end > COMPACT_RESERVED_START
-        {
-            return false;
-        }
-        if let Some((rva, rlen)) = self.uat_cfg.reserved_user_va {
-            if start < rva.saturating_add(rlen) && end > rva {
-                return false;
-            }
-        }
-        true
     }
 
     /// Reserve a fixed offset inside this VM's `[kernel_start, kernel_end)` window
@@ -3494,8 +3528,7 @@ impl<'drm> Vm<'drm> {
                 let _ = high.free(va, size);
                 return Err(ENOMEM);
             }
-            self.has_extra_user_exclusions
-                .store(true, Ordering::Release);
+            self.extra_exclusions.record(va, end);
             return Ok(va);
         }
         Err(ENOSPC)
@@ -3536,8 +3569,7 @@ impl<'drm> Vm<'drm> {
                     let _ = high.free(va, size);
                     return Err(ENOMEM);
                 }
-                self.has_extra_user_exclusions
-                    .store(true, Ordering::Release);
+                self.extra_exclusions.record(va, end);
                 return Ok(());
             }
         }

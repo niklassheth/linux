@@ -726,8 +726,8 @@ pub(crate) struct OperandStageSpec {
     /// `Some(offset)` allocates at `kernel_start + offset`; `None` uses dynamic `alloc_kernel_va`.
     pub(crate) fixed_vm_offset: Option<u64>,
     pub(crate) needs_ctrl_registration: bool,
-    /// Tile every directory entry across the full directory span so any live
-    /// hardware ring cursor maps bijectively onto the VM's unique pages.
+    /// Repeat the directory entries across the full directory span so that any
+    /// starting ring position finds each of the VM's pages exactly once.
     pub(crate) repeat_directory: bool,
 }
 

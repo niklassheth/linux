@@ -1126,50 +1126,49 @@ const COMPACT_HIGH_OVERFLOW_BASE: u64 = TVB_CONTEXT_LIMIT - 0x4000_0000;
 const COMPACT_HIGH_OVERFLOW_SIZE: u64 = 0x4000_0000;
 
 impl SharedComputeBacking {
-    /// Allocate a new page-backed span, optionally initialized with `init_data`,
-    /// returning its physical page addresses and appending ownership to `self._pages`.
-    /// Allocate a tiled physical span repeating `pattern` across `size` bytes
-    /// (used for `G17G` shared compute operand directory tiling).
+    /// Allocate a page-backed span with `pattern` repeated across all `size` bytes.
+    ///
+    /// Used for operand free-page rings. Only the contents repeat: every page of
+    /// the span has its own memory. The hardware pushes to and pops from the ring
+    /// through GPU caches that are not coherent between two addresses of the same
+    /// page, so a ring that aliases itself loses and duplicates free pages when a
+    /// stale line is written back over newer entries.
     pub(crate) fn alloc_span_tiled(
         pages_store: &mut KVec<KVVec<KernelPage>>,
         size: usize,
         pattern: &[u8],
     ) -> Result<KVVec<u64>> {
-        if size == 0
-            || (size & (uat::PAGE_SIZE - 1)) != 0
-            || pattern.is_empty()
+        if pattern.is_empty()
             || (pattern.len() & (uat::PAGE_SIZE - 1)) != 0
             || (size % pattern.len()) != 0
         {
             return Err(EINVAL);
         }
-        let pat_pages = pattern.len() / uat::PAGE_SIZE;
-        let num_pages = size / uat::PAGE_SIZE;
-        let mut pages = KVVec::with_capacity(pat_pages, GFP_KERNEL)?;
-        let mut pat_phys = KVVec::with_capacity(pat_pages, GFP_KERNEL)?;
-        for idx in 0..pat_pages {
-            let mut page = KernelPage::alloc_zeroed()?;
-            let off = idx * uat::PAGE_SIZE;
-            page.write_at(0, &pattern[off..off + uat::PAGE_SIZE])?;
-            let pa = page.phys();
-            if (pa & !uat::PTE_ADDR_MASK) != 0 {
-                return Err(ERANGE);
-            }
-            pages.push(page, GFP_KERNEL)?;
-            pat_phys.push(pa, GFP_KERNEL)?;
-        }
-        let mut phys = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
-        for idx in 0..num_pages {
-            phys.push(pat_phys[idx % pat_pages], GFP_KERNEL)?;
-        }
-        pages_store.push(pages, GFP_KERNEL)?;
-        Ok(phys)
+        Self::alloc_span_with(pages_store, size, |off| {
+            let src = off % pattern.len();
+            Some(&pattern[src..src + uat::PAGE_SIZE])
+        })
     }
 
+    /// Allocate a page-backed span, optionally initialized with `init_data` and
+    /// zeroed past its end.
     pub(crate) fn alloc_span(
         pages_store: &mut KVec<KVVec<KernelPage>>,
         size: usize,
         init_data: Option<&[u8]>,
+    ) -> Result<KVVec<u64>> {
+        Self::alloc_span_with(pages_store, size, |off| {
+            let src = init_data?.get(off..)?;
+            Some(&src[..src.len().min(uat::PAGE_SIZE)])
+        })
+    }
+
+    /// Allocate `size` bytes of zeroed pages, fill each from `contents(offset)`,
+    /// and return their physical addresses. Ownership moves to `pages_store`.
+    fn alloc_span_with<'a>(
+        pages_store: &mut KVec<KVVec<KernelPage>>,
+        size: usize,
+        contents: impl Fn(usize) -> Option<&'a [u8]>,
     ) -> Result<KVVec<u64>> {
         if size == 0 || (size & (uat::PAGE_SIZE - 1)) != 0 {
             return Err(EINVAL);
@@ -1179,12 +1178,8 @@ impl SharedComputeBacking {
         let mut phys = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
         for idx in 0..num_pages {
             let mut page = KernelPage::alloc_zeroed()?;
-            let off = idx * uat::PAGE_SIZE;
-            if let Some(src) = init_data {
-                if off < src.len() {
-                    let copy_len = (src.len() - off).min(uat::PAGE_SIZE);
-                    page.write_at(0, &src[off..off + copy_len])?;
-                }
+            if let Some(src) = contents(idx * uat::PAGE_SIZE) {
+                page.write_at(0, src)?;
             }
             let pa = page.phys();
             if (pa & !uat::PTE_ADDR_MASK) != 0 {
@@ -3078,7 +3073,14 @@ impl<'drm> Vm<'drm> {
     }
 
     /// Map a tiled upper-root region repeating `pattern` across `size` bytes
-    /// (zero physical page duplication — reuses `pattern.len() / PAGE_SIZE` pages).
+    /// by mapping the same `pattern.len() / PAGE_SIZE` pages over and over.
+    ///
+    /// FIXME: an operand ring must not alias itself, see
+    /// [`SharedComputeBacking::alloc_span_tiled`]. The upper-root render pool still
+    /// does, because its ring belongs to the VM while the ring position is cached
+    /// per ASID: after an ASID change the VM can resume at any position, which only
+    /// works while every window of the ring holds the same entries. Giving the ring
+    /// its own memory first requires keeping the ring and its position together.
     pub(crate) fn alloc_and_map_upper_region_tiled(
         &self,
         va: u64,

@@ -17,7 +17,6 @@ use kernel::{
         Bound,
         Device, //
     },
-    dma_buf::Fence,
     drm::JobQueue,
     prelude::*,
     str::CString,
@@ -32,6 +31,7 @@ use kernel::{
         Instant,
         Monotonic, //
     },
+    types::Opaque,
     uapi, //
 };
 
@@ -63,7 +63,8 @@ use crate::{
     },
     sync::{
         DrmExecGuard,
-        OutSync, //
+        InFences,
+        OutSyncs, //
     },
     transport::{
         ComputeWorkSlot,
@@ -879,8 +880,8 @@ impl<'drm> Queue<'drm> {
         &self,
         job: GravityJob<'drm>,
         dmabuf_bos: &[(ARef<Bo>, bool)],
-        in_fences: KVec<ARef<Fence>>,
-        out_syncs: KVec<OutSync>,
+        in_fences: InFences,
+        out_syncs: OutSyncs,
     ) -> Result {
         // Allocate `job_box` before acquiring `submit_lock` and `dma_resv` so
         // any early error path drops `exec_guard` and `_sub_guard` BEFORE
@@ -890,14 +891,15 @@ impl<'drm> Queue<'drm> {
         self.pending.reserve_one()?;
         let token = self.pending.alloc_token();
 
+        let exec = Opaque::uninit();
         let _sub_guard = self.submit_lock.lock();
         if self.closed.load(Ordering::Acquire) {
             return Err(ENOENT);
         }
-        let mut exec_guard = DrmExecGuard::prepare_dmabuf_bos(dmabuf_bos)?;
+        let mut exec_guard = DrmExecGuard::prepare_dmabuf_bos(&exec, dmabuf_bos)?;
         let own_ctx = self.jq.id();
         let mut jq_job = self.jq.new_job(1, token)?;
-        for fence in in_fences {
+        for fence in in_fences.into_items() {
             // Same-queue jobs are already strictly ordered in FIFO order on
             // `self.jq` and chained via hardware EventGrid / stamp barriers:
             // skip same-context dependencies so back-to-back submits pipeline
@@ -918,7 +920,7 @@ impl<'drm> Queue<'drm> {
         });
         drop(_sub_guard);
 
-        for out in out_syncs {
+        for out in out_syncs.into_items() {
             out.install_fence(&finished);
         }
         Ok(())

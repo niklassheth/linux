@@ -20,6 +20,7 @@ mod flight;
 mod fw;
 mod gem;
 mod hw;
+mod inline_vec;
 mod mem;
 mod mmu;
 mod pgtable;

@@ -27,11 +27,17 @@ use kernel::{
 
 use crate::{
     file::GravityFile,
-    gem::Bo, //
+    gem::Bo,
+    inline_vec::InlineVec, //
 };
 
 /// Maximum number of sync items accepted in one `DRM_IOCTL_ASAHI_SUBMIT`.
 pub(crate) const MAX_SYNCS_PER_SUBMIT: u32 = 1024;
+
+/// Unsignaled in-sync fences of one submission.
+pub(crate) type InFences = InlineVec<ARef<Fence>, 4>;
+/// Out-syncs of one submission.
+pub(crate) type OutSyncs = InlineVec<OutSync, 4>;
 
 /// Pre-validated outgoing `drm_syncobj` target and optional pre-allocated
 /// [`FenceChain`] node for timeline syncobjs.
@@ -114,16 +120,23 @@ pub(crate) fn lookup_in_sync(
 }
 
 /// RAII wrapper around `struct drm_exec` locking ONLY PRIME `dma_buf` BOs.
-pub(crate) struct DrmExecGuard {
-    exec: KBox<Opaque<bindings::drm_exec>>,
+///
+/// Borrows the storage of the `drm_exec`, which locked BOs point to, so that it
+/// can neither move nor go away while this exists.
+pub(crate) struct DrmExecGuard<'a> {
+    exec: &'a Opaque<bindings::drm_exec>,
 }
 
-impl DrmExecGuard {
-    pub(crate) fn prepare_dmabuf_bos(dmabuf_bos: &[(ARef<Bo>, bool)]) -> Result<Option<Self>> {
+impl<'a> DrmExecGuard<'a> {
+    /// Lock all `dmabuf_bos` and reserve a fence slot in each, using `exec` as
+    /// storage, which may be uninitialized.
+    pub(crate) fn prepare_dmabuf_bos(
+        exec: &'a Opaque<bindings::drm_exec>,
+        dmabuf_bos: &[(ARef<Bo>, bool)],
+    ) -> Result<Option<Self>> {
         if dmabuf_bos.is_empty() {
             return Ok(None);
         }
-        let exec = KBox::new(Opaque::zeroed(), GFP_KERNEL)?;
         unsafe {
             bindings::drm_exec_init(
                 exec.get(),
@@ -166,7 +179,7 @@ impl DrmExecGuard {
     }
 }
 
-impl Drop for DrmExecGuard {
+impl Drop for DrmExecGuard<'_> {
     fn drop(&mut self) {
         unsafe { bindings::drm_exec_fini(self.exec.get()) };
     }

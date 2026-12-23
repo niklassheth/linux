@@ -20,7 +20,6 @@ use kernel::{
         Bound,
         Device, //
     },
-    dma_buf::Fence,
     drm::{
         self,
         JobQueueOps,
@@ -109,7 +108,9 @@ use crate::{
     slots::AsidAcquire,
     sync::{
         lookup_in_sync,
+        InFences,
         OutSync,
+        OutSyncs,
         MAX_SYNCS_PER_SUBMIT, //
     },
     transport::{
@@ -171,6 +172,43 @@ const fn supported_render_flags(chip: &ChipConfig) -> u32 {
     common | mesh | chip.extra_render_flags
 }
 
+/// Size of the on-stack copy of a command buffer. Larger ones are copied to the heap.
+const CMDBUF_STACK_SIZE: usize = 1024;
+
+/// Which of the two barrier indices of a command refers to an earlier command.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum DepKind {
+    Cdm,
+    Vdm,
+}
+
+/// Dependency tokens of the commands kicked so far in one submission, in order.
+struct BatchDeps(KVec<(DepKind, DepToken)>);
+
+impl BatchDeps {
+    const fn new() -> Self {
+        Self(KVec::new())
+    }
+
+    fn with_capacity(capacity: usize) -> Result<Self> {
+        Ok(Self(KVec::with_capacity(capacity, GFP_KERNEL)?))
+    }
+
+    fn push(&mut self, kind: DepKind, token: DepToken) {
+        // Allocated for all commands of the submission.
+        let _ = self.0.push_within_capacity((kind, token));
+    }
+
+    /// Token of the `idx`th command of `kind`.
+    fn get(&self, kind: DepKind, idx: usize) -> Option<DepToken> {
+        self.0
+            .iter()
+            .filter(|(k, _)| *k == kind)
+            .nth(idx)
+            .map(|&(_, token)| token)
+    }
+}
+
 /// One validated compute command extracted from a UAPI command buffer.
 pub(crate) struct ParsedComputeCmd {
     pub(crate) cmd: uapi::drm_asahi_cmd_compute,
@@ -224,12 +262,14 @@ fn check_opt_user_va(vm: &Vm<'_>, va: u64) -> bool {
     va == 0 || vm.is_valid_user_va(va)
 }
 
-/// Validate a `DRM_ASAHI_SET_*_ATTACHMENTS` command payload and return the validated attachment list.
+/// Validate a `DRM_ASAHI_SET_*_ATTACHMENTS` command payload and return the number of
+/// attachments, and a list of them if the backend passes them on to firmware (`keep`).
 fn parse_attachments_payload(
     vm: &Vm<'_>,
     hdr: &uapi::drm_asahi_cmd_header,
     payload: &[u8],
     barrier_none: u16,
+    keep: bool,
 ) -> Result<(u32, KVec<MicroseqAttachment>)> {
     const ATTACH_SIZE: usize = core::mem::size_of::<uapi::drm_asahi_attachment>();
     if hdr.vdm_barrier != barrier_none || hdr.cdm_barrier != barrier_none {
@@ -242,7 +282,12 @@ fn parse_attachments_payload(
     if count > MAX_ATTACHMENTS {
         return Err(EINVAL);
     }
-    let mut out = KVec::new();
+    let kept = if keep {
+        (count as usize).min(MICROSEQ_MAX_ATTACHMENTS)
+    } else {
+        0
+    };
+    let mut out = KVec::with_capacity(kept, GFP_KERNEL)?;
     for i in 0..(count as usize) {
         // SAFETY: `payload` is sized to multiples of POD `drm_asahi_attachment`.
         let att: uapi::drm_asahi_attachment =
@@ -250,7 +295,7 @@ fn parse_attachments_payload(
         if att.pad != 0 || att.flags != 0 || !check_opt_user_va(vm, att.pointer) {
             return Err(EINVAL);
         }
-        if i < MICROSEQ_MAX_ATTACHMENTS {
+        if i < kept {
             out.push(
                 MicroseqAttachment {
                     pointer: att.pointer,
@@ -265,9 +310,19 @@ fn parse_attachments_payload(
     Ok((count, out))
 }
 
+/// Copy an attachment list without allocating if it is empty.
+fn clone_attachments(list: &[MicroseqAttachment]) -> Result<KVec<MicroseqAttachment>> {
+    let mut out = KVec::with_capacity(list.len(), GFP_KERNEL)?;
+    out.extend_from_slice(list, GFP_KERNEL)?;
+    Ok(out)
+}
+
 /// Parse and validate a flat `DRM_IOCTL_ASAHI_SUBMIT` command buffer into
 /// ordered compute and 3D render commands, validating all user GPU VAs
 /// against `vm` and `uat_cfg.vdm_va_window`.
+///
+/// Not inlined, to only use stack for [`CMDBUF_STACK_SIZE`] while parsing.
+#[inline(never)]
 pub(crate) fn parse_submit_cmdbuf(
     file: &GravityFile,
     vm: &Vm<'_>,
@@ -277,6 +332,7 @@ pub(crate) fn parse_submit_cmdbuf(
 ) -> Result<KVec<ParsedCmd>> {
     let uat_cfg = &chip.uat;
     let supported_rflags = supported_render_flags(chip);
+    let keep_attachments = chip.microseq_profile().is_some_and(|p| p.has_attachments);
     const HDR_SIZE: usize = core::mem::size_of::<uapi::drm_asahi_cmd_header>();
     const COMPUTE_SIZE: usize = core::mem::size_of::<uapi::drm_asahi_cmd_compute>();
     const RENDER_SIZE: usize = core::mem::size_of::<uapi::drm_asahi_cmd_render>();
@@ -287,7 +343,7 @@ pub(crate) fn parse_submit_cmdbuf(
     let user_addr = usize::try_from(cmdbuf_ptr).map_err(|_| EFAULT)?;
     let total = cmdbuf_size as usize;
 
-    let mut stack_raw = [0u8; 512];
+    let mut stack_raw = [0u8; CMDBUF_STACK_SIZE];
     let mut heap_raw: KVVec<u8> = KVVec::new();
     let raw: &[u8] = if total <= stack_raw.len() {
         UserSlice::new(UserPtr::from_addr(user_addr), total)
@@ -302,7 +358,13 @@ pub(crate) fn parse_submit_cmdbuf(
         &heap_raw[..]
     };
 
-    let mut parsed: KVec<ParsedCmd> = KVec::new();
+    // Enough for full-size commands, plus the `RenderL2Flush` that
+    // `GravityJob::new()` may add. Truncated commands can still grow it.
+    let max_full_cmds = total / (HDR_SIZE + COMPUTE_SIZE.min(RENDER_SIZE)) + 1;
+    let mut parsed: KVec<ParsedCmd> = KVec::with_capacity(
+        max_full_cmds.min(MAX_COMMANDS_PER_SUBMISSION as usize) + 1,
+        GFP_KERNEL,
+    )?;
     let mut off = 0usize;
     let mut vdm_count = 0u32;
     let mut cdm_count = 0u32;
@@ -400,16 +462,12 @@ pub(crate) fn parse_submit_cmdbuf(
                 let ts_start = resolve_timestamp(file, &cmd.ts.start)?;
                 let ts_end = resolve_timestamp(file, &cmd.ts.end)?;
 
-                let mut cl_att = KVec::new();
-                for &a in current_comp_attachments.iter() {
-                    cl_att.push(a, GFP_KERNEL)?;
-                }
                 parsed.push(
                     ParsedCmd::Compute(ParsedComputeCmd {
                         cmd,
                         vdm_barrier: hdr.vdm_barrier,
                         cdm_barrier: hdr.cdm_barrier,
-                        attachments: cl_att,
+                        attachments: clone_attachments(&current_comp_attachments)?,
                         ts_start,
                         ts_end,
                     }),
@@ -511,22 +569,14 @@ pub(crate) fn parse_submit_cmdbuf(
                 let ts_frag_start = resolve_timestamp(file, &cmd.ts_frag.start)?;
                 let ts_frag_end = resolve_timestamp(file, &cmd.ts_frag.end)?;
 
-                let mut vtx_att = KVec::new();
-                for &a in current_vtx_attachments.iter() {
-                    vtx_att.push(a, GFP_KERNEL)?;
-                }
-                let mut frag_att = KVec::new();
-                for &a in current_frag_attachments.iter() {
-                    frag_att.push(a, GFP_KERNEL)?;
-                }
                 let boxed = KBox::new(
                     ParsedRenderCmd {
                         cmd,
                         vdm_barrier: hdr.vdm_barrier,
                         cdm_barrier: hdr.cdm_barrier,
                         fragment_attachment_count: current_frag_attachment_count,
-                        vtx_attachments: vtx_att,
-                        frag_attachments: frag_att,
+                        vtx_attachments: clone_attachments(&current_vtx_attachments)?,
+                        frag_attachments: clone_attachments(&current_frag_attachments)?,
                         ts_vtx_start,
                         ts_vtx_end,
                         ts_frag_start,
@@ -539,15 +589,33 @@ pub(crate) fn parse_submit_cmdbuf(
                 total_hw_cmds += 1;
             }
             uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_ATTACHMENTS => {
-                let (_, list) = parse_attachments_payload(vm, &hdr, payload, barrier_none)?;
+                let (_, list) = parse_attachments_payload(
+                    vm,
+                    &hdr,
+                    payload,
+                    barrier_none,
+                    keep_attachments,
+                )?;
                 current_comp_attachments = list;
             }
             uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS => {
-                let (_, list) = parse_attachments_payload(vm, &hdr, payload, barrier_none)?;
+                let (_, list) = parse_attachments_payload(
+                    vm,
+                    &hdr,
+                    payload,
+                    barrier_none,
+                    keep_attachments,
+                )?;
                 current_vtx_attachments = list;
             }
             uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS => {
-                let (cnt, list) = parse_attachments_payload(vm, &hdr, payload, barrier_none)?;
+                let (cnt, list) = parse_attachments_payload(
+                    vm,
+                    &hdr,
+                    payload,
+                    barrier_none,
+                    keep_attachments,
+                )?;
                 current_frag_attachment_count = cnt;
                 current_frag_attachments = list;
             }
@@ -568,15 +636,15 @@ pub(crate) fn parse_submit_syncs(
     syncs_ptr: u64,
     in_count: u32,
     out_count: u32,
-) -> Result<(KVec<ARef<Fence>>, KVec<OutSync>)> {
+) -> Result<(InFences, OutSyncs)> {
     const SYNC_SIZE: usize = core::mem::size_of::<uapi::drm_asahi_sync>();
 
     let total_count = in_count.checked_add(out_count).ok_or(EINVAL)?;
     if total_count > MAX_SYNCS_PER_SUBMIT {
         return Err(EINVAL);
     }
-    let mut in_fences = KVec::new();
-    let mut out_syncs = KVec::new();
+    let mut in_fences = InFences::with_capacity(in_count as usize, GFP_KERNEL)?;
+    let mut out_syncs = OutSyncs::with_capacity(out_count as usize, GFP_KERNEL)?;
     if total_count == 0 {
         return Ok((in_fences, out_syncs));
     }
@@ -605,7 +673,7 @@ pub(crate) fn parse_submit_syncs(
         let item: uapi::drm_asahi_sync =
             unsafe { core::ptr::read_unaligned(raw.as_ptr().add(i * SYNC_SIZE).cast()) };
         if let Some(fence) = lookup_in_sync(file, &item)? {
-            in_fences.push(fence, GFP_KERNEL)?;
+            in_fences.push_within_capacity(fence)?;
         }
     }
     for i in (in_count as usize)..(total_count as usize) {
@@ -613,7 +681,7 @@ pub(crate) fn parse_submit_syncs(
         let item: uapi::drm_asahi_sync =
             unsafe { core::ptr::read_unaligned(raw.as_ptr().add(i * SYNC_SIZE).cast()) };
         let out = OutSync::prepare(file, &item)?;
-        out_syncs.push(out, GFP_KERNEL)?;
+        out_syncs.push_within_capacity(out)?;
     }
 
     Ok((in_fences, out_syncs))
@@ -624,7 +692,8 @@ pub(crate) fn parse_submit_syncs(
 fn resolve_barrier(
     barrier: u16,
     prior_submit_dep: Option<DepToken>,
-    batch_deps: &[DepToken],
+    batch_deps: &BatchDeps,
+    kind: DepKind,
 ) -> Option<DepToken> {
     let barrier_none = uapi::DRM_ASAHI_BARRIER_NONE as u16;
     if barrier == barrier_none {
@@ -633,7 +702,7 @@ fn resolve_barrier(
     if barrier == 0 {
         return prior_submit_dep;
     }
-    batch_deps.get((barrier as usize) - 1).copied()
+    batch_deps.get(kind, (barrier as usize) - 1)
 }
 
 /// RAII token accounting for one queued or executing submission on a [`Vm`].
@@ -697,8 +766,7 @@ struct ActiveJob<'drm> {
     render_pools: Option<Arc<Mutex<VmRenderPools>>>,
     prior_cdm_dep: Option<DepToken>,
     prior_vdm_dep: Option<DepToken>,
-    batch_cdm_deps: KVec<DepToken>,
-    batch_vdm_deps: KVec<DepToken>,
+    batch_deps: BatchDeps,
     /// All concurrently in-flight scheduled compute flights belonging to this job.
     compute_flights: KVec<ComputeFlight>,
     /// All concurrently in-flight scheduled render flights belonging to this job.
@@ -1685,8 +1753,7 @@ impl<'drm> GravityExecShared<'drm> {
                 };
                 let reserved = core::mem::take(&mut raw_job.reserved_batch_len);
                 let cmds = core::mem::replace(&mut raw_job.cmds, KVec::new());
-                let batch_cdm_deps = core::mem::replace(&mut raw_job.batch_cdm_deps, KVec::new());
-                let batch_vdm_deps = core::mem::replace(&mut raw_job.batch_vdm_deps, KVec::new());
+                let batch_deps = core::mem::replace(&mut raw_job.batch_deps, BatchDeps::new());
                 let compute_flights = core::mem::replace(&mut raw_job.compute_flights, KVec::new());
                 let render_flights = core::mem::replace(&mut raw_job.render_flights, KVec::new());
                 let microseq_flights =
@@ -1820,8 +1887,7 @@ impl<'drm> GravityExecShared<'drm> {
                     render_pools: None,
                     prior_cdm_dep: None,
                     prior_vdm_dep: None,
-                    batch_cdm_deps,
-                    batch_vdm_deps,
+                    batch_deps,
                     compute_flights,
                     render_flights,
                     microseq_flights,
@@ -2075,7 +2141,8 @@ impl<'drm> GravityExecShared<'drm> {
                 if let Some(d) = resolve_barrier(
                     parsed.vdm_barrier,
                     job.prior_vdm_dep,
-                    &job.batch_vdm_deps,
+                    &job.batch_deps,
+                    DepKind::Vdm,
                 ) {
                     raw_deps[raw_count] = Some(d);
                     raw_count += 1;
@@ -2083,7 +2150,8 @@ impl<'drm> GravityExecShared<'drm> {
                 if let Some(d) = resolve_barrier(
                     parsed.cdm_barrier,
                     job.prior_cdm_dep,
-                    &job.batch_cdm_deps,
+                    &job.batch_deps,
+                    DepKind::Cdm,
                 ) {
                     raw_deps[raw_count] = Some(d);
                     raw_count += 1;
@@ -2241,7 +2309,7 @@ impl<'drm> GravityExecShared<'drm> {
                                 }
                                 drop(lane_pool);
                                 q_inner.last_compute_dep = Some(done_dep);
-                                let _ = job.batch_cdm_deps.push_within_capacity(done_dep);
+                                job.batch_deps.push(DepKind::Cdm, done_dep);
                                 job.compute_flights
                                     .push_within_capacity(res.flight)
                                     .map_err(|_| ENOMEM)?;
@@ -2308,7 +2376,7 @@ impl<'drm> GravityExecShared<'drm> {
                         match kicked {
                             Ok((fl, done_dep)) => {
                                 q_inner.last_compute_dep = Some(done_dep);
-                                let _ = job.batch_cdm_deps.push_within_capacity(done_dep);
+                                job.batch_deps.push(DepKind::Cdm, done_dep);
                                 job.microseq_flights
                                     .push_within_capacity(fl)
                                     .map_err(|_| ENOMEM)?;
@@ -2328,7 +2396,7 @@ impl<'drm> GravityExecShared<'drm> {
             }
             ParsedCmd::RenderL2Flush { vdm_barrier } => {
                 let vdm_dep =
-                    resolve_barrier(vdm_barrier, job.prior_vdm_dep, &job.batch_vdm_deps);
+                    resolve_barrier(vdm_barrier, job.prior_vdm_dep, &job.batch_deps, DepKind::Vdm);
                 if let QueueBackend::Scheduled(sched_q) = &mut q_inner.backend {
                     let prof = fw.chip().scheduled_profile().ok_or(EINVAL)?;
                     let (_, _, cdm_flush_va) = vm.ensure_compute_scratch(dev, prof)?;
@@ -2496,12 +2564,14 @@ impl<'drm> GravityExecShared<'drm> {
                 let vdm_dep = resolve_barrier(
                     parsed.vdm_barrier,
                     job.prior_vdm_dep,
-                    &job.batch_vdm_deps,
+                    &job.batch_deps,
+                    DepKind::Vdm,
                 );
                 let cdm_dep = resolve_barrier(
                     parsed.cdm_barrier,
                     job.prior_cdm_dep,
-                    &job.batch_cdm_deps,
+                    &job.batch_deps,
+                    DepKind::Cdm,
                 );
 
                 match &mut q_inner.backend {
@@ -2665,7 +2735,7 @@ impl<'drm> GravityExecShared<'drm> {
                                 r_lane.work_asid = job.asid;
                                 lane_pool.begin_render();
                                 q_inner.last_render_dep = Some(done_dep);
-                                let _ = job.batch_vdm_deps.push_within_capacity(done_dep);
+                                job.batch_deps.push(DepKind::Vdm, done_dep);
                                 job.render_flights
                                     .push_within_capacity(res.flight)
                                     .map_err(|_| ENOMEM)?;
@@ -2805,7 +2875,7 @@ impl<'drm> GravityExecShared<'drm> {
                         };
                         drop(pools);
                         q_inner.last_render_dep = Some(done_dep);
-                        let _ = job.batch_vdm_deps.push_within_capacity(done_dep);
+                        job.batch_deps.push(DepKind::Vdm, done_dep);
                         job.microseq_flights
                             .push_within_capacity(fl)
                             .map_err(|_| ENOMEM)?;
@@ -4194,8 +4264,7 @@ pub(crate) struct GravityJob<'drm> {
     /// Commands stored in reverse order so `start_ready_batch` / `poll_active_jobs` pop in O(1).
     cmds: KVec<ParsedCmd>,
     work_guard: Option<VmWorkGuard<'drm>>,
-    batch_cdm_deps: KVec<DepToken>,
-    batch_vdm_deps: KVec<DepToken>,
+    batch_deps: BatchDeps,
     compute_flights: KVec<ComputeFlight>,
     render_flights: KVec<RenderFlight>,
     microseq_flights: KVec<MicroseqFlight>,
@@ -4242,8 +4311,7 @@ impl<'drm> GravityJob<'drm> {
         let has_compute = cl_count != 0;
         let has_render = rd_count != 0;
         let is_microseq = shared.chip.submission == SubmissionModel::Microsequence;
-        let batch_cdm_deps = KVec::with_capacity(cl_count, GFP_KERNEL)?;
-        let batch_vdm_deps = KVec::with_capacity(rd_count, GFP_KERNEL)?;
+        let batch_deps = BatchDeps::with_capacity(batch_len)?;
         let (compute_flights, render_flights, microseq_flights) = if is_microseq {
             (
                 KVec::new(),
@@ -4277,8 +4345,7 @@ impl<'drm> GravityJob<'drm> {
             queue: Some(queue_ref),
             cmds,
             work_guard: Some(work_guard),
-            batch_cdm_deps,
-            batch_vdm_deps,
+            batch_deps,
             compute_flights,
             render_flights,
             microseq_flights,
@@ -4428,8 +4495,8 @@ impl<'drm> JobQueueOps for GravityJqOps<'drm> {
 pub(crate) fn enqueue_submit_batch<'drm>(
     shared: &Arc<GravityExecShared<'drm>>,
     queue: &Arc<Queue<'drm>>,
-    in_fences: KVec<ARef<Fence>>,
-    out_syncs: KVec<OutSync>,
+    in_fences: InFences,
+    out_syncs: OutSyncs,
     cmds: KVec<ParsedCmd>,
 ) -> Result {
     let (job, vm_state) = GravityJob::new(shared.clone(), queue.clone(), cmds)?;

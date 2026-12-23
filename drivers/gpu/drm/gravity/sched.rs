@@ -2991,6 +2991,9 @@ impl<'drm> GravityExecShared<'drm> {
         // fires slightly ahead of ring quiescence or secondary-ASC phase writeback,
         // re-checking after 10-40 us catches completion immediately instead of
         // sleeping on a 1-2 ms jiffy timer (zero spin when idle or running long jobs).
+        //
+        // Only sleep for flights that are visibly retiring. This work item is not
+        // reentrant, so a Notify IRQ that arrives during a sleep waits for it to end.
         const COALESCE_DELAYS_US: [i64; 6] = [10, 15, 20, 25, 30, 40];
         let mut coalesce_step = 0usize;
 
@@ -2999,8 +3002,7 @@ impl<'drm> GravityExecShared<'drm> {
                 still_active,
                 any_completed_not_quiescent,
                 any_near_complete,
-                irq_or_rx_progress,
-                any_progress,
+                unretired_rx_progress,
                 timed_out,
                 seq_before,
             ) = self.poll_active_jobs_once();
@@ -3021,9 +3023,7 @@ impl<'drm> GravityExecShared<'drm> {
                 self.schedule_poll_now();
                 return;
             }
-            if (any_completed_not_quiescent
-                || any_near_complete
-                || (irq_or_rx_progress && !any_progress))
+            if (any_completed_not_quiescent || any_near_complete)
                 && coalesce_step < COALESCE_DELAYS_US.len()
             {
                 let delay_us = COALESCE_DELAYS_US[coalesce_step];
@@ -3031,7 +3031,9 @@ impl<'drm> GravityExecShared<'drm> {
                 fsleep(Delta::from_micros(delay_us));
                 continue;
             }
-            if any_completed_not_quiescent || any_near_complete {
+            // The report may have preceded its stamp writeback: check again on the
+            // next tick, which unlike a sleep any Notify IRQ preempts.
+            if any_completed_not_quiescent || any_near_complete || unretired_rx_progress {
                 self.schedule_poll_fallback(1);
             } else {
                 self.schedule_poll_fallback(msecs_to_jiffies(2) as usize);
@@ -3040,18 +3042,10 @@ impl<'drm> GravityExecShared<'drm> {
         }
     }
 
-    fn poll_active_jobs_once(&self) -> (bool, bool, bool, bool, bool, bool, u64) {
+    fn poll_active_jobs_once(&self) -> (bool, bool, bool, bool, bool, u64) {
         let mut st = self.state.lock();
         if st.stopped || st.active.is_empty() {
-            return (
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                self.notify_hub.seq(),
-            );
+            return (false, false, false, false, false, self.notify_hub.seq());
         }
 
         let seq_before = self.notify_hub.seq();
@@ -3489,7 +3483,7 @@ impl<'drm> GravityExecShared<'drm> {
         st.progressed_render_vms = progressed_render_vms;
 
         let still_active = !st.active.is_empty() || !st.deferred_ready.is_empty();
-        let any_progress = any_extracted || any_slot_freed;
+        let unretired_rx_progress = any_rx_progress && !any_extracted && !any_slot_freed;
         // Evaluate watchdog timeout only on each queue's head-of-line job:
         // queued jobs behind it wait on FIFO execution and receive a fresh
         // deadline when earlier jobs progress or complete.
@@ -3586,8 +3580,7 @@ impl<'drm> GravityExecShared<'drm> {
             still_active,
             any_completed_not_quiescent,
             any_near_complete,
-            any_rx_progress,
-            any_progress,
+            unretired_rx_progress,
             timed_out,
             seq_before,
         )

@@ -109,9 +109,9 @@ pub(crate) struct KmsTopology {
 
 pub(crate) type TypecCallback = unsafe extern "C" fn(ctx: *mut c_void, hpd: bool, irq: bool, dp_mode: u32);
 pub(crate) type HpdCallback = unsafe extern "C" fn(ctx: *mut c_void, connected: bool);
-pub(crate) type BlSetCallback = unsafe extern "C" fn(ctx: *mut c_void, nits: u32) -> c_int;
+pub(crate) type BlSetCallback = unsafe extern "C" fn(ctx: *mut c_void, level: u32) -> c_int;
 pub(crate) type BlGetCallback = unsafe extern "C" fn(ctx: *mut c_void) -> u32;
-pub(crate) type BlFlushCallback = unsafe extern "C" fn(ctx: *mut c_void);
+pub(crate) type BlFlushCallback = unsafe extern "C" fn(ctx: *mut c_void) -> c_int;
 
 pub(crate) type BicsCopyCb =
     unsafe extern "C" fn(user_ctx: *mut c_void, src: *const u8, len: usize) -> c_int;
@@ -337,8 +337,8 @@ extern "C" {
     pub(crate) fn appledrm_subsys_backlight_register(
         dev: *mut c_void,
         name: *const c_char,
-        max_nits: u32,
-        initial_nits: u32,
+        max_brightness: u32,
+        initial_brightness: u32,
         set_cb: BlSetCallback,
         get_cb: BlGetCallback,
         flush_cb: BlFlushCallback,

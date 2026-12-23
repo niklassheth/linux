@@ -1221,21 +1221,31 @@ void appledrm_subsys_typec_mux_unregister(struct typec_mux_dev *mux)
 		cancel_work_sync(&tc->work);
 }
 
+/*
+ * Wait one frame (~16 ms) before issuing a fallback atomic commit for a
+ * backlight sysfs write. When a compositor is actively flipping (e.g. OSD or
+ * fade), its own atomic_flush delivers the staged brightness with zero
+ * modeset-lock contention and the delayed work bails out immediately.
+ */
+#define APPLEDRM_BL_FLUSH_DELAY_MS 16
+
 struct appledrm_bl_ctx {
 	appledrm_bl_set_cb_t set_cb;
 	appledrm_bl_get_cb_t get_cb;
 	appledrm_bl_flush_cb_t flush_cb;
 	void *ctx;
-	struct work_struct flush_work;
+	struct delayed_work flush_work;
 };
 
 static void appledrm_bl_flush_work_fn(struct work_struct *work)
 {
 	struct appledrm_bl_ctx *bl =
-		container_of(work, struct appledrm_bl_ctx, flush_work);
+		container_of(to_delayed_work(work), struct appledrm_bl_ctx,
+			     flush_work);
 
-	if (bl->flush_cb)
-		bl->flush_cb(bl->ctx);
+	if (bl->flush_cb && bl->flush_cb(bl->ctx) == -EBUSY)
+		schedule_delayed_work(&bl->flush_work,
+				      msecs_to_jiffies(APPLEDRM_BL_FLUSH_DELAY_MS));
 }
 
 static int appledrm_bl_update_status(struct backlight_device *bd)
@@ -1252,10 +1262,11 @@ static int appledrm_bl_update_status(struct backlight_device *bd)
 	 */
 	if (backlight_is_blank(bd))
 		return 0;
-	/* Strictly non-blocking: stages target nits and queues async flush. */
+	/* Strictly non-blocking: stages target level and queues delayed fallback flush. */
 	ret = bl->set_cb(bl->ctx, bd->props.brightness);
 	if (!ret && bl->flush_cb)
-		schedule_work(&bl->flush_work);
+		schedule_delayed_work(&bl->flush_work,
+				      msecs_to_jiffies(APPLEDRM_BL_FLUSH_DELAY_MS));
 	return ret;
 }
 
@@ -1275,8 +1286,8 @@ static const struct backlight_ops appledrm_bl_ops = {
 
 struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 							    const char *name,
-							    u32 max_nits,
-							    u32 initial_nits,
+							    u32 max_brightness,
+							    u32 initial_brightness,
 							    appledrm_bl_set_cb_t set_cb,
 							    appledrm_bl_get_cb_t get_cb,
 							    appledrm_bl_flush_cb_t flush_cb,
@@ -1286,7 +1297,7 @@ struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 	struct appledrm_bl_ctx *bl;
 	struct backlight_device *bd;
 
-	if (!dev || !name || !max_nits)
+	if (!dev || !name || !max_brightness)
 		return NULL;
 
 	bl = devm_kzalloc(dev, sizeof(*bl), GFP_KERNEL);
@@ -1296,12 +1307,12 @@ struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 	bl->get_cb = get_cb;
 	bl->flush_cb = flush_cb;
 	bl->ctx = ctx;
-	INIT_WORK(&bl->flush_work, appledrm_bl_flush_work_fn);
+	INIT_DELAYED_WORK(&bl->flush_work, appledrm_bl_flush_work_fn);
 
 	props.type = BACKLIGHT_RAW;
 	props.scale = BACKLIGHT_SCALE_LINEAR;
-	props.max_brightness = max_nits;
-	props.brightness = min(initial_nits, max_nits);
+	props.max_brightness = max_brightness;
+	props.brightness = min(initial_brightness, max_brightness);
 
 	bd = backlight_device_register(name, dev, bl, &appledrm_bl_ops, &props);
 	return IS_ERR(bd) ? NULL : bd;
@@ -1316,5 +1327,5 @@ void appledrm_subsys_backlight_unregister(struct backlight_device *bd)
 	bl = bl_get_data(bd);
 	backlight_device_unregister(bd);
 	if (bl)
-		cancel_work_sync(&bl->flush_work);
+		cancel_delayed_work_sync(&bl->flush_work);
 }

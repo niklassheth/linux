@@ -1018,19 +1018,32 @@ fn reconcile_waiting_ports(f: &DisplayFabric) -> bool {
 }
 
 /// Delivers a staged panel brightness when no frame is being presented
-/// (backlight worker): commits the virtual CRTC currently driving `port_id`.
-pub(crate) fn flush_port_brightness(port_id: PortId) {
+/// (delayed backlight worker): commits the virtual CRTC currently driving `port_id`.
+///
+/// Returns `0` when delivered or already consumed by a compositor flip, or
+/// `-EBUSY` if a non-blocking commit collided with an in-flight flip and the
+/// brightness update is still pending.
+pub(crate) fn flush_port_brightness(port_id: PortId) -> c_int {
+    let Some(port) = get_port(port_id) else {
+        return 0;
+    };
+    if !port.has_pending_brightness() {
+        return 0;
+    }
     let Some(f) = fabric() else {
-        return;
+        return 0;
     };
     let Some(crtc_idx) = crtc_for_port(&f, port_id) else {
-        return;
+        return 0;
     };
     let Some(kms) = KmsRef::from_state(&f.state.lock()) else {
-        return;
+        return 0;
     };
     // SAFETY: `kms` holds a `drm_dev_get()` ref and `commit_crtc` is fenced by `drm_dev_enter`.
     let ret = unsafe { shim::appledrm_kms_commit_crtc(kms.as_ptr(), crtc_idx) };
+    if ret == -(kernel::bindings::EBUSY as i32) {
+        return if port.has_pending_brightness() { ret } else { 0 };
+    }
     if ret < 0 && ret != -(kernel::bindings::ENOLINK as i32) {
         pr_warn!(
             "appledrm: port {} brightness commit failed: {}\n",
@@ -1038,6 +1051,7 @@ pub(crate) fn flush_port_brightness(port_id: PortId) {
             ret
         );
     }
+    0
 }
 
 /// Handles an AV audio service announce/teardown event from a [`DcpEngine`].

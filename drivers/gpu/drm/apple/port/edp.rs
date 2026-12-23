@@ -46,10 +46,15 @@ pub(crate) struct EdpPanelPort {
     brightness_dirty: AtomicBool,
 }
 
-unsafe extern "C" fn bl_set_cb(ctx: *mut c_void, nits: u32) -> c_int {
+/// Sysfs backlight resolution: centi-nits (0.01 nit per step, 10 mNits/step)
+/// so low-end ramps (1..40 nits) fade smoothly into DCP's `binary64` `bl_nits`.
+const BACKLIGHT_STEPS_PER_NIT: u32 = 100;
+const MILLI_NITS_PER_STEP: u32 = MILLI_NITS_PER_NIT / BACKLIGHT_STEPS_PER_NIT;
+
+unsafe extern "C" fn bl_set_cb(ctx: *mut c_void, level: u32) -> c_int {
     let port_id = PortId(ctx as usize as u32);
     match coordinator::get_port(port_id) {
-        Some(port) => port.on_backlight_set(nits),
+        Some(port) => port.on_backlight_set(level),
         None => -19, // -ENODEV
     }
 }
@@ -61,9 +66,9 @@ unsafe extern "C" fn bl_get_cb(ctx: *mut c_void) -> u32 {
         .unwrap_or(0)
 }
 
-unsafe extern "C" fn bl_flush_cb(ctx: *mut c_void) {
+unsafe extern "C" fn bl_flush_cb(ctx: *mut c_void) -> c_int {
     let port_id = PortId(ctx as usize as u32);
-    coordinator::flush_port_brightness(port_id);
+    coordinator::flush_port_brightness(port_id)
 }
 
 impl EdpPanelPort {
@@ -184,15 +189,18 @@ impl EdpPanelPort {
             max_nits / 2
         };
 
-        let bl_dev = if !dev_raw.is_null() && max_nits > 0 {
+        let max_steps = max_nits.saturating_mul(BACKLIGHT_STEPS_PER_NIT);
+        let initial_steps = initial.saturating_mul(BACKLIGHT_STEPS_PER_NIT);
+
+        let bl_dev = if !dev_raw.is_null() && max_steps > 0 {
             let id_ctx = id.0 as usize as *mut c_void;
             // SAFETY: callbacks route via `PortId` lookup; unregistered in `revoke()`/`Drop`.
             let bd = unsafe {
                 shim::appledrm_subsys_backlight_register(
                     dev_raw,
                     c"apple-panel-bl".as_char_ptr(),
-                    max_nits,
-                    initial,
+                    max_steps,
+                    initial_steps,
                     bl_set_cb,
                     bl_get_cb,
                     bl_flush_cb,
@@ -353,16 +361,21 @@ impl OutputPort for EdpPanelPort {
         }
     }
 
-    fn on_backlight_set(&self, nits: u32) -> c_int {
-        let clamped_milli = nits
-            .min(self.max_nits)
-            .saturating_mul(MILLI_NITS_PER_NIT);
+    fn on_backlight_set(&self, level: u32) -> c_int {
+        let max_steps = self.max_nits.saturating_mul(BACKLIGHT_STEPS_PER_NIT);
+        let clamped_milli = level
+            .min(max_steps)
+            .saturating_mul(MILLI_NITS_PER_STEP);
         self.target_milli_nits.store(clamped_milli, Ordering::Release);
         self.brightness_dirty.store(true, Ordering::Release);
         0
     }
 
     fn on_backlight_get(&self) -> u32 {
-        self.target_milli_nits.load(Ordering::Acquire) / MILLI_NITS_PER_NIT
+        self.target_milli_nits.load(Ordering::Acquire) / MILLI_NITS_PER_STEP
+    }
+
+    fn has_pending_brightness(&self) -> bool {
+        self.brightness_dirty.load(Ordering::Acquire)
     }
 }

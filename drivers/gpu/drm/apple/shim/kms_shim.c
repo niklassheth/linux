@@ -1534,7 +1534,7 @@ retry:
 	else {
 		ret = drm_atomic_add_affected_planes(state, &kms->crtcs[crtc_idx].base);
 		if (!ret)
-			ret = drm_atomic_commit(state);
+			ret = drm_atomic_nonblocking_commit(state);
 	}
 	if (ret == -EDEADLK) {
 		drm_atomic_commit_clear(state);

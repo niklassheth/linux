@@ -98,13 +98,13 @@ struct typec_mux_dev *appledrm_subsys_typec_mux_register(struct device *dev,
 void appledrm_subsys_typec_mux_unregister(struct typec_mux_dev *mux);
 
 /* Non-blocking backlight device wrapper (never sleeps in update_status) */
-typedef int (*appledrm_bl_set_cb_t)(void *ctx, u32 nits);
+typedef int (*appledrm_bl_set_cb_t)(void *ctx, u32 level);
 typedef u32 (*appledrm_bl_get_cb_t)(void *ctx);
-typedef void (*appledrm_bl_flush_cb_t)(void *ctx);
+typedef int (*appledrm_bl_flush_cb_t)(void *ctx);
 struct backlight_device *appledrm_subsys_backlight_register(struct device *dev,
 							    const char *name,
-							    u32 max_nits,
-							    u32 initial_nits,
+							    u32 max_brightness,
+							    u32 initial_brightness,
 							    appledrm_bl_set_cb_t set_cb,
 							    appledrm_bl_get_cb_t get_cb,
 							    appledrm_bl_flush_cb_t flush_cb,

@@ -253,6 +253,7 @@ extern "C" {
         prop: *const c_char,
         out: *mut u32,
     ) -> c_int;
+    pub(crate) fn appledrm_subsys_of_routes_oled_panel(dev: *mut c_void) -> bool;
     pub(crate) fn appledrm_subsys_of_read_prop(
         dev: *mut c_void,
         name: *const c_char,

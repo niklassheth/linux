@@ -41,6 +41,8 @@ pub(crate) mod endpoints {
     pub(crate) const EPIC2C: u8 = 0x2c;
     /// Remote allocator AFK endpoint.
     pub(crate) const REMOTE_ALLOC: u8 = 0x2d;
+    /// Protected-host endpoint on the second-host mailbox (`t6050` internal panel engine).
+    pub(crate) const PROTECTED_HOST: u8 = 0x30;
     /// Metadata / display manager AFK endpoint (`md-manager` on internal PROLED DCP).
     pub(crate) const MD_MANAGER: u8 = 0x31;
     /// IOMFB 6-context shared-memory RPC endpoint.

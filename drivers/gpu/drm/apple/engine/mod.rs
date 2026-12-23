@@ -53,7 +53,8 @@ use crate::transport::{
         DPAVCTRL as DPAVCTRL_ENDPOINT, DPAVSERV as DPAVSERV_ENDPOINT, DPDEV as DPDEV_ENDPOINT,
         DPSAC as DPSAC_ENDPOINT, EPIC25 as EPIC25_ENDPOINT, EPIC2A as EPIC2A_ENDPOINT,
         EPIC2C as EPIC2C_ENDPOINT, HDCP as HDCP_ENDPOINT, IOMFB as IOMFB_ENDPOINT,
-        MD_MANAGER as MD_MANAGER_ENDPOINT, REMOTE_ALLOC as REMOTEALLOC_ENDPOINT,
+        MD_MANAGER as MD_MANAGER_ENDPOINT, PROTECTED_HOST as PROTECTED_HOST_ENDPOINT,
+        REMOTE_ALLOC as REMOTEALLOC_ENDPOINT,
         SYSTEM as SYSTEM_ENDPOINT, TEST as TEST_ENDPOINT,
     },
     system::{AuxEndpointHandler, IbootEndpointHandler, SystemEndpointHandler},
@@ -101,12 +102,19 @@ impl Drop for DcpRtkitBuf {
     }
 }
 
+/// Position of the message type in a [`PROTECTED_HOST_ENDPOINT`] message (bits 63..60).
+const PROTECTED_HOST_TYPE_SHIFT: u32 = 60;
+/// Firmware request that must be answered, or the engine stalls.
+const PROTECTED_HOST_TYPE_REQUEST: u64 = 0x3;
+/// Empty reply to [`PROTECTED_HOST_TYPE_REQUEST`].
+const PROTECTED_HOST_TYPE_REPLY: u64 = 0x2;
+
 /// RTKit callback adapter binding `apple_rtkit` to one [`DcpEngine`].
 pub(crate) struct DcpRtkitOps;
 
 #[vtable]
 impl rtkit::Operations for DcpRtkitOps {
-    const QUIRKS: rtkit::Quirks = rtkit::Quirks::OSLOG_ACK;
+    const QUIRKS: rtkit::Quirks = rtkit::Quirks::OSLOG_ACK.union(rtkit::Quirks::IDLE_SYNC);
     type Data = Arc<DcpEngine>;
     type Buffer = DcpRtkitBuf;
 
@@ -122,6 +130,16 @@ impl rtkit::Operations for DcpRtkitOps {
 
     fn recv_message(data: ArcBorrow<'_, DcpEngine>, endpoint: u8, message: u64) {
         data.dispatch_rtkit_message(endpoint, message);
+    }
+
+    fn second_host_message(
+        _data: ArcBorrow<'_, DcpEngine>,
+        endpoint: u8,
+        message: u64,
+    ) -> Option<u64> {
+        (endpoint == PROTECTED_HOST_ENDPOINT
+            && message >> PROTECTED_HOST_TYPE_SHIFT == PROTECTED_HOST_TYPE_REQUEST)
+            .then_some(PROTECTED_HOST_TYPE_REPLY << PROTECTED_HOST_TYPE_SHIFT)
     }
 
     fn shmem_alloc(data: ArcBorrow<'_, DcpEngine>, size: usize) -> Result<DcpRtkitBuf> {
@@ -1380,7 +1398,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c_str!("apple,t6041-dcpext")), &ChipConfig::T6041_EXT),
         (of::DeviceId::new(c_str!("apple,t8142-dcp")), &ChipConfig::T8142_PANEL),
         (of::DeviceId::new(c_str!("apple,t8142-dcpext")), &ChipConfig::T8142_EXT),
-        (of::DeviceId::new(c_str!("apple,t6050-dcp")), &ChipConfig::T6050_OLED),
+        (of::DeviceId::new(c_str!("apple,t6050-dcp")), &ChipConfig::T6050_PANEL),
         (of::DeviceId::new(c_str!("apple,t6050-dcpext")), &ChipConfig::T6050_EXT),
     ]
 );
@@ -1404,11 +1422,22 @@ impl platform::Driver for DcpEngineDriver {
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
-        let cfg = *info.ok_or(ENODEV)?;
+        let chip_cfg = *info.ok_or(ENODEV)?;
         // SAFETY: `pdev` is a valid platform device during probe.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<42>())? };
 
         let dev_raw = pdev.as_ref().as_raw().cast::<c_void>();
+        // Whether the panel is OLED is a property of the board. Take it from the
+        // port's DT node, since the port may probe after its engine.
+        // SAFETY: `dev_raw` is valid for probe.
+        let cfg = if unsafe { shim::appledrm_subsys_of_routes_oled_panel(dev_raw) } {
+            chip_cfg.oled_variant.unwrap_or_else(|| {
+                pr_warn!("appledrm: {} has no OLED panel support\n", chip_cfg.name);
+                chip_cfg
+            })
+        } else {
+            chip_cfg
+        };
         // SAFETY: `dev_raw` is valid for probe.
         let piodma_raw = unsafe { shim::appledrm_subsys_get_piodma_dev(dev_raw) };
 

@@ -156,6 +156,9 @@ pub(crate) struct ChipConfig {
     /// Order in which unrouted engines are retired after boot: lower ranks
     /// first, engine index within a rank. The primary engine goes last.
     pub(crate) boot_retire_rank: u8,
+    /// Configuration to use instead when the engine drives an OLED panel, i.e.
+    /// an `apple,display-port-oled` port routes to it. `None` if unsupported.
+    pub(crate) oled_variant: Option<&'static ChipConfig>,
 }
 
 impl ChipConfig {
@@ -180,6 +183,7 @@ impl ChipConfig {
         skip_fractional_refresh_modes: false,
         has_bics: false,
         boot_retire_rank: 0,
+        oled_variant: None,
     };
 
     /// M4 (`t8132`) primary display engine (`dcp`).
@@ -210,6 +214,7 @@ impl ChipConfig {
         skip_fractional_refresh_modes: false,
         has_bics: false,
         boot_retire_rank: 0,
+        oled_variant: None,
     };
 
     /// M4 Pro (`t6040`) internal panel display engine.
@@ -258,6 +263,7 @@ impl ChipConfig {
         skip_fractional_refresh_modes: false,
         has_bics: false,
         boot_retire_rank: 0,
+        oled_variant: None,
     };
 
     /// M5 (`t8142`) internal LCD panel display engine.
@@ -277,17 +283,22 @@ impl ChipConfig {
         ..Self::T8142_EXT
     };
 
-    /// M5 Pro (`t6050` / `K114s`) internal PROLED XDR OLED panel engine.
+    /// M5 Pro (`t6050`) internal panel display engine. Only the OLED variant
+    /// is tested; the panel handling here is that of the `t8142` LCD.
+    pub(crate) const T6050_PANEL: Self = Self {
+        name: "t6050-panel",
+        oled_variant: Some(&Self::T6050_OLED),
+        ..Self::T8142_PANEL
+    };
+
+    /// M5 Pro (`t6050`) internal panel engine driving a PROLED XDR OLED panel (`K114s`).
     pub(crate) const T6050_OLED: Self = Self {
-        boot_retire_rank: 1,
         name: "t6050-oled",
-        num_dptx_ports: 0,
         backlight_model: BacklightModel::OledPanel,
-        audio_cmds: None,
         blank_policy: BlankPolicy::PowerOffLink,
         power_on_policy: PowerOnPolicy::OOB_RESTORE_MODE,
         skip_fractional_refresh_modes: true,
         has_bics: true,
-        ..Self::T8142_EXT
+        ..Self::T8142_PANEL
     };
 }

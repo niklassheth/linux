@@ -58,6 +58,7 @@ struct of_device_id;
 /* Device Tree & ARM64 counter helpers */
 u32 appledrm_subsys_count_available_of(const struct of_device_id *matches);
 int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *out);
+bool appledrm_subsys_of_routes_oled_panel(struct device *dev);
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
 				 u8 *out_buf, size_t max_len);
 int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *res_start_out, u64 *res_size_out,

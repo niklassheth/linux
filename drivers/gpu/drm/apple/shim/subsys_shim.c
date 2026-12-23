@@ -732,6 +732,32 @@ int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *
 	return ret;
 }
 
+/* Whether an enabled OLED panel port lists the engine @dev in its routes. */
+bool appledrm_subsys_of_routes_oled_panel(struct device *dev)
+{
+	struct device_node *port;
+
+	if (!dev || !dev->of_node)
+		return false;
+
+	for_each_compatible_node(port, NULL, "apple,display-port-oled") {
+		struct of_phandle_args args;
+		int i;
+
+		if (!of_device_is_available(port))
+			continue;
+		for (i = 0; !of_parse_phandle_with_fixed_args(port, "apple,display-routes",
+							      1, i, &args); i++) {
+			of_node_put(args.np);
+			if (args.np == dev->of_node) {
+				of_node_put(port);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
 				 u8 *out_buf, size_t max_len)
 {

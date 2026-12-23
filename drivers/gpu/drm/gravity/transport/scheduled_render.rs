@@ -72,6 +72,7 @@ use crate::{
             TVB_CONTEXT_BASE, //
         },
         FwPtr,
+        WireStruct,
         work::{
             EndMarker,
             GridDependency,
@@ -90,7 +91,10 @@ use crate::{
         SksmKickOrder,
         TvbSpec, //
     },
-    mem::dsb_sy,
+    mem::{
+        dsb_sy,
+        CachedFwPtr, //
+    },
     mmu::{
         MmuSlots,
         Vm, //
@@ -108,6 +112,8 @@ const RENDER_WORK_SLOT_SIZE: u64 = 7 * (uat::PAGE_SIZE as u64);
 const RENDER_WORK_SLOT_STRIDE: u64 = 8 * (uat::PAGE_SIZE as u64);
 
 const SLOT_EVENT_CTRL_OFFSET: u64 = 0x0200;
+/// Offset of the event counter inside [`EventControl`].
+const EVENT_CTRL_COUNTER_OFFSET: u64 = 0x0c;
 const SLOT_TA_DESC_OFFSET: u64 = 0x2940;
 const SLOT_TA_PRELUDE_OFFSET: u64 = 0x4000;
 const SLOT_TA_END_ITEM_OFFSET: u64 = 0x40c0;
@@ -135,12 +141,30 @@ const QUEUE_CONTEXT_OFFSET: u64 = 0x1200;
 /// Size of one 256-slot `WorkRecord` circular scratch array (`128 KiB`).
 const WORK_SCRATCH_ARRAY_SIZE: usize = layout::WORK_RECORD_SLOTS * layout::WORK_RECORD_SIZE;
 
+/// Direct CPU pointers to the completion words of a [`RenderWorkSlot`].
+///
+/// Valid for as long as the slot is mapped, see [`RenderQueueStorage::release_fw`].
+#[derive(Copy, Clone, Debug)]
+struct RenderSlotPtrs {
+    ta_driver_stamp: CachedFwPtr,
+    fr_driver_stamp: CachedFwPtr,
+    ta_ts_start: CachedFwPtr,
+    ta_ts_end: CachedFwPtr,
+    fr_ts_start: CachedFwPtr,
+    fr_ts_end: CachedFwPtr,
+    /// The next three are only used by renders without a TVB Pool A slot.
+    event_counter: CachedFwPtr,
+    ta_status: CachedFwPtr,
+    fr_status: CachedFwPtr,
+}
+
 /// One reusable 7-page firmware 3D render work slot allocated from `MmuSlots`.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct RenderWorkSlot {
     pub(crate) base_va: u64,
     pub(crate) ta_desc_alias_va: u64,
     pub(crate) fr_desc_alias_va: u64,
+    ptrs: RenderSlotPtrs,
 }
 
 impl RenderWorkSlot {
@@ -180,6 +204,18 @@ impl RenderWorkSlot {
             base_va,
             ta_desc_alias_va: ta_page_alias + SLOT_TA_DESC_OFFSET,
             fr_desc_alias_va: fr_page_alias + (SLOT_FR_DESC_OFFSET - SLOT_FR_PAGE_OFFSET),
+            ptrs: RenderSlotPtrs {
+                ta_driver_stamp: fw.cache_fw_u32(base_va + SLOT_TA_STAMP_OFFSET),
+                fr_driver_stamp: fw.cache_fw_u32(base_va + SLOT_FR_STAMP_OFFSET),
+                ta_ts_start: fw.cache_fw_u64(base_va + SLOT_TA_TS_START_OFFSET),
+                ta_ts_end: fw.cache_fw_u64(base_va + SLOT_TA_TS_END_OFFSET),
+                fr_ts_start: fw.cache_fw_u64(base_va + SLOT_FR_TS_START_OFFSET),
+                fr_ts_end: fw.cache_fw_u64(base_va + SLOT_FR_TS_END_OFFSET),
+                event_counter: fw
+                    .cache_fw_u32(base_va + SLOT_EVENT_CTRL_OFFSET + EVENT_CTRL_COUNTER_OFFSET),
+                ta_status: fw.cache_fw_bytes(base_va + SLOT_TA_TAIL_OFFSET, 0x40),
+                fr_status: fw.cache_fw_bytes(base_va + SLOT_FR_TAIL_OFFSET, 0x40),
+            },
         })
     }
 }
@@ -200,6 +236,11 @@ pub(crate) struct RenderQueueStorage {
     pub(crate) slots: KVec<RenderWorkSlot>,
     pub(crate) ta_stage: KVVec<u8>,
     pub(crate) fr_stage: KVVec<u8>,
+    /// Direct CPU pointers into the queue pages, valid until [`Self::release_fw`].
+    ptr_ta_done: CachedFwPtr,
+    ptr_ta_read: CachedFwPtr,
+    ptr_fr_done: CachedFwPtr,
+    ptr_fr_read: CachedFwPtr,
 }
 
 impl RenderQueueStorage {
@@ -301,6 +342,10 @@ impl RenderQueueStorage {
             slots: KVec::new(),
             ta_stage,
             fr_stage,
+            ptr_ta_done: fw.cache_fw_u32(ta_pointers_va + POINTER_DONE_OFFSET),
+            ptr_ta_read: fw.cache_fw_u32(ta_pointers_va + POINTER_READ_OFFSET),
+            ptr_fr_done: fw.cache_fw_u32(fr_pointers_va + POINTER_DONE_OFFSET),
+            ptr_fr_read: fw.cache_fw_u32(fr_pointers_va + POINTER_READ_OFFSET),
         })
     }
 
@@ -478,7 +523,7 @@ fn write_work_record_with_wrap(
             is_fragment,
         );
     } else {
-        *fw.fw_mut(rec_va)? = *rec;
+        fw.write_fw_bytes(rec_va, rec.wire_as_bytes())?;
     }
     Ok(())
 }
@@ -1407,7 +1452,23 @@ fn stage_and_kick_render_with_scratch(
         publish_render(fw, sgx_io, input, new_fr_inner_write, new_ta_inner_write)
             .map_err(|e| fw.fail_partial_publish("render", e))?;
 
-    let event_counter_va = event_control_va + 0x0c;
+    let event_counter_va = event_control_va + EVENT_CTRL_COUNTER_OFFSET;
+    // Pool A renders keep their event control and status in the VM's TVB, not in
+    // the work slot.
+    let slot_ptrs = input.slot.ptrs;
+    let (ptr_event_counter, ptr_ta_status, ptr_fr_status) = if pool_a_idx.is_some() {
+        (
+            fw.cache_fw_u32(event_counter_va),
+            fw.cache_fw_bytes(ta_shared_tail_va, 0x40),
+            fw.cache_fw_bytes(fr_shared_tail_va, 0x40),
+        )
+    } else {
+        (
+            slot_ptrs.event_counter,
+            slot_ptrs.ta_status,
+            slot_ptrs.fr_status,
+        )
+    };
     let flight = RenderFlight {
         lane_idx: input.lane_idx,
         slot_idx: input.slot_idx,
@@ -1425,19 +1486,23 @@ fn stage_and_kick_render_with_scratch(
         ta_ts_end_va,
         fr_ts_start_va,
         fr_ts_end_va,
-        ptr_ta_done: fw.cache_fw_u32(input.storage.ta_pointers_va + POINTER_DONE_OFFSET),
-        ptr_ta_read: fw.cache_fw_u32(input.storage.ta_pointers_va + POINTER_READ_OFFSET),
-        ptr_fr_done: fw.cache_fw_u32(input.storage.fr_pointers_va + POINTER_DONE_OFFSET),
-        ptr_fr_read: fw.cache_fw_u32(input.storage.fr_pointers_va + POINTER_READ_OFFSET),
-        ptr_ta_driver_stamp: fw.cache_fw_u32(ta_driver_stamp_va),
-        ptr_fr_driver_stamp: fw.cache_fw_u32(fr_driver_stamp_va),
-        ptr_event_counter: fw.cache_fw_u32(event_counter_va),
-        ptr_ta_status: fw.cache_fw_bytes(ta_shared_tail_va, 0x40),
-        ptr_fr_status: fw.cache_fw_bytes(fr_shared_tail_va, 0x40),
-        ptr_ta_ts_start: fw.cache_fw_u64(ta_ts_start_va),
-        ptr_ta_ts_end: fw.cache_fw_u64(ta_ts_end_va),
-        ptr_fr_ts_start: fw.cache_fw_u64(fr_ts_start_va),
-        ptr_fr_ts_end: fw.cache_fw_u64(fr_ts_end_va),
+        ptr_ta_done: input.storage.ptr_ta_done,
+        ptr_ta_read: input.storage.ptr_ta_read,
+        ptr_fr_done: input.storage.ptr_fr_done,
+        ptr_fr_read: input.storage.ptr_fr_read,
+        ptr_ta_driver_stamp: slot_ptrs.ta_driver_stamp,
+        ptr_fr_driver_stamp: slot_ptrs.fr_driver_stamp,
+        ptr_event_counter,
+        ptr_ta_status,
+        ptr_fr_status,
+        ptr_ta_ts_start: slot_ptrs.ta_ts_start,
+        ptr_ta_ts_end: if ta_ts_end_va != 0 {
+            slot_ptrs.ta_ts_end
+        } else {
+            CachedFwPtr::empty()
+        },
+        ptr_fr_ts_start: slot_ptrs.fr_ts_start,
+        ptr_fr_ts_end: slot_ptrs.fr_ts_end,
         ta_inner_target_head: new_ta_inner_write,
         fr_inner_target_head: new_fr_inner_write,
         ta_outer_target_total: ta_outer_total,

@@ -65,7 +65,8 @@ use crate::{
             WorkWrapper,
             WorkWrapperParams, //
         },
-        FwPtr, //
+        FwPtr,
+        WireStruct, //
     },
     hw::{
         regs::uat,
@@ -76,7 +77,10 @@ use crate::{
         ScheduledKickMode,
         SksmKickOrder, //
     },
-    mem::dsb_sy,
+    mem::{
+        dsb_sy,
+        CachedFwPtr, //
+    },
     mmu::{
         MmuSlots,
         SharedComputeBacking,
@@ -118,11 +122,24 @@ const WORK_SCRATCH_ARRAY_SIZE: usize = layout::WORK_RECORD_SLOTS * layout::WORK_
 /// Guard gap separating VM kernel operand regions (`32 KiB`).
 const OPERAND_GUARD_GAP: u64 = 2 * (uat::PAGE_SIZE as u64);
 
+/// Direct CPU pointers to the completion words of a [`ComputeWorkSlot`].
+///
+/// Valid for as long as the slot is mapped, see [`QueueStorage::release_fw`].
+#[derive(Copy, Clone, Debug)]
+struct ComputeSlotPtrs {
+    sched_phase: CachedFwPtr,
+    driver_stamp: CachedFwPtr,
+    ts_start: CachedFwPtr,
+    ts_end: CachedFwPtr,
+    desc_echo: CachedFwPtr,
+}
+
 /// One reusable 5-page firmware compute work slot allocated from `MmuSlots`.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ComputeWorkSlot {
     pub(crate) base_va: u64,
     pub(crate) desc_alias_va: u64,
+    ptrs: ComputeSlotPtrs,
 }
 
 impl ComputeWorkSlot {
@@ -173,6 +190,13 @@ impl ComputeWorkSlot {
         Ok(Self {
             base_va,
             desc_alias_va,
+            ptrs: ComputeSlotPtrs {
+                sched_phase: fw.cache_fw_u32(base_va + SLOT_SCHEDULER_OFFSET + 0x0c),
+                driver_stamp: fw.cache_fw_u32(base_va + SLOT_DRIVER_STAMP_OFFSET),
+                ts_start: fw.cache_fw_u64(base_va + SLOT_TS_START_OFFSET),
+                ts_end: fw.cache_fw_u64(base_va + SLOT_TS_END_OFFSET),
+                desc_echo: fw.cache_fw_bytes(base_va + SLOT_DESC_OFFSET + 0xf2c, 16),
+            },
         })
     }
 }
@@ -186,6 +210,10 @@ pub(crate) struct QueueStorage {
     pub(crate) scratch_low_va: u64,
     pub(crate) slots: KVec<ComputeWorkSlot>,
     pub(crate) desc_stage: KVVec<u8>,
+    /// Direct CPU pointers into the queue pages, valid until [`Self::release_fw`].
+    ptr_done: CachedFwPtr,
+    ptr_read: CachedFwPtr,
+    ptr_queue_limit: CachedFwPtr,
 }
 
 impl QueueStorage {
@@ -257,6 +285,9 @@ impl QueueStorage {
             scratch_low_va,
             slots: KVec::new(),
             desc_stage,
+            ptr_done: fw.cache_fw_u32(pointers_va + POINTER_DONE_OFFSET),
+            ptr_read: fw.cache_fw_u32(pointers_va + POINTER_READ_OFFSET),
+            ptr_queue_limit: fw.cache_fw_u32(queue_va + 0x1c),
         })
     }
 
@@ -1226,7 +1257,7 @@ pub(crate) fn stage_and_kick_compute(
             false,
         );
     } else {
-        *fw.fw_mut(rec_va)? = rec;
+        fw.write_fw_bytes(rec_va, rec.wire_as_bytes())?;
     }
 
     // 6. Push inner ring pointers & advance QueuePointers::write.
@@ -1270,14 +1301,14 @@ pub(crate) fn stage_and_kick_compute(
         target_stamp: stamp,
         ts_start_va,
         ts_end_va,
-        ptr_done: fw.cache_fw_u32(input.storage.pointers_va + POINTER_DONE_OFFSET),
-        ptr_read: fw.cache_fw_u32(input.storage.pointers_va + POINTER_READ_OFFSET),
-        ptr_queue_limit: fw.cache_fw_u32(input.storage.queue_va + 0x1c),
-        ptr_sched_phase: fw.cache_fw_u32(sched_va + 0x0c),
-        ptr_driver_stamp: fw.cache_fw_u32(driver_stamp_va),
-        ptr_ts_start: fw.cache_fw_u64(ts_start_va),
-        ptr_ts_end: fw.cache_fw_u64(ts_end_va),
-        ptr_desc_echo: fw.cache_fw_bytes(desc_va + 0xf2c, 16),
+        ptr_done: input.storage.ptr_done,
+        ptr_read: input.storage.ptr_read,
+        ptr_queue_limit: input.storage.ptr_queue_limit,
+        ptr_sched_phase: input.slot.ptrs.sched_phase,
+        ptr_driver_stamp: input.slot.ptrs.driver_stamp,
+        ptr_ts_start: input.slot.ptrs.ts_start,
+        ptr_ts_end: input.slot.ptrs.ts_end,
+        ptr_desc_echo: input.slot.ptrs.desc_echo,
         inner_target_head: new_inner_write,
         outer_target_total: outer_total,
         completion_mode: prof.completion_mode,

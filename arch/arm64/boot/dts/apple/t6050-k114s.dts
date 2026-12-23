@@ -900,13 +900,35 @@
 	};
 };
 
-/* Built-in HDMI via ATC3 DP PHY + DP-to-HDMI bridge (dp2hdmi-gpio0). */
-&acio_phy3_mbox {
-	status = "okay";
+/* Built-in HDMI via ATC3 DP PHY + DP-to-HDMI bridge (dp2hdmi-gpio0).
+ * ATC3 has no USB controller on K114s; drop dwc3_3's phys/resets so m1n1's
+ * missing-device pruning does not cascade and disable atcphy3. */
+&dwc3_3 {
+	/delete-property/ phys;
+	/delete-property/ phy-names;
+	/delete-property/ resets;
+	status = "disabled";
+};
+
+&dwc3_3_dart_0 {
+	status = "disabled";
+};
+
+&dwc3_3_dart_1 {
+	status = "disabled";
 };
 
 &atcphy3 {
 	apple,fixed-dp;
+	reg = <0x3 0x8b000000 0x0 0x30000>,
+	      <0x3 0x8b200000 0x0 0x4000>,
+	      <0x3 0x8b244000 0x0 0x4000>,
+	      <0x3 0x8b250000 0x0 0x4000>;
+	reg-names = "core", "power", "fabric", "common";
+	/delete-property/ mboxes;
+	/delete-property/ #reset-cells;
+	power-domains = <&ps_atc3_usb_aon>, <&pmp_report_atc3>,
+			<&ps_atc3_phymxwrap>, <&ps_atc3_common_dp>;
 	status = "okay";
 };
 

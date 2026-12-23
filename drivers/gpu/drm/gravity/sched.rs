@@ -674,7 +674,7 @@ struct ActiveJob<'drm> {
     queue: QueueJobRef<'drm>,
     asid: u16,
     _work_guard: VmWorkGuard<'drm>,
-    _power_guard: JobPowerGuard,
+    power_guard: JobPowerGuard,
     has_compute: bool,
     has_render: bool,
     is_microseq: bool,
@@ -1754,7 +1754,7 @@ impl<'drm> GravityExecShared<'drm> {
                     queue,
                     asid: acq.asid,
                     _work_guard: work_guard,
-                    _power_guard: power_guard,
+                    power_guard,
                     has_compute,
                     has_render,
                     is_microseq,
@@ -1907,6 +1907,9 @@ impl<'drm> GravityExecShared<'drm> {
 
         if !job.pools_initialized {
             self.power.on_submit();
+            if job.power_guard.after_idle() {
+                self.power.restore_boost(&mut fw);
+            }
             fw.ensure_user_context(
                 dev,
                 job.asid,
@@ -3518,7 +3521,7 @@ impl<'drm> GravityExecShared<'drm> {
                 let q = QuarantinedJob {
                     _asid: job.asid,
                     _work_guard: job._work_guard,
-                    _power_guard: job._power_guard,
+                    _power_guard: job.power_guard,
                     _queue: job.queue,
                 };
                 if let Err(e) = to_quarantine.push_within_capacity(q) {
@@ -3960,7 +3963,7 @@ impl<'drm> GravityExecShared<'drm> {
             let q = QuarantinedJob {
                 _asid: job.asid,
                 _work_guard: job._work_guard,
-                _power_guard: job._power_guard,
+                _power_guard: job.power_guard,
                 _queue: job.queue,
             };
             if let Err(err) = to_quarantine.push_within_capacity(q) {

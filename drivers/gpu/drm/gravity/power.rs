@@ -105,7 +105,16 @@ struct SubmissionCounters {
 pub(crate) struct JobPowerGuard {
     power: Arc<PowerController>,
     count: u32,
+    after_idle: bool,
     _pm: RuntimePmGuard,
+}
+
+impl JobPowerGuard {
+    /// Whether nothing else was pending when this job was submitted.
+    #[inline]
+    pub(crate) fn after_idle(&self) -> bool {
+        self.after_idle
+    }
 }
 
 impl Drop for JobPowerGuard {
@@ -584,6 +593,7 @@ impl PowerController {
         let pm = self.runtime_get()?;
         let count = count as u32;
         let mut c = self.submissions.lock();
+        let after_idle = c.pending == 0;
         c.pending = c.pending.wrapping_add(count);
         c.total = c.total.wrapping_add(count);
         c.total_ptr.write_u32_fast(c.total);
@@ -592,8 +602,29 @@ impl PowerController {
         Ok(JobPowerGuard {
             power: self.clone(),
             count,
+            after_idle,
             _pm: pm,
         })
+    }
+
+    /// Make sure an active boost is in `HwData` before a kick wakes the firmware.
+    ///
+    /// Firmware works on its own copy of the P-state controls while it is awake
+    /// and writes it back when it goes to sleep, so a boost applied by the worker
+    /// during a burst can be lost. Values stored while it sleeps are picked up on
+    /// the next wake. Call this for the first job after the GPU went idle.
+    pub(crate) fn restore_boost(&self, fw: &mut FirmwareSession) {
+        let PowerSpec::HostDvfsAndPmpPtd(ref prof) = self.spec else {
+            return;
+        };
+        // Cleared under the firmware lock on release, so it cannot go stale here.
+        if !self.boosted_fast.load(Ordering::Acquire)
+            || hwdata_pstate_is(prof, fw, self.max_pstate)
+        {
+            return;
+        }
+        // On failure firmware still ramps the clock by itself, only more slowly.
+        let _ = apply_hwdata_pstate(prof, fw, self.max_pstate, self.max_pstate);
     }
 
     /// Record GPU activity lock-free on the submission hot path; async boost,
@@ -728,6 +759,19 @@ impl PowerController {
         }
         st.boost_rpm = None;
     }
+}
+
+/// Whether the `HwData` base and target P-states still hold `pstate`.
+fn hwdata_pstate_is(prof: &DvfsPmpProfile, fw: &FirmwareSession, pstate: u32) -> bool {
+    let bundle_va = fw.hwdata_bundle_va();
+    if bundle_va == 0 || prof.hwdata_scale_offset == 0 {
+        return true;
+    }
+    let ctl: Result<&DvfsPstateControls> =
+        fw.fw_ref(bundle_va + prof.hwdata_scale_offset as u64);
+    ctl.is_ok_and(|c| {
+        c.base_pstate.get() == pstate * 100 && c.target_pstate.get() == pstate * 100
+    })
 }
 
 /// Update live GPU firmware `HwData` DVFS base/target pstate inputs.

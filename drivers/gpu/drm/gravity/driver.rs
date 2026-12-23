@@ -548,6 +548,12 @@ impl GravityPlatformDriver {
                 // SAFETY: `data.mmu` is pinned, and `pool_shrinker` is declared
                 // before it, so the shrinker is freed before `mmu` drops.
                 unsafe { data.pool_shrinker.register(&data.mmu) };
+                // SAFETY: The device was registered above. `reg` keeps `data` pinned,
+                // and unregisters the device before dropping it.
+                #[cfg(CONFIG_DEBUG_FS)]
+                unsafe {
+                    crate::stats::register(data)
+                };
                 data.power.enable_runtime_pm();
             });
         }

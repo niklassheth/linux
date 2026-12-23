@@ -91,6 +91,7 @@ use crate::{
         VmOperandPool,
         GLOBAL_BANK_SIZE, //
     },
+    stats::DeferReason,
     transport::{
         fw_va_to_ctx0_alias,
         write_queue_pointers_for_abi,
@@ -1021,11 +1022,13 @@ pub(crate) fn stage_and_kick_compute(
     };
 
     if fw.work_tx_available(input.channel_idx)? == 0 {
+        fw.stats().defer_reason(DeferReason::TxFull);
         return Err(EBUSY);
     }
     if matches!(prof.kick_mode, ScheduledKickMode::SksmAndDoorbell(_))
         && !sksm_gate_closed(sgx_io)?
     {
+        fw.stats().defer_reason(DeferReason::SksmGate);
         return Err(EBUSY);
     }
     let slot_save_area_va = input.slot_save_area_va;

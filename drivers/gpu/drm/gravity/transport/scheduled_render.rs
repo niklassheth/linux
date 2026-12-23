@@ -100,6 +100,7 @@ use crate::{
         Vm, //
     },
     pool::VmRenderPools,
+    stats::DeferReason,
     transport::{
         fw_va_to_ctx0_alias,
         write_queue_pointers_for_abi,
@@ -560,11 +561,13 @@ pub(crate) fn stage_and_kick_render(
     if fw.work_tx_available(input.fr_channel_idx)? == 0
         || fw.work_tx_available(input.ta_channel_idx)? == 0
     {
+        fw.stats().defer_reason(DeferReason::TxFull);
         return Err(EBUSY);
     }
     if matches!(prof.kick_mode, ScheduledKickMode::SksmAndDoorbell(_))
         && !sksm_gate_closed(sgx_io)?
     {
+        fw.stats().defer_reason(DeferReason::SksmGate);
         return Err(EBUSY);
     }
     let tvb_spec = match chip.tvb {

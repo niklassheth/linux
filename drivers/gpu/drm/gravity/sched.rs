@@ -85,6 +85,7 @@ use crate::{
     },
     hw::{
         ChipConfig,
+        ScheduledProfile,
         SubmissionModel,
         TvbSpec,
     },
@@ -103,9 +104,15 @@ use crate::{
         Queue,
         QueueBackend,
         QueueInner,
-        QueueJobRef, //
+        QueueJobRef,
+        ScheduledLanePool, //
     },
     slots::AsidAcquire,
+    stats::{
+        DeferReason,
+        PerfStats,
+        WorkKind, //
+    },
     sync::{
         lookup_in_sync,
         InFences,
@@ -240,6 +247,16 @@ pub(crate) enum ParsedCmd {
     /// Post-render hardware GPU L2 cache flush via bare `CDM_BARRIER` +
     /// `CDM_STREAM_TERMINATE` chained after the last fragment grid.
     RenderL2Flush { vdm_barrier: u16 },
+}
+
+impl ParsedCmd {
+    #[inline]
+    fn kind(&self) -> WorkKind {
+        match self {
+            Self::Compute(_) | Self::RenderL2Flush { .. } => WorkKind::Compute,
+            Self::Render(_) => WorkKind::Render,
+        }
+    }
 }
 
 /// Resolve an optional `drm_asahi_timestamp` (`handle == 0` -> `None`) via `file`.
@@ -1089,6 +1106,7 @@ pub(crate) struct GravityExecShared<'drm> {
     power: Arc<PowerController>,
     slots: Arc<MmuSlots>,
     notify_hub: Arc<AscNotifyHub>,
+    stats: Arc<PerfStats>,
     drm_dev: ARef<GravityDrmDevice>,
     last_err_log_ns: AtomicU64,
     stopped_flag: AtomicBool,
@@ -1121,6 +1139,23 @@ pub(crate) struct GravityExecShared<'drm> {
 unsafe impl Send for GravityExecShared<'_> {}
 unsafe impl Sync for GravityExecShared<'_> {}
 
+/// Why a command must not be kicked while other work is in flight, if so.
+#[inline]
+fn must_wait(
+    lane_pool: &mut ScheduledLanePool,
+    prof: &ScheduledProfile,
+    asid: u16,
+    stage: Stage,
+) -> Option<DeferReason> {
+    if lane_pool.rt_in_flight != 0 || lane_pool.rt_draining {
+        Some(DeferReason::RtDrain)
+    } else if lane_pool.asid_must_wait(prof, asid, stage) {
+        Some(DeferReason::AsidBarrier)
+    } else {
+        None
+    }
+}
+
 impl<'drm> GravityExecShared<'drm> {
     unsafe extern "C" fn completion_work_cb(work: *mut bindings::work_struct) {
         // SAFETY: `work` is the embedded `work` field inside `delayed_work` inside
@@ -1151,6 +1186,7 @@ impl<'drm> GravityExecShared<'drm> {
     ) -> Result<Arc<Self>> {
         let work_key = kernel::static_lock_class!();
         let timer_key = kernel::static_lock_class!();
+        let stats = firmware.lock().stats().clone();
 
         let shared = Arc::pin_init(
             pin_init!(Self {
@@ -1161,6 +1197,7 @@ impl<'drm> GravityExecShared<'drm> {
                 power,
                 slots,
                 notify_hub,
+                stats,
                 drm_dev,
                 last_err_log_ns: AtomicU64::new(0),
                 stopped_flag: AtomicBool::new(false),
@@ -1228,6 +1265,12 @@ impl<'drm> GravityExecShared<'drm> {
     #[inline]
     pub(crate) fn sgx(&self) -> &Arc<SgxIoMem<'drm>> {
         &self.sgx
+    }
+
+    #[cfg_attr(not(CONFIG_DEBUG_FS), allow(dead_code))]
+    #[inline]
+    pub(crate) fn stats(&self) -> &PerfStats {
+        &self.stats
     }
 
     #[inline]
@@ -1712,6 +1755,7 @@ impl<'drm> GravityExecShared<'drm> {
                             }
                             Err(e) if e == EBUSY => {
                                 drop(fw);
+                                self.stats.defer_reason(DeferReason::AsidsPinned);
                                 // All 60 hardware ASIDs are currently pinned by in-flight jobs:
                                 // defer until any active job retires and unpins an ASID.
                                 if let Err(err) = st.deferred_ready.push_within_capacity(raw_job) {
@@ -1935,6 +1979,9 @@ impl<'drm> GravityExecShared<'drm> {
                         }
                     }
                 } else {
+                    if !pending {
+                        self.stats.defer_reason(DeferReason::HostTimestamp);
+                    }
                     any_queued_pending = true;
                 }
                 if let Err(err) = st.active.push_within_capacity(job) {
@@ -2070,6 +2117,7 @@ impl<'drm> GravityExecShared<'drm> {
                     Err(e) if e == EBUSY => {
                         // Evicted ASID bank/PB slot is momentarily draining in `Vm::drop`;
                         // leave `pools_initialized = false` and retry on the next poll pass.
+                        self.stats.defer_reason(DeferReason::PoolDrain);
                         return Ok(());
                     }
                     Err(e) => return Err(e),
@@ -2084,14 +2132,17 @@ impl<'drm> GravityExecShared<'drm> {
         let mut loop_err: Option<Error> = None;
         loop {
             if job.next_cmd_reads_host_ts() && (host_ts_owed || job.has_pending_host_ts()) {
+                self.stats.defer_reason(DeferReason::HostTimestamp);
                 break;
             }
             let Some(cmd) = job.remaining_cmds.pop() else {
                 break;
             };
+            let kind = cmd.kind();
             match self.kick_one_cmd(dev, job, &mut q_inner, &mut fw, cmd) {
-                Ok(None) => {}
+                Ok(None) => self.stats.kicked(kind),
                 Ok(Some(deferred_cmd)) => {
+                    self.stats.deferred(kind);
                     // Temporary resource backpressure (all lane or scratch slots
                     // in flight): re-push command and resume on next retirement.
                     let _ = job.remaining_cmds.push_within_capacity(deferred_cmd);
@@ -2120,6 +2171,15 @@ impl<'drm> GravityExecShared<'drm> {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Count why staging a render failed with `err`, unless it already was: `EBUSY`
+    /// has several causes, which are counted where it is returned.
+    #[inline]
+    fn note_render_defer(&self, err: Error) {
+        if err == EAGAIN {
+            self.stats.defer_reason(DeferReason::RenderSlot);
+        }
     }
 
     /// Attempt to stage and kick one command. Returns `Ok(None)` on success,
@@ -2164,6 +2224,7 @@ impl<'drm> GravityExecShared<'drm> {
                             match vm.acquire_compute_save_slot(dev, prof) {
                                 Ok(s) => s,
                                 Err(e) if e == EBUSY => {
+                                    self.stats.defer_reason(DeferReason::SaveSlot);
                                     return Ok(Some(ParsedCmd::Compute(parsed)));
                                 }
                                 Err(e) => return Err(e),
@@ -2178,15 +2239,16 @@ impl<'drm> GravityExecShared<'drm> {
                             {
                                 lane_pool.rt_draining = true;
                                 drop(lane_pool);
+                                self.stats.defer_reason(DeferReason::RtDrain);
                                 vm.release_compute_save_slot(save_slot_idx);
                                 return Ok(Some(ParsedCmd::Compute(parsed)));
                             }
                             lane_pool.rt_draining = false;
-                        } else if lane_pool.rt_in_flight != 0
-                            || lane_pool.rt_draining
-                            || lane_pool.asid_must_wait(prof, job.asid, Stage::Compute)
+                        } else if let Some(reason) =
+                            must_wait(&mut lane_pool, prof, job.asid, Stage::Compute)
                         {
                             drop(lane_pool);
+                            self.stats.defer_reason(reason);
                             vm.release_compute_save_slot(save_slot_idx);
                             return Ok(Some(ParsedCmd::Compute(parsed)));
                         }
@@ -2202,6 +2264,7 @@ impl<'drm> GravityExecShared<'drm> {
                             Ok(l) => l,
                             Err(e) if e == EBUSY => {
                                 drop(lane_pool);
+                                self.stats.defer_reason(DeferReason::LaneFull);
                                 vm.release_compute_save_slot(save_slot_idx);
                                 return Ok(Some(ParsedCmd::Compute(parsed)));
                             }
@@ -2220,6 +2283,7 @@ impl<'drm> GravityExecShared<'drm> {
                             Ok(s) => s,
                             Err(e) if e == EBUSY => {
                                 drop(lane_pool);
+                                self.stats.defer_reason(DeferReason::LaneFull);
                                 vm.release_compute_save_slot(save_slot_idx);
                                 return Ok(Some(ParsedCmd::Compute(parsed)));
                             }
@@ -2341,6 +2405,7 @@ impl<'drm> GravityExecShared<'drm> {
                         ) {
                             Ok(s) => s,
                             Err(e) if e == EBUSY => {
+                                self.stats.defer_reason(DeferReason::LaneFull);
                                 return Ok(Some(ParsedCmd::Compute(parsed)));
                             }
                             Err(e) => return Err(e),
@@ -2404,16 +2469,16 @@ impl<'drm> GravityExecShared<'drm> {
                         match vm.acquire_compute_save_slot(dev, prof) {
                             Ok(s) => s,
                             Err(e) if e == EBUSY => {
+                                self.stats.defer_reason(DeferReason::SaveSlot);
                                 return Ok(Some(ParsedCmd::RenderL2Flush { vdm_barrier }));
                             }
                             Err(e) => return Err(e),
                         };
                     let mut lane_pool = self.slots.lane_pool().lock();
-                    if lane_pool.rt_in_flight != 0
-                        || lane_pool.rt_draining
-                        || lane_pool.asid_must_wait(prof, job.asid, Stage::Compute)
+                    if let Some(reason) = must_wait(&mut lane_pool, prof, job.asid, Stage::Compute)
                     {
                         drop(lane_pool);
+                        self.stats.defer_reason(reason);
                         vm.release_compute_save_slot(save_slot_idx);
                         return Ok(Some(ParsedCmd::RenderL2Flush { vdm_barrier }));
                     }
@@ -2429,6 +2494,7 @@ impl<'drm> GravityExecShared<'drm> {
                         Ok(l) => l,
                         Err(e) if e == EBUSY => {
                             drop(lane_pool);
+                            self.stats.defer_reason(DeferReason::LaneFull);
                             vm.release_compute_save_slot(save_slot_idx);
                             return Ok(Some(ParsedCmd::RenderL2Flush { vdm_barrier }));
                         }
@@ -2447,6 +2513,7 @@ impl<'drm> GravityExecShared<'drm> {
                         Ok(s) => s,
                         Err(e) if e == EBUSY => {
                             drop(lane_pool);
+                            self.stats.defer_reason(DeferReason::LaneFull);
                             vm.release_compute_save_slot(save_slot_idx);
                             return Ok(Some(ParsedCmd::RenderL2Flush { vdm_barrier }));
                         }
@@ -2578,10 +2645,10 @@ impl<'drm> GravityExecShared<'drm> {
                     QueueBackend::Scheduled(sched_q) => {
                         let mut lane_pool = self.slots.lane_pool().lock();
                         let prof = fw.chip().scheduled_profile().ok_or(EINVAL)?;
-                        if lane_pool.rt_in_flight != 0
-                            || lane_pool.rt_draining
-                            || lane_pool.asid_must_wait(prof, job.asid, Stage::Tiling)
+                        if let Some(reason) =
+                            must_wait(&mut lane_pool, prof, job.asid, Stage::Tiling)
                         {
+                            self.stats.defer_reason(reason);
                             return Ok(Some(ParsedCmd::Render(parsed)));
                         }
                         let (lane_idx, r_lane) = match lane_pool.acquire_render_lane(
@@ -2594,6 +2661,7 @@ impl<'drm> GravityExecShared<'drm> {
                         ) {
                             Ok(l) => l,
                             Err(e) if e == EBUSY => {
+                                self.stats.defer_reason(DeferReason::LaneFull);
                                 return Ok(Some(ParsedCmd::Render(parsed)));
                             }
                             Err(e) => return Err(e),
@@ -2603,7 +2671,10 @@ impl<'drm> GravityExecShared<'drm> {
                         }
                         let (slot_idx, slot) = match r_lane.acquire_slot(dev, &self.slots, fw) {
                             Ok(s) => s,
-                            Err(e) if e == EBUSY => return Ok(Some(ParsedCmd::Render(parsed))),
+                            Err(e) if e == EBUSY => {
+                                self.stats.defer_reason(DeferReason::LaneFull);
+                                return Ok(Some(ParsedCmd::Render(parsed)));
+                            }
                             Err(e) => return Err(e),
                         };
                         let ordinal = r_lane.ordinal;
@@ -2742,6 +2813,7 @@ impl<'drm> GravityExecShared<'drm> {
                                 Ok(None)
                             }
                             Err(e) if e == EAGAIN || e == EBUSY => {
+                                self.note_render_defer(e);
                                 r_lane.release_slot(slot_idx);
                                 Ok(Some(ParsedCmd::Render(parsed)))
                             }
@@ -2761,6 +2833,7 @@ impl<'drm> GravityExecShared<'drm> {
                             let pools = pools_arc.lock();
                             let tvb = pools.tvb()?;
                             if !tvb.initialized && tvb.init_in_flight {
+                                self.stats.defer_reason(DeferReason::PoolDrain);
                                 return Ok(Some(ParsedCmd::Render(parsed)));
                             }
                             !tvb.initialized
@@ -2776,6 +2849,7 @@ impl<'drm> GravityExecShared<'drm> {
                         ) {
                             Ok(s) => s,
                             Err(e) if e == EBUSY => {
+                                self.stats.defer_reason(DeferReason::LaneFull);
                                 return Ok(Some(ParsedCmd::Render(parsed)));
                             }
                             Err(e) => return Err(e),
@@ -2857,6 +2931,7 @@ impl<'drm> GravityExecShared<'drm> {
                         ) {
                             Ok(r) => r,
                             Err(e) if e == EAGAIN || e == EBUSY => {
+                                self.note_render_defer(e);
                                 if let Some((mesh_idx, _)) = mesh_payload {
                                     pools.release_mesh_payload(mesh_idx);
                                 }
@@ -3109,6 +3184,7 @@ impl<'drm> GravityExecShared<'drm> {
         // reentrant, so a Notify IRQ that arrives during a sleep waits for it to end.
         const COALESCE_DELAYS_US: [i64; 6] = [10, 15, 20, 25, 30, 40];
         let mut coalesce_step = 0usize;
+        self.stats.poll_wakeup();
 
         loop {
             let (
@@ -3161,6 +3237,7 @@ impl<'drm> GravityExecShared<'drm> {
             return (false, false, false, false, false, self.notify_hub.seq());
         }
 
+        self.stats.poll_pass();
         let seq_before = self.notify_hub.seq();
         let mut any_completed_not_quiescent = false;
         let mut any_near_complete = false;
@@ -3215,6 +3292,7 @@ impl<'drm> GravityExecShared<'drm> {
                         match poll_compute_flight_no_rx(&mut fw, &mut job.compute_flights[i]) {
                             Ok(true) => {
                                 if let Ok(fl) = job.compute_flights.remove(i) {
+                                    self.stats.completed(WorkKind::Compute);
                                     let save_rel = fl
                                         .save_slot_idx
                                         .map(|s| (job.queue.vm().clone(), s));
@@ -3255,6 +3333,7 @@ impl<'drm> GravityExecShared<'drm> {
                             match poll_render_flight_no_rx(&mut fw, &mut job.render_flights[j]) {
                                 Ok(true) => {
                                     if let Ok(fl) = job.render_flights.remove(j) {
+                                        self.stats.completed(WorkKind::Render);
                                         if fl.oom_reported {
                                             job.any_oom = true;
                                         }
@@ -3310,6 +3389,11 @@ impl<'drm> GravityExecShared<'drm> {
                             match poll_microseq_flight(&mut fw, &mut job.microseq_flights[k]) {
                                 Ok(true) => {
                                     if let Ok(done_fl) = job.microseq_flights.remove(k) {
+                                        self.stats.completed(if done_fl.is_render {
+                                            WorkKind::Render
+                                        } else {
+                                            WorkKind::Compute
+                                        });
                                         if done_fl.scratch_ring_va != 0
                                             || done_fl.tvb_scene_idx.is_some()
                                             || done_fl.mesh_payload_slot.is_some()
@@ -3484,6 +3568,7 @@ impl<'drm> GravityExecShared<'drm> {
                 }
                 let host_ts_owed = queue_owes_host_ts(earlier, qid);
                 if job.next_cmd_reads_host_ts() && (host_ts_owed || job.has_pending_host_ts()) {
+                    self.stats.defer_reason(DeferReason::HostTimestamp);
                     push_unique_u32(&mut blocked_queues, qid);
                     continue;
                 }

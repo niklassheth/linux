@@ -121,7 +121,8 @@ use crate::{
         PeerRxChannels,
         RxDrainStats,
         RxDrainer, //
-    }, //
+    },
+    stats::PerfStats, //
 };
 
 /// Host-to-firmware handoff magic written at `handoff + 0x00` during cold boot.
@@ -653,6 +654,7 @@ impl TimestampAperture {
 pub(crate) struct FirmwareSession {
     pub(super) chip: &'static ChipConfig,
     pub(super) notify_hub: Arc<AscNotifyHub>,
+    stats: Arc<PerfStats>,
     pub(super) peers: KVec<AscPeer>,
     pub(super) mem: Option<FirmwareMemory>,
     pub(super) pt: Option<FirmwarePageTables>,
@@ -1109,6 +1111,12 @@ impl FirmwareSession {
     #[inline]
     pub(crate) fn notify_hub(&self) -> Arc<AscNotifyHub> {
         self.notify_hub.clone()
+    }
+
+    /// Performance counters of this device.
+    #[inline]
+    pub(crate) fn stats(&self) -> &Arc<PerfStats> {
+        &self.stats
     }
 
     /// Snapshot the monotonic ASC `Notify` interrupt sequence counter.
@@ -2175,6 +2183,7 @@ impl FirmwareSession {
             Self {
                 chip,
                 notify_hub,
+                stats: PerfStats::new()?,
                 peers: KVec::new(),
                 mem: None,
                 pt: None,

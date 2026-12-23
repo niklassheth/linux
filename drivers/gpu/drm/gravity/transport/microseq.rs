@@ -70,6 +70,7 @@ use crate::{
         VmOperandPool, //
     },
     pool::VmRenderPools,
+    stats::DeferReason,
     transport::{
         fw_va_to_ctx0_alias,
         DepToken, //
@@ -301,6 +302,7 @@ impl MicroseqNotifierPool {
                 return Ok((idx as u16, slot.notifier_va, slot.threshold_va));
             }
         }
+        fw.stats().defer_reason(DeferReason::LaneFull);
         Err(EBUSY)
     }
 
@@ -768,6 +770,7 @@ impl MicroseqQueueStorage {
             }
             let need = active_chs.iter().filter(|c| **c == Some(ch)).count() as u32;
             if fw.work_tx_cursors_with_sgx(ch, sgx_opt)?.available() < need {
+                fw.stats().defer_reason(DeferReason::TxFull);
                 return Err(EBUSY);
             }
         }
@@ -1735,6 +1738,7 @@ pub(crate) fn stage_and_kick_microseq_render(
         {
             let tvb = input.pools.tvb()?;
             if !tvb.initialized && tvb.init_in_flight {
+                fw.stats().defer_reason(DeferReason::PoolDrain);
                 return Err(EBUSY);
             }
         }

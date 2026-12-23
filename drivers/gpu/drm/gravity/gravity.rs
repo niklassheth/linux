@@ -30,6 +30,7 @@ mod queue;
 mod rx;
 mod sched;
 mod slots;
+mod stats;
 mod sync;
 mod transport;
 

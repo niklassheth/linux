@@ -1390,10 +1390,11 @@ impl TvbPool {
         // blocks set aside at job creation, and allocate only as many as it takes to
         // make growing worthwhile if there are not enough of them.
         let mut spare = vm.take_spare_tvb_blocks();
+        let num_spare = spare.len() as u32;
         let count = c
             .growth_mode
             .inline_step(old_blocks)
-            .max(spare.len() as u32)
+            .max(num_spare)
             .min(room);
         let first_new = self.block_ids.len();
         let mut granted = 0u32;
@@ -1427,6 +1428,7 @@ impl TvbPool {
             )?;
             dsb_sy();
             self.blocks = new_total;
+            fw.stats().tvb_grown(granted, granted.min(num_spare));
         }
         // A pool that overflowed once is likely to do so again.
         let next_step = c

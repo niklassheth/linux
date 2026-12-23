@@ -8,6 +8,7 @@
 //! - [`PowerSpec::HostDvfsAndPmpPtd`]: M4 Pro/Max, Neo, M5 (`HwData` floor + PMP PTD + DCS)
 
 use core::ffi::c_void;
+use core::mem::offset_of;
 use core::sync::atomic::{
     AtomicBool,
     AtomicU32,
@@ -170,6 +171,65 @@ impl Drop for JobPowerGuard {
     }
 }
 
+/// Where to read the P-state in `HwData`, empty if its location is not known.
+#[cfg_attr(not(CONFIG_DEBUG_FS), allow(dead_code))]
+struct PstateTelemetry {
+    base: CachedFwPtr,
+    target: CachedFwPtr,
+    active: CachedFwPtr,
+    actual: CachedFwPtr,
+    aux: CachedFwPtr,
+}
+
+impl PstateTelemetry {
+    fn new(spec: &PowerSpec, fw: &FirmwareSession) -> Self {
+        let bundle_va = fw.hwdata_bundle_va();
+        let word = |offset: usize, field: usize| {
+            if bundle_va == 0 || offset == 0 {
+                CachedFwPtr::empty()
+            } else {
+                fw.cache_fw_u32(bundle_va + (offset + field) as u64)
+            }
+        };
+        let (scale, ps, aux) = match spec {
+            PowerSpec::HostDvfsAndPmpPtd(prof) => (
+                prof.hwdata_scale_offset,
+                prof.telemetry_ps_offset,
+                prof.telemetry_aux_offset,
+            ),
+            PowerSpec::FirmwareAutonomous | PowerSpec::PmpActivityVoteOnly => (0, 0, 0),
+        };
+        Self {
+            base: word(scale, offset_of!(DvfsPstateControls, base_pstate)),
+            target: word(scale, offset_of!(DvfsPstateControls, target_pstate)),
+            active: word(scale, offset_of!(DvfsPstateControls, active_pstate)),
+            actual: word(ps, 0),
+            aux: word(aux, 0),
+        }
+    }
+}
+
+/// State of a [`PowerController`] for diagnostics, see [`PowerController::snapshot`].
+#[cfg_attr(not(CONFIG_DEBUG_FS), allow(dead_code))]
+pub(crate) struct PowerSnapshot {
+    pub(crate) pending: u32,
+    pub(crate) quarantined: u32,
+    pub(crate) total: u32,
+    /// Firmware is not told yet that nothing is pending.
+    pub(crate) pending_held: bool,
+    pub(crate) boosted: bool,
+    pub(crate) floor_raised: bool,
+    pub(crate) max_pstate: u32,
+    /// P-state requested from firmware and the PMP by the last boost or release.
+    pub(crate) target_pstate: u32,
+    /// Raw `HwData` words, `None` if their location is not known.
+    pub(crate) hwdata_base: Option<u32>,
+    pub(crate) hwdata_target: Option<u32>,
+    pub(crate) hwdata_active: Option<u32>,
+    pub(crate) telemetry_pstate: Option<u32>,
+    pub(crate) telemetry_aux: Option<u32>,
+}
+
 struct PtdIo {
     read_base: *mut c_void,
     update_base: *mut c_void,
@@ -279,6 +339,7 @@ pub(crate) struct PowerController {
     state: Mutex<PowerState>,
     #[pin]
     submissions: SpinLock<SubmissionCounters>,
+    telemetry: PstateTelemetry,
     #[pin]
     idle_work: DelayedWork<PowerController, BOOST_WORK>,
     /// Lowers the floor again if no boost follows. This is separate from `idle_work`
@@ -613,20 +674,21 @@ impl PowerController {
             PowerSpec::HostDvfsAndPmpPtd(ref prof) => PtdIo::map(prof),
             PowerSpec::FirmwareAutonomous | PowerSpec::PmpActivityVoteOnly => None,
         };
-        // The mapping stays valid for as long as `firmware` is alive, which this
+        // The mappings stay valid for as long as `firmware` is alive, which this
         // controller guarantees by holding a reference to it.
-        let submissions = {
+        let (submissions, telemetry) = {
             let fw = firmware.lock();
-            let spec = chip.boot_profile.submission_counters;
-            SubmissionCounters {
+            let counters = chip.boot_profile.submission_counters;
+            let submissions = SubmissionCounters {
                 pending: 0,
                 quarantined: 0,
                 held_since: None,
-                hold: spec.is_some(),
+                hold: counters.is_some(),
                 total: 0,
-                pending_ptr: fw.cache_fw_u32(spec.map_or(0, |s| s.pending_va)),
-                total_ptr: fw.cache_fw_u32(spec.map_or(0, |s| s.total_va)),
-            }
+                pending_ptr: fw.cache_fw_u32(counters.map_or(0, |s| s.pending_va)),
+                total_ptr: fw.cache_fw_u32(counters.map_or(0, |s| s.total_va)),
+            };
+            (submissions, PstateTelemetry::new(&spec, &fw))
         };
         let now = Instant::<Monotonic>::now();
         Arc::pin_init(
@@ -656,12 +718,43 @@ impl PowerController {
                     stopped: false,
                 }),
                 submissions <- new_spinlock!(submissions),
+                telemetry,
                 idle_work <- new_delayed_work!("gravity_dvfs_idle"),
                 floor_work <- new_delayed_work!("gravity_dvfs_floor"),
                 pending_work <- new_delayed_work!("gravity_pending_hold"),
             }),
             GFP_KERNEL,
         )
+    }
+
+    /// Read the current state for diagnostics.
+    ///
+    /// Takes neither the firmware lock nor a power reference, so that reading it does
+    /// not disturb what is being observed. While the GPU is off, `HwData` has the
+    /// values from when it was last on.
+    #[cfg_attr(not(CONFIG_DEBUG_FS), allow(dead_code))]
+    pub(crate) fn snapshot(&self) -> PowerSnapshot {
+        let target_pstate = self.state.lock().target_pstate;
+        let (pending, quarantined, total, pending_held) = {
+            let c = self.submissions.lock();
+            (c.pending, c.quarantined, c.total, c.held_since.is_some())
+        };
+        let t = &self.telemetry;
+        PowerSnapshot {
+            pending,
+            quarantined,
+            total,
+            pending_held,
+            boosted: self.boosted_fast.load(Ordering::Relaxed),
+            floor_raised: self.floor_raised.load(Ordering::Relaxed),
+            max_pstate: self.max_pstate,
+            target_pstate,
+            hwdata_base: t.base.read_u32_fast(),
+            hwdata_target: t.target.read_u32_fast(),
+            hwdata_active: t.active.read_u32_fast(),
+            telemetry_pstate: t.actual.read_u32_fast(),
+            telemetry_aux: t.aux.read_u32_fast(),
+        }
     }
 
     /// Program the GPU DVFS/PMP idle floor once after cold firmware boot so

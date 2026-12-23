@@ -345,12 +345,16 @@ pub(crate) struct EngineMaintenanceMsg {
 impl EngineMaintenanceMsg {
     pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
 
-    pub(crate) fn new(stage: Stage, phase: u32) -> Result<Self, WireError> {
+    pub(crate) fn new(
+        opcode: ControlOpcode,
+        stage: Stage,
+        phase: u32,
+    ) -> Result<Self, WireError> {
         if !(1..=2).contains(&phase) {
             return Err(WireError::Invalid);
         }
         Ok(Self {
-            opcode: (ControlOpcode::EngineMaintenance as u32).to_le_bytes(),
+            opcode: (opcode as u32).to_le_bytes(),
             stage: (stage as u32).to_le_bytes(),
             phase: phase.to_le_bytes(),
             reserved: [0; 0x34],

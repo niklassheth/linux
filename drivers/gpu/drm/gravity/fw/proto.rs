@@ -237,6 +237,8 @@ pub(crate) enum ControlOpcode {
     OpeningPrimaryG17S = 0x15,
     /// Opening handshake message posted on the primary ASC control ring at boot.
     OpeningPrimary = 0x16,
+    /// [`Self::EngineMaintenance`] on macOS 27.3 `G17S` (M5 Pro).
+    EngineMaintenanceG17S = 0x1a,
     /// Per-engine maintenance / post-cleanup synchronization message.
     EngineMaintenance = 0x1b,
     /// Register or expand a per-VM shader operand pool (`FList`).

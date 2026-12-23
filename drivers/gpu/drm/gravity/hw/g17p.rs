@@ -517,6 +517,8 @@ pub(crate) const SCHEDULED_PROFILE_G17P: ScheduledProfile = ScheduledProfile {
     drain_control_before_render: false,
     render_needs_drain: false,
     asid_barrier: super::AsidBarrier::None,
+    asid_retire: super::AsidRetire::ControlDrain,
+    maintenance_opcode: None,
     close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
     slot_pool_depth: 8,
     render_lane_reuse_ignores_priority: false,

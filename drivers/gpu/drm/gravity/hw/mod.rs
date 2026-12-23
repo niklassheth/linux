@@ -500,6 +500,21 @@ pub(crate) struct NativeMeshSpec {
     pub(crate) use_compact_va: bool,
 }
 
+/// How to retire the tiler and operand state the GPU still holds for an address
+/// space whose work has finished, before `TTBAT[asid]` is cleared. The GPU writes
+/// that state back later, and faults if the address space is already gone.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum AsidRetire {
+    /// Wait for the firmware control ring to drain.
+    ControlDrain,
+    /// Engine maintenance completes only after the writeback.
+    Maintenance,
+    /// Engine maintenance only starts the writeback, so a short wait must follow it.
+    /// That stalls every client, so normally keep the address space until the
+    /// GPU has written the state back by itself.
+    Deferred,
+}
+
 /// Commands that must not overlap work from another address space.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum AsidBarrier {
@@ -553,6 +568,9 @@ pub(crate) struct ScheduledProfile {
     pub(crate) drain_control_before_render: bool,
     pub(crate) render_needs_drain: bool,
     pub(crate) asid_barrier: AsidBarrier,
+    pub(crate) asid_retire: AsidRetire,
+    /// Control opcode of `EngineMaintenance`, or `None` if unused.
+    pub(crate) maintenance_opcode: Option<crate::fw::proto::ControlOpcode>,
     /// Control opcode of `CloseContext`, or `None` if firmware cannot retire a queue context.
     pub(crate) close_context_opcode: Option<crate::fw::proto::ControlOpcode>,
     /// Rotating work-slot pool depth per scheduled compute/render lane (`8` on

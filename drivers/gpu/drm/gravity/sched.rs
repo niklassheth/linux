@@ -2161,7 +2161,7 @@ impl<'drm> GravityExecShared<'drm> {
                                 c_lane.first_on_queue = false;
                                 c_lane.last_support_va = pool.support_va;
                                 c_lane.sksm_bound = true;
-                                lane_pool.total_compute_in_flight += 1;
+                                lane_pool.begin_compute();
                                 if is_rt {
                                     lane_pool.rt_in_flight += 1;
                                 }
@@ -2393,7 +2393,7 @@ impl<'drm> GravityExecShared<'drm> {
                             c_lane.first_on_queue = false;
                             c_lane.last_support_va = pool.support_va;
                             c_lane.sksm_bound = true;
-                            lane_pool.total_compute_in_flight += 1;
+                            lane_pool.begin_compute();
                             drop(lane_pool);
                             q_inner.last_compute_dep = Some(done_dep);
                             job.compute_flights
@@ -2589,7 +2589,7 @@ impl<'drm> GravityExecShared<'drm> {
                                 r_lane.first_on_queue = false;
                                 r_lane.sksm_bound = true;
                                 r_lane.work_asid = job.asid;
-                                lane_pool.total_render_in_flight += 1;
+                                lane_pool.begin_render();
                                 q_inner.last_render_dep = Some(done_dep);
                                 let _ = job.batch_vdm_deps.push_within_capacity(done_dep);
                                 job.render_flights

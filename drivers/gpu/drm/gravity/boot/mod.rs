@@ -101,6 +101,7 @@ use crate::{
     },
     hw::{
         regs::uat,
+        AsidRetire,
         ChipAbi,
         ChipConfig,
         HardwareId,
@@ -1287,17 +1288,28 @@ impl FirmwareSession {
         Ok(())
     }
 
-    /// Drain pending `G16S`/`G16C` hardware TVB and operand-pool writebacks
-    /// via `EngineMaintenance` (`0x1b`) before tearing down a VM's `TTBAT[asid]`
-    /// entry so asynchronous writebacks never fault against a cleared root.
+    /// Drain pending hardware TVB and operand-pool writebacks before tearing down
+    /// a VM's `TTBAT[asid]` entry so asynchronous writebacks never fault against
+    /// a cleared root. See [`AsidRetire`].
     pub(crate) fn quiesce_before_asid_clear(&mut self) {
         if self.has_crashed() {
             return;
         }
-        if matches!(self.state, BootState::ScheduledG16 { .. }) {
-            let _ = g16_sched::send_maintenance_6(self);
-        } else if matches!(self.state, BootState::ScheduledG17 { .. }) {
-            let _ = self.wait_control_drained();
+        let Some(prof) = self.chip.scheduled_profile() else {
+            return;
+        };
+        match prof.asid_retire {
+            AsidRetire::ControlDrain => {
+                let _ = self.wait_control_drained();
+            }
+            AsidRetire::Maintenance => {
+                let _ = g16_sched::send_maintenance_6(self);
+            }
+            AsidRetire::Deferred => {
+                let _ = g16_sched::send_maintenance_6(self);
+                // Measured: writes follow the completion by up to 40 us.
+                fsleep(Delta::from_micros(500));
+            }
         }
     }
 

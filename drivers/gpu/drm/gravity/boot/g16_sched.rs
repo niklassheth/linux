@@ -371,12 +371,17 @@ pub(super) fn activate_render_status(fw: &mut FirmwareSession) -> Result {
     Ok(())
 }
 
-/// Emit the 6-message `EngineMaintenance` (`0x1b`) synchronization sequence
-/// required before the first mid-render TVB growth on `G16S`/`G16C`.
+/// Emit the 6-message `EngineMaintenance` synchronization sequence, used
+/// before the first mid-render TVB growth on `G16S`/`G16C` and to retire an ASID.
 pub(super) fn send_maintenance_6(fw: &mut FirmwareSession) -> Result {
+    let opcode = fw
+        .chip
+        .scheduled_profile()
+        .and_then(|prof| prof.maintenance_opcode)
+        .ok_or(EINVAL)?;
     for stage in [Stage::Tiling, Stage::Fragment, Stage::Compute] {
         for phase in 1..=2u32 {
-            let msg = EngineMaintenanceMsg::new(stage, phase).map_err(|_| EINVAL)?;
+            let msg = EngineMaintenanceMsg::new(opcode, stage, phase).map_err(|_| EINVAL)?;
             fw.send_control_sync(msg.as_bytes(), true)?;
         }
     }

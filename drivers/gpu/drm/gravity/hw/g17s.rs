@@ -831,6 +831,8 @@ pub(crate) const SCHEDULED_PROFILE_G17S: ScheduledProfile = ScheduledProfile {
     // another ASID, even after the compute end timestamp has been written.
     // Keep renders from different ASIDs eligible to run together.
     asid_barrier: super::AsidBarrier::Compute,
+    asid_retire: super::AsidRetire::Deferred,
+    maintenance_opcode: Some(crate::fw::proto::ControlOpcode::EngineMaintenanceG17S),
     // The opcode differs here (0x13 rather than 0x14) and nothing needs it so
     // far: reuse live registered lanes and defer work-slot reclamation.
     close_context_opcode: None,

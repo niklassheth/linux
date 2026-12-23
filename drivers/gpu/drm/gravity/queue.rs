@@ -27,6 +27,11 @@ use kernel::{
         Arc,
         Mutex, //
     },
+    time::{
+        Delta,
+        Instant,
+        Monotonic, //
+    },
     uapi, //
 };
 
@@ -241,7 +246,14 @@ pub(crate) struct ScheduledLanePool {
     /// Hold new submissions until the in-flight commands drain.
     asid_draining: bool,
     clock: u64,
+    /// Number of times the GPU has been idle for at least [`IDLE_WRITEBACK`].
+    idle_periods: u64,
+    /// When the last in-flight command finished, if nothing has started since.
+    idle_since: Option<Instant<Monotonic>>,
 }
+
+/// GPU idle time after which it holds no more state of finished work.
+const IDLE_WRITEBACK: Delta = Delta::from_millis(2);
 
 impl ScheduledLanePool {
     pub(crate) const fn new() -> Self {
@@ -255,7 +267,65 @@ impl ScheduledLanePool {
             rt_yield_once: false,
             asid_draining: false,
             clock: 0,
+            idle_periods: 0,
+            idle_since: None,
         }
+    }
+
+    /// Count the idle period that `idle_since` started, if it was long enough.
+    fn note_idle(&mut self) {
+        if self
+            .idle_since
+            .is_some_and(|since| since.elapsed() >= IDLE_WRITEBACK)
+        {
+            self.idle_periods += 1;
+            self.idle_since = None;
+        }
+    }
+
+    /// Account for a compute command about to start.
+    pub(crate) fn begin_compute(&mut self) {
+        self.note_idle();
+        self.idle_since = None;
+        self.total_compute_in_flight += 1;
+    }
+
+    /// Account for a render about to start.
+    pub(crate) fn begin_render(&mut self) {
+        self.note_idle();
+        self.idle_since = None;
+        self.total_render_in_flight += 1;
+    }
+
+    fn end_compute(&mut self) {
+        self.total_compute_in_flight = self.total_compute_in_flight.saturating_sub(1);
+        self.note_end();
+    }
+
+    fn end_render(&mut self) {
+        self.total_render_in_flight = self.total_render_in_flight.saturating_sub(1);
+        self.note_end();
+    }
+
+    fn note_end(&mut self) {
+        if self.total_compute_in_flight == 0 && self.total_render_in_flight == 0 {
+            self.idle_since = Some(Instant::now());
+        }
+    }
+
+    /// Number of long idle periods so far. The GPU no longer holds state of work
+    /// that finished before an earlier call that returned a different number.
+    pub(crate) fn idle_periods(&mut self) -> u64 {
+        // Restart the clock so that an idle GPU counts another period for
+        // work that finishes from now on.
+        if self
+            .idle_since
+            .is_some_and(|since| since.elapsed() >= IDLE_WRITEBACK)
+        {
+            self.idle_periods += 1;
+            self.idle_since = Some(Instant::now());
+        }
+        self.idle_periods
     }
 
     #[inline]
@@ -529,7 +599,7 @@ impl ScheduledLanePool {
         if let Some(lane) = self.compute.get_mut(lane_idx) {
             lane.release_slot(slot_idx);
         }
-        self.total_compute_in_flight = self.total_compute_in_flight.saturating_sub(1);
+        self.end_compute();
         if is_rt {
             self.rt_in_flight = self.rt_in_flight.saturating_sub(1);
             if self.rt_in_flight == 0 {
@@ -539,7 +609,7 @@ impl ScheduledLanePool {
     }
 
     pub(crate) fn release_compute_inflight_only(&mut self, is_rt: bool) {
-        self.total_compute_in_flight = self.total_compute_in_flight.saturating_sub(1);
+        self.end_compute();
         if is_rt {
             self.rt_in_flight = self.rt_in_flight.saturating_sub(1);
         }
@@ -549,11 +619,11 @@ impl ScheduledLanePool {
         if let Some(lane) = self.render.get_mut(lane_idx) {
             lane.release_slot(slot_idx);
         }
-        self.total_render_in_flight = self.total_render_in_flight.saturating_sub(1);
+        self.end_render();
     }
 
     pub(crate) fn release_render_inflight_only(&mut self) {
-        self.total_render_in_flight = self.total_render_in_flight.saturating_sub(1);
+        self.end_render();
     }
 
     /// Clear ownership affinity when a userspace [`Queue`] drops so its idle

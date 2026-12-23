@@ -33,6 +33,11 @@ use kernel::{
         Arc,
         Mutex, //
     },
+    time::{
+        Delta,
+        Instant,
+        Monotonic, //
+    },
     uapi, //
 };
 
@@ -52,6 +57,7 @@ use crate::{
     gem::Bo,
     hw::{
         regs::uat,
+        AsidRetire,
         UatConfig,
         UpperRootPolicy, //
     },
@@ -457,6 +463,19 @@ struct QueueEntry<'drm> {
     queue: Arc<Queue<'drm>>,
 }
 
+/// A closed VM waiting for the GPU to let go of its state.
+struct RetiringVm<'drm> {
+    vm: Arc<Vm<'drm>>,
+    /// When the VM's last work was found to have finished, and the number of GPU
+    /// idle periods until then.
+    finished: Option<(Instant<Monotonic>, u64)>,
+}
+
+/// How long a closed VM waits for the GPU to go idle and write its state back.
+/// After that, engine maintenance forces it. Other renders do displace the state,
+/// but with many clients some of it stays for longer than 1000 renders.
+const VM_RETIRE_MAX: Delta = Delta::from_millis(250);
+
 /// Device-wide MMU, VM/queue registry, and slot-namespace manager owned by
 /// [`crate::driver::GravityRegistrationData`].
 ///
@@ -474,6 +493,10 @@ pub(crate) struct MmuManager<'drm> {
     retiring_queues: Mutex<KVec<Arc<Queue<'drm>>>>,
     #[pin]
     vms: Mutex<KVec<VmEntry<'drm>>>,
+    /// Closed VMs whose finished work may still have state in the GPU, see
+    /// [`crate::hw::AsidRetire::Deferred`].
+    #[pin]
+    retiring_vms: Mutex<KVec<RetiringVm<'drm>>>,
     slots: Arc<MmuSlots>,
 }
 
@@ -484,6 +507,7 @@ impl<'drm> MmuManager<'drm> {
             queues <- new_mutex!(KVec::new()),
             retiring_queues <- new_mutex!(KVec::new()),
             vms <- new_mutex!(KVec::new()),
+            retiring_vms <- new_mutex!(KVec::new()),
             slots,
         })
     }
@@ -551,10 +575,101 @@ impl<'drm> MmuManager<'drm> {
                 return Some(f(&entry.vm));
             }
         }
+        {
+            let retiring = self.retiring_vms.lock();
+            if let Some(entry) = retiring.iter().find(|e| e.vm.id() == vm_id) {
+                return Some(f(&entry.vm));
+            }
+        }
         let rq = self.retiring_queues.lock();
         rq.iter()
             .find(|q| q.vm().id() == vm_id)
             .map(|q| f(q.vm()))
+    }
+
+    /// Drop a VM that its owner closed, once the GPU holds no more state for it.
+    ///
+    /// The caller must run [`Self::sweep_retiring_vms`] until it returns `false`.
+    pub(crate) fn retire_vm(&self, vm: Arc<Vm<'drm>>) {
+        if vm.defers_teardown() {
+            let mut retiring = self.retiring_vms.lock();
+            if retiring.reserve(1, GFP_KERNEL).is_ok() {
+                let _ = retiring.push_within_capacity(RetiringVm { vm, finished: None });
+                return;
+            }
+        }
+        // `Vm::drop` clears `TTBAT[asid]`, releases FW DMA/VAs, and unmaps.
+        drop(vm);
+    }
+
+    /// Drop the closed VMs that the GPU is done with. Returns `true` if some remain.
+    pub(crate) fn sweep_retiring_vms(&self) -> bool {
+        let mut overdue = false;
+        {
+            let mut retiring = self.retiring_vms.lock();
+            if retiring.is_empty() {
+                return false;
+            }
+            let now = self.slots.lane_pool().lock().idle_periods();
+            for entry in retiring.iter_mut() {
+                if entry.vm.has_in_flight_work() {
+                    entry.finished = None;
+                    continue;
+                }
+                let (since, then) = entry.finished.get_or_insert((Instant::now(), now));
+                if now != *then {
+                    entry.vm.gpu_state_retired.store(true, Ordering::Relaxed);
+                } else if since.elapsed() >= VM_RETIRE_MAX {
+                    overdue = true;
+                }
+            }
+        }
+        if overdue {
+            self.flush_retiring_vms();
+        } else {
+            self.drop_retired_vms();
+        }
+        !self.retiring_vms.lock().is_empty()
+    }
+
+    /// Make the GPU let go of every closed VM without running work, and drop them.
+    /// Stalls all clients for a few milliseconds.
+    fn flush_retiring_vms(&self) {
+        let power = match self.retiring_vms.lock().first() {
+            Some(entry) => entry.vm.power().clone(),
+            None => return,
+        };
+        let _pm = power.runtime_get().ok();
+        {
+            // Under `firmware.lock()`, so that no ASID is evicted meanwhile.
+            let mut fw = self.slots.firmware().lock();
+            let retiring = self.retiring_vms.lock();
+            if retiring.iter().all(|e| e.vm.has_in_flight_work()) {
+                return;
+            }
+            fw.quiesce_before_asid_clear();
+            for entry in retiring.iter().filter(|e| !e.vm.has_in_flight_work()) {
+                entry.vm.gpu_state_retired.store(true, Ordering::Relaxed);
+            }
+        }
+        self.drop_retired_vms();
+    }
+
+    fn drop_retired_vms(&self) {
+        loop {
+            let entry = {
+                let mut retiring = self.retiring_vms.lock();
+                let idx = retiring
+                    .iter()
+                    .position(|e| e.vm.gpu_state_retired.load(Ordering::Relaxed));
+                match idx.and_then(|idx| retiring.remove(idx).ok()) {
+                    Some(entry) => entry,
+                    None => return,
+                }
+            };
+            // Off-lock: `Vm::drop` takes `firmware.lock()`.
+            drop(entry);
+        }
     }
 
     /// Returns `true` if `file_id` owns a VM with identifier `vm_id`.
@@ -789,6 +904,11 @@ impl<'drm> MmuManager<'drm> {
         for entry in vms {
             drop(entry.vm);
         }
+        let retiring = {
+            let mut r = self.retiring_vms.lock();
+            core::mem::replace(&mut *r, KVec::new())
+        };
+        drop(retiring);
     }
 
     /// Pop one queue owned by `file_id` without allocating (strictly OOM-safe).
@@ -1609,6 +1729,9 @@ pub(crate) struct Vm<'drm> {
     evictable_pages: AtomicU64,
     /// Set when the shrinker evicts a region; cleared by [`Self::repopulate_evicted`].
     has_evicted: AtomicBool,
+    /// Set once the GPU holds no more state for this closed VM, so that its ASID
+    /// can be cleared without further synchronization.
+    gpu_state_retired: AtomicBool,
     #[pin]
     inner: Mutex<VmInner<'drm>>,
 }
@@ -1700,6 +1823,7 @@ impl<'drm> Vm<'drm> {
                 kernel_pool_bytes: AtomicU64::new(dummy_bytes),
                 evictable_pages: AtomicU64::new(0),
                 has_evicted: AtomicBool::new(false),
+                gpu_state_retired: AtomicBool::new(false),
                 inner <- new_mutex!(VmInner {
                     pgtable,
                     upper_pgtable,
@@ -3736,6 +3860,19 @@ impl<'drm> Vm<'drm> {
         res
     }
 
+    /// Returns `true` if this VM must stay mapped for a while after its last work.
+    fn defers_teardown(&self) -> bool {
+        let deferred = self
+            .slots
+            .firmware()
+            .lock()
+            .chip()
+            .scheduled_profile()
+            .is_some_and(|prof| prof.asid_retire == AsidRetire::Deferred);
+        let inner = self.inner.lock();
+        deferred && (inner.render_pools.is_some() || inner.operand_pool.is_some())
+    }
+
     /// Returns `true` if any GPU work is currently in flight on this VM.
     pub(crate) fn has_in_flight_work(&self) -> bool {
         self.inner.lock().in_flight_works != 0
@@ -3763,7 +3900,9 @@ impl PinnedDrop for Vm<'_> {
                     inner.render_pb_slot.take(),
                 )
             };
-            if render_pools.is_some() || operand_pool.is_some() {
+            if (render_pools.is_some() || operand_pool.is_some())
+                && !self.gpu_state_retired.load(Ordering::Relaxed)
+            {
                 fw.quiesce_before_asid_clear();
             }
             if let Ok(Some(rel_asid)) = self.slots.release_vm_asid(self.vm_id) {

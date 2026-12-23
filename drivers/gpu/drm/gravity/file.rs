@@ -306,7 +306,8 @@ impl GravityFile {
         // Defer TTBAT clear, pool release, and page-table teardown to `Vm::drop`
         // so teardown only executes atomically under `firmware.lock()` (with
         // runtime PM held by `Vm::drop`) once the final `Arc<Vm>` reference drops.
-        drop(removed);
+        reg_data.mmu.retire_vm(removed);
+        reg_data.reap_closed_files(dev);
         Ok(0)
     }
 

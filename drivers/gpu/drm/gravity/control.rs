@@ -18,6 +18,7 @@ use crate::{
         control::EngineMaintenanceMsg,
         proto::{
             layout,
+            ControlOpcode,
             Stage, //
         }, //
     },
@@ -149,7 +150,8 @@ impl ControlChannel {
         let mut idx = 0usize;
         for stage in stages {
             for phase in 1..=2u32 {
-                let msg = EngineMaintenanceMsg::new(stage, phase).map_err(|_| EINVAL)?;
+                let msg = EngineMaintenanceMsg::new(ControlOpcode::EngineMaintenance, stage, phase)
+                    .map_err(|_| EINVAL)?;
                 batch[idx] = *msg.as_bytes();
                 idx += 1;
             }

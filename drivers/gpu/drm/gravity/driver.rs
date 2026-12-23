@@ -96,6 +96,9 @@ struct ClosedFilesState {
     ids: KVec<u64>,
 }
 
+/// How often to check whether the GPU is done with closed VMs.
+const VM_SWEEP_MS: u32 = 50;
+
 /// Long-lived DRM device data shared across open files so closed client file
 /// IDs are recorded on `postclose` without allocating (strictly OOM-safe) and
 /// immediately reaped via `reap_work` without waiting for another ioctl.
@@ -104,12 +107,12 @@ pub(crate) struct GravityDriverData {
     #[pin]
     closed_files: Mutex<ClosedFilesState>,
     #[pin]
-    reap_hook: SpinLockIrq<Option<*mut bindings::work_struct>>,
+    reap_hook: SpinLockIrq<Option<*mut bindings::delayed_work>>,
     retiring_queues_pending: AtomicU32,
 }
 
 // SAFETY: `reap_hook` is synchronized by `SpinLockIrq` and cleared before
-// `cancel_work_sync` in `GravityRegistrationData::drop`.
+// `cancel_delayed_work_sync` in `GravityRegistrationData::drop`.
 unsafe impl Send for GravityDriverData {}
 unsafe impl Sync for GravityDriverData {}
 
@@ -145,11 +148,11 @@ impl GravityDriverData {
         st.open_count = st.open_count.saturating_sub(1);
     }
 
-    /// Register the pinned `work_struct` that immediately reaps closed files.
+    /// Register the pinned `delayed_work` that immediately reaps closed files.
     ///
     /// # Safety
     /// `work` must stay valid and pinned until [`Self::unregister_reap_work`] returns.
-    unsafe fn register_reap_work(&self, work: *mut bindings::work_struct) {
+    unsafe fn register_reap_work(&self, work: *mut bindings::delayed_work) {
         *self.reap_hook.lock() = Some(work);
     }
 
@@ -163,10 +166,27 @@ impl GravityDriverData {
         if let Some(work) = *hook {
             // SAFETY: `work` is pinned and valid while registered under `reap_hook`.
             unsafe {
-                bindings::queue_work_on(
+                bindings::mod_delayed_work_on(
                     bindings::wq_misc_consts_WORK_CPU_UNBOUND as core::ffi::c_int,
                     bindings::system_dfl_wq,
                     work,
+                    0,
+                );
+            }
+        }
+    }
+
+    /// Queue `reap_work` in `delay_ms`, unless it is already queued.
+    fn schedule_reap_later(&self, delay_ms: u32) {
+        let hook = self.reap_hook.lock();
+        if let Some(work) = *hook {
+            // SAFETY: `work` is pinned and valid while registered under `reap_hook`.
+            unsafe {
+                bindings::queue_delayed_work_on(
+                    bindings::wq_misc_consts_WORK_CPU_UNBOUND as core::ffi::c_int,
+                    bindings::system_dfl_wq,
+                    work,
+                    kernel::time::msecs_to_jiffies(delay_ms),
                 );
             }
         }
@@ -232,7 +252,7 @@ pub(crate) struct GravityRegistrationData<'drm> {
     pub(crate) power: Arc<PowerController>,
     _drm_dev: ARef<GravityDrmDevice>,
     #[pin]
-    reap_work: Opaque<bindings::work_struct>,
+    reap_work: Opaque<bindings::delayed_work>,
     #[pin]
     _pin: PhantomPinned,
 }
@@ -245,9 +265,11 @@ unsafe impl Sync for GravityRegistrationData<'_> {}
 
 impl<'drm> GravityRegistrationData<'drm> {
     unsafe extern "C" fn reap_work_cb(work: *mut bindings::work_struct) {
-        let opaque_ptr: *const Opaque<bindings::work_struct> = work.cast();
+        // SAFETY: `work` is the `work` member of the `delayed_work` in `reap_work`.
+        let dwork = unsafe { kernel::container_of!(work, bindings::delayed_work, work) };
+        let opaque_ptr: *const Opaque<bindings::delayed_work> = dwork.cast();
         // SAFETY: `opaque_ptr` points to `reap_work` inside a pinned
-        // `GravityRegistrationData`, valid until `cancel_work_sync` in `drop`.
+        // `GravityRegistrationData`, valid until `cancel_delayed_work_sync` in `drop`.
         let reg_ptr: *const Self = unsafe { kernel::container_of!(opaque_ptr, Self, reap_work) };
         let reg = unsafe { &*reg_ptr };
         reg.reap_closed_files(&reg._drm_dev);
@@ -279,9 +301,11 @@ impl<'drm> GravityRegistrationData<'drm> {
                 self.mmu.retire_queue(driver_data, queue);
             }
             while let Some(vm) = self.mmu.pop_file_vm(file_id) {
-                // `Vm::drop` clears `TTBAT[asid]`, releases FW DMA/VAs, and unmaps.
-                drop(vm);
+                self.mmu.retire_vm(vm);
             }
+        }
+        if self.mmu.sweep_retiring_vms() {
+            driver_data.schedule_reap_later(VM_SWEEP_MS);
         }
         if driver_data.retiring_queues_pending.load(Ordering::SeqCst) != 0 {
             if _pm.is_none() {
@@ -469,6 +493,7 @@ impl GravityPlatformDriver {
             drm_dev.clone(),
         )?;
         let reap_key = kernel::static_lock_class!();
+        let reap_timer_key = kernel::static_lock_class!();
         let pool_shrinker = PoolShrinker::new()?;
 
         let reg_data = pin_init!(GravityRegistrationData {
@@ -485,16 +510,23 @@ impl GravityPlatformDriver {
             mmu <- MmuManager::new(slots),
             power,
             _drm_dev: drm_dev.clone(),
-            reap_work <- Opaque::ffi_init(|slot: *mut bindings::work_struct| {
+            reap_work <- Opaque::ffi_init(|slot: *mut bindings::delayed_work| {
                 // SAFETY: `slot` is pinned inside `GravityRegistrationData` and
                 // unregistered + flushed in `PinnedDrop::drop`.
                 unsafe {
                     bindings::init_work_with_key(
-                        slot,
+                        core::ptr::addr_of_mut!((*slot).work),
                         Some(GravityRegistrationData::reap_work_cb),
                         false,
                         c"gravity_reap_files".as_char_ptr(),
                         reap_key.as_ptr(),
+                    );
+                    bindings::timer_init_key(
+                        core::ptr::addr_of_mut!((*slot).timer),
+                        Some(bindings::delayed_work_timer_fn),
+                        bindings::TIMER_IRQSAFE,
+                        c"gravity_reap_timer".as_char_ptr(),
+                        reap_timer_key.as_ptr(),
                     );
                 }
             }),
@@ -585,7 +617,7 @@ impl PinnedDrop for GravityRegistrationData<'_> {
         self._drm_dev.unregister_reap_work();
         // SAFETY: `reap_work` is pinned and unregistered from `_drm_dev`.
         unsafe {
-            bindings::cancel_work_sync(self.reap_work.get());
+            bindings::cancel_delayed_work_sync(self.reap_work.get());
         }
 
         // 2. Kill every queue's `drm::JobQueue` (parking its worker and

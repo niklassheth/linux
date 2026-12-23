@@ -370,8 +370,21 @@ struct cd321x_status {
 	struct tps6598x_usb4_status_reg usb4_status;
 };
 
+/**
+ * struct cd321x_quirks - differences between machines with the same controller
+ * @role_from_queued_status: take the USB data role from the status queued with
+ *	the update rather than from the latest one
+ * @keep_mux_on_bounce: leave the mux to the next mode update when a connection
+ *	bounces, instead of switching it to the safe state first
+ */
+struct cd321x_quirks {
+	bool role_from_queued_status;
+	bool keep_mux_on_bounce;
+};
+
 struct cd321x {
 	struct tps6598x tps;
+	const struct cd321x_quirks *quirks;
 
 	struct tps6598x_dp_sid_status_reg dp_sid_status;
 	struct tps6598x_intel_vid_status_reg intel_vid_status;

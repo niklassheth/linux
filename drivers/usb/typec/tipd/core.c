@@ -795,8 +795,7 @@ static void cd321x_update_work(struct work_struct *work)
 	enum typec_orientation orientation = TYPEC_ORIENTATION_NONE;
 
 	if (usb_connection) {
-		/* T8132 takes the data role from the queued status. */
-		u32 data_status = of_machine_is_compatible("apple,t8132") ?
+		u32 data_status = cd321x->quirks->role_from_queued_status ?
 				  st.data_status : tps->data_status;
 
 		if (data_status & TPS_DATA_STATUS_USB_DATA_ROLE)
@@ -839,11 +838,11 @@ static void cd321x_update_work(struct work_struct *work)
 		typec_set_mode(tps->port, TYPEC_STATE_SAFE);
 		cd321x->hpd_irq_asserted = false;
 		/*
-		 * T8132 leaves the mux to the next mode update across transient
-		 * bounces, except when a DisplayPort Alt-Mode partner leaves
-		 * completely (no subsequent mode update runs after disconnect).
+		 * Even where the mux is kept across bounces, it has to be told
+		 * when a DisplayPort Alt-Mode partner leaves completely, since
+		 * no mode update runs after a disconnect.
 		 */
-		if (!of_machine_is_compatible("apple,t8132") ||
+		if (!cd321x->quirks->keep_mux_on_bounce ||
 		    (!new_connected && was_dp))
 			typec_mux_set(cd321x->mux, &cd321x->state);
 	}
@@ -1348,11 +1347,28 @@ static int cd321x_register_port_altmodes(struct cd321x *cd321x)
 	return 0;
 }
 
+static const struct cd321x_quirks cd321x_default_quirks = { };
+
+static const struct cd321x_quirks cd321x_t8132_quirks = {
+	.role_from_queued_status = true,
+	.keep_mux_on_bounce = true,
+};
+
+/* The controller's own compatible is the same on machines that differ here */
+static const struct of_device_id cd321x_machine_quirks[] = {
+	{ .compatible = "apple,t8132", .data = &cd321x_t8132_quirks },
+	{ }
+};
+
 static int
 cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 	int ret;
+
+	cd321x->quirks = of_machine_get_match_data(cd321x_machine_quirks);
+	if (!cd321x->quirks)
+		cd321x->quirks = &cd321x_default_quirks;
 
 	INIT_DELAYED_WORK(&cd321x->update_work, cd321x_update_work);
 

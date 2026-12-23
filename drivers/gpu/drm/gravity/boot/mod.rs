@@ -681,6 +681,8 @@ pub(crate) struct FirmwareSession {
     compute_aux_counter: u32,
     render_aux_counter: u32,
     pending_work_reports: KVec<RxReport>,
+    /// Empty buffer swapped in by [`Self::take_pending_work_reports`].
+    spare_work_reports: KVec<RxReport>,
     ts_aperture: TimestampAperture,
     ts_retire_queue: Arc<TimestampRetireQueue>,
     deferred_releases: KVec<DeferredFwRelease>,
@@ -1989,9 +1991,23 @@ impl FirmwareSession {
 
     /// Take any RX work reports (`TvbGrowth`/`Oom`/`Timeout`) buffered while a
     /// synchronous control-channel operation was polling RX.
+    ///
+    /// Never allocates. Hand a non-empty buffer back with
+    /// [`Self::recycle_work_reports`] once its reports have been consumed.
     pub(crate) fn take_pending_work_reports(&mut self) -> KVec<RxReport> {
-        let replacement = KVec::with_capacity(128, GFP_KERNEL).unwrap_or_else(|_| KVec::new());
-        core::mem::replace(&mut self.pending_work_reports, replacement)
+        if self.pending_work_reports.is_empty() {
+            return KVec::new();
+        }
+        let spare = core::mem::take(&mut self.spare_work_reports);
+        core::mem::replace(&mut self.pending_work_reports, spare)
+    }
+
+    /// Keep the buffer returned by [`Self::take_pending_work_reports`] for reuse.
+    pub(crate) fn recycle_work_reports(&mut self, mut reports: KVec<RxReport>) {
+        if reports.capacity() > self.spare_work_reports.capacity() {
+            reports.clear();
+            self.spare_work_reports = reports;
+        }
     }
 
     pub(crate) fn requeue_pending_work_report(&mut self, report: RxReport) {
@@ -2187,6 +2203,7 @@ impl FirmwareSession {
                 compute_aux_counter: 1,
                 render_aux_counter: 1,
                 pending_work_reports: KVec::with_capacity(128, GFP_KERNEL)?,
+                spare_work_reports: KVec::with_capacity(128, GFP_KERNEL)?,
                 ts_aperture,
                 ts_retire_queue,
                 deferred_releases: KVec::new(),

@@ -2782,7 +2782,8 @@ impl<'drm> GravityExecShared<'drm> {
     ) -> Result<bool> {
         let mut pending: [Option<RxReport>; 64] = [None; 64];
         let mut count = 0usize;
-        for report in fw.take_pending_work_reports().into_iter() {
+        let buffered = fw.take_pending_work_reports();
+        for &report in buffered.iter() {
             if count < pending.len() {
                 pending[count] = Some(report);
                 count += 1;
@@ -2790,6 +2791,7 @@ impl<'drm> GravityExecShared<'drm> {
                 fw.requeue_pending_work_report(report);
             }
         }
+        fw.recycle_work_reports(buffered);
         let rx_stats = {
             let mut handler = |report: RxReport| -> Result<bool> {
                 if matches!(

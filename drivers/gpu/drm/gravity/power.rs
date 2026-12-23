@@ -39,6 +39,7 @@ use kernel::{
         impl_has_delayed_work,
         new_delayed_work,
         DelayedWork,
+        HasDelayedWork,
         WorkItem, //
     }, //
 };
@@ -66,6 +67,10 @@ const BOOST_SUBMIT_THRESHOLD: u32 = 2;
 /// short gaps don't pay for a power domain cycle in each of them.
 const RPM_AUTOSUSPEND_DELAY_MS: i32 = 150;
 const PSTATE_IDLE: u32 = 1;
+
+/// Work item IDs of [`PowerController`].
+const BOOST_WORK: u64 = 0;
+const FLOOR_WORK: u64 = 1;
 
 /// RAII runtime-PM reference for the GPU platform device.
 ///
@@ -244,6 +249,9 @@ pub(crate) struct PowerController {
     rpm_enabled: AtomicBool,
     boosted_fast: AtomicBool,
     boost_pending: AtomicBool,
+    /// [`Self::restore_boost`] raised the P-state floor and nothing has lowered it
+    /// since. Only changes under the `firmware` lock.
+    floor_raised: AtomicBool,
     /// When a command was last submitted or retired.
     last_active_ns: AtomicU64,
     burst_start_ns: AtomicU64,
@@ -253,11 +261,17 @@ pub(crate) struct PowerController {
     #[pin]
     submissions: SpinLock<SubmissionCounters>,
     #[pin]
-    idle_work: DelayedWork<PowerController>,
+    idle_work: DelayedWork<PowerController, BOOST_WORK>,
+    /// Lowers the floor again if no boost follows. This is separate from `idle_work`
+    /// because a pending delayed work item can't be queued to run earlier, which
+    /// would hold up the boost.
+    #[pin]
+    floor_work: DelayedWork<PowerController, FLOOR_WORK>,
 }
 
 impl_has_delayed_work! {
-    impl HasDelayedWork<Self> for PowerController { self.idle_work }
+    impl HasDelayedWork<Self, BOOST_WORK> for PowerController { self.idle_work }
+    impl HasDelayedWork<Self, FLOOR_WORK> for PowerController { self.floor_work }
 }
 
 enum PowerStep {
@@ -448,7 +462,8 @@ impl PowerController {
         if idle_ms < IDLE_RELEASE_MS {
             return Some((IDLE_RELEASE_MS - idle_ms).clamp(1, i64::from(PMP_KEEPALIVE_MS)) as u32);
         }
-        if !fw.has_crashed() && st.target_pstate != PSTATE_IDLE {
+        let floor_raised = self.floor_raised.swap(false, Ordering::Relaxed);
+        if !fw.has_crashed() && (floor_raised || st.target_pstate != PSTATE_IDLE) {
             let _ = apply_hwdata_pstate(prof, &mut fw, PSTATE_IDLE, self.max_pstate);
         }
         self.boosted_fast.store(false, Ordering::Release);
@@ -456,9 +471,36 @@ impl PowerController {
         self.release_pmp_locked(prof, &mut st);
         None
     }
+
+    /// Lower a floor raised by [`Self::restore_boost`] once the GPU is idle, unless a
+    /// boost took over, which lowers it on release. Returns when to check again.
+    fn release_floor(&self, prof: &DvfsPmpProfile) -> Option<u32> {
+        if self.boosted_fast.load(Ordering::Acquire) || !self.floor_raised.load(Ordering::Relaxed) {
+            return None;
+        }
+        let idle_ms = self.idle_ms();
+        if idle_ms < IDLE_RELEASE_MS {
+            return Some((IDLE_RELEASE_MS - idle_ms) as u32);
+        }
+        let mut fw = self.firmware.lock();
+        let st = self.state.lock();
+        if st.stopped || st.boosted {
+            return None;
+        }
+        // A job may have been kicked while this waited for the locks.
+        let idle_ms = self.idle_ms();
+        if idle_ms < IDLE_RELEASE_MS {
+            return Some((IDLE_RELEASE_MS - idle_ms) as u32);
+        }
+        self.floor_raised.store(false, Ordering::Relaxed);
+        if !fw.has_crashed() {
+            let _ = apply_hwdata_pstate(prof, &mut fw, PSTATE_IDLE, self.max_pstate);
+        }
+        None
+    }
 }
 
-impl WorkItem for PowerController {
+impl WorkItem<BOOST_WORK> for PowerController {
     type Pointer = Arc<Self>;
 
     fn run(this: Arc<Self>) {
@@ -467,13 +509,51 @@ impl WorkItem for PowerController {
             _ => this.run_vote_only(),
         };
         if let Some(delay_ms) = reschedule_ms {
-            let jiffies = kernel::time::msecs_to_jiffies(delay_ms);
-            let _ = workqueue::system_highpri().enqueue_delayed(this, jiffies);
+            this.queue_work::<BOOST_WORK>(delay_ms);
+        }
+    }
+}
+
+impl WorkItem<FLOOR_WORK> for PowerController {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        let PowerSpec::HostDvfsAndPmpPtd(ref prof) = this.spec else {
+            return;
+        };
+        if let Some(delay_ms) = this.release_floor(prof) {
+            this.queue_work::<FLOOR_WORK>(delay_ms);
         }
     }
 }
 
 impl PowerController {
+    /// Run work item `ID` in `delay_ms`, or when it is due if it is already pending.
+    fn queue_work<const ID: u64>(self: &Arc<Self>, delay_ms: u32)
+    where
+        Self: WorkItem<ID, Pointer = Arc<Self>> + HasDelayedWork<Self, ID>,
+    {
+        let jiffies = kernel::time::msecs_to_jiffies(delay_ms);
+        let _ = workqueue::system_highpri().enqueue_delayed::<_, ID>(self.clone(), jiffies);
+    }
+
+    /// Cancel work item `ID` and wait for it if it is running.
+    fn cancel_work<const ID: u64>(&self)
+    where
+        Self: HasDelayedWork<Self, ID> + WorkItem<ID>,
+    {
+        // SAFETY: The work item is initialized and pinned inside `Arc<Self>`,
+        // and callers hold no lock that it takes.
+        unsafe {
+            let work = <Self as workqueue::HasWork<Self, ID>>::raw_get_work(
+                core::ptr::from_ref(self) as *mut Self,
+            )
+            .cast::<bindings::work_struct>();
+            let dwork = kernel::container_of!(work, bindings::delayed_work, work);
+            bindings::cancel_delayed_work_sync(dwork);
+        }
+    }
+
     pub(crate) fn new(
         pdev: ARef<platform::Device>,
         chip: &'static ChipConfig,
@@ -514,6 +594,7 @@ impl PowerController {
                 rpm_enabled: AtomicBool::new(false),
                 boosted_fast: AtomicBool::new(false),
                 boost_pending: AtomicBool::new(false),
+                floor_raised: AtomicBool::new(false),
                 last_active_ns: AtomicU64::new(0),
                 burst_start_ns: AtomicU64::new(0),
                 submit_count: AtomicU32::new(0),
@@ -531,6 +612,7 @@ impl PowerController {
                 }),
                 submissions <- new_spinlock!(submissions),
                 idle_work <- new_delayed_work!("gravity_dvfs_idle"),
+                floor_work <- new_delayed_work!("gravity_dvfs_floor"),
             }),
             GFP_KERNEL,
         )
@@ -565,8 +647,7 @@ impl PowerController {
                 drop(st);
                 drop(fw);
                 if need_retry {
-                    let jiffies = kernel::time::msecs_to_jiffies(500);
-                    let _ = workqueue::system_highpri().enqueue_delayed(self.clone(), jiffies);
+                    self.queue_work::<BOOST_WORK>(500);
                 }
             }
         }
@@ -643,24 +724,32 @@ impl PowerController {
         })
     }
 
-    /// Make sure an active boost is in `HwData` before a kick wakes the firmware.
+    /// Make sure the boost P-state is in `HwData` before a kick wakes the firmware.
     ///
     /// Firmware works on its own copy of the P-state controls while it is awake
     /// and writes it back when it goes to sleep, so a boost applied by the worker
     /// during a burst can be lost. Values stored while it sleeps are picked up on
     /// the next wake. Call this for the first job after the GPU went idle.
-    pub(crate) fn restore_boost(&self, fw: &mut FirmwareSession) {
+    ///
+    /// This doesn't wait for the burst threshold of [`Self::on_submit`], since by the
+    /// second submission firmware is already awake. It only sets the P-state floor,
+    /// which costs nothing while the GPU is off. The PMP and DRAM votes, which do,
+    /// are still left to the boost worker.
+    pub(crate) fn restore_boost(self: &Arc<Self>, fw: &mut FirmwareSession) {
         let PowerSpec::HostDvfsAndPmpPtd(ref prof) = self.spec else {
             return;
         };
-        // Cleared under the firmware lock on release, so it cannot go stale here.
-        if !self.boosted_fast.load(Ordering::Acquire)
-            || hwdata_pstate_is(prof, fw, self.max_pstate)
+        // On failure firmware still ramps the clock by itself, only more slowly.
+        if !hwdata_pstate_is(prof, fw, self.max_pstate)
+            && apply_hwdata_pstate(prof, fw, self.max_pstate, self.max_pstate).is_err()
         {
             return;
         }
-        // On failure firmware still ramps the clock by itself, only more slowly.
-        let _ = apply_hwdata_pstate(prof, fw, self.max_pstate, self.max_pstate);
+        // Cleared under the firmware lock on release, so it cannot go stale here.
+        if !self.boosted_fast.load(Ordering::Acquire) {
+            self.floor_raised.store(true, Ordering::Relaxed);
+            self.queue_work::<FLOOR_WORK>(IDLE_RELEASE_MS as u32);
+        }
     }
 
     /// Record GPU activity lock-free on the submission hot path; async boost,
@@ -692,23 +781,15 @@ impl PowerController {
                 .saturating_add(1)
         };
         if cnt >= threshold && !self.boost_pending.swap(true, Ordering::AcqRel) {
-            let _ = workqueue::system_highpri().enqueue_delayed(self.clone(), 0);
+            self.queue_work::<BOOST_WORK>(0);
         }
     }
 
-    /// Synchronously stop and cancel `idle_work` BEFORE acquiring `firmware.lock()`.
+    /// Synchronously stop and cancel all work items BEFORE acquiring `firmware.lock()`.
     pub(crate) fn stop_work(&self) {
         self.state.lock().stopped = true;
-        // SAFETY: `self.idle_work` is initialized and pinned inside `Arc<Self>`,
-        // and no lock taken by `PowerController::run` is held here.
-        unsafe {
-            let work = <Self as kernel::workqueue::HasWork<Self>>::raw_get_work(
-                core::ptr::from_ref(self) as *mut Self,
-            )
-            .cast::<bindings::work_struct>();
-            let dwork = kernel::container_of!(work, bindings::delayed_work, work);
-            bindings::cancel_delayed_work_sync(dwork);
-        }
+        self.cancel_work::<BOOST_WORK>();
+        self.cancel_work::<FLOOR_WORK>();
     }
 
     /// Release PMP bandwidth vote & restore GPU base pstate on driver teardown.

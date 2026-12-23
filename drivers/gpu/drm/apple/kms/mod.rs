@@ -6,7 +6,7 @@
 //! hardware-timestamp vblank conversion called by `shim/kms_shim.c`.
 //!
 //! KMS talks exclusively in `(crtc_idx, PortId)`; DCP engine assignment and
-//! failover are owned internally by [`crate::coordinator`].
+//! crash containment are owned internally by [`crate::coordinator`].
 
 pub(crate) mod color;
 pub(crate) mod plane;

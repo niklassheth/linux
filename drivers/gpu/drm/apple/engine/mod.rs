@@ -677,7 +677,7 @@ impl DcpEngine {
         self.wake_and_boot_locked(&mut pwr, phy)
     }
 
-    /// Forces a fault on this engine for hardware crash-failover testing: stops
+    /// Forces a fault on this engine to test crash containment on hardware: stops
     /// the ASC CPU, marks IOMFB crashed and AFK endpoints dead, transitions to
     /// `Dead(RtkitCrash)`, and escalates through `coordinator::notify_engine_crashed`.
     pub(crate) fn force_fault_for_test(&self) -> Result<()> {

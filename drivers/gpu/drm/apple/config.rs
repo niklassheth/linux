@@ -38,11 +38,6 @@ pub(crate) enum BlankPolicy {
     /// Clear surfaces and power down the display link via `SetPowerState(0)`,
     /// keeping the coprocessor and PHY online for fast `SetPowerState(1)` wake.
     PowerOffLink,
-    /// Keep the live panel link up without calling `SetPowerState(0)`
-    /// (used where link re-bringup after `SetPowerState(0)` requires
-    /// exclave/calibration state); blank by clearing surfaces and driving
-    /// brightness to 0 nits.
-    KeepLinkZeroNits,
 }
 
 /// Display power-on RPC behavior.

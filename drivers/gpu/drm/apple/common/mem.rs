@@ -208,15 +208,6 @@ impl MemTable {
         slot.take().ok_or(ENOENT)
     }
 
-    /// Releases a firmware-supplied `mem_desc_id` (`D454`/`D456`), unmapping
-    /// PIODMA and freeing the coherent DMA allocation via `DcpBuffer::drop`.
-    #[allow(dead_code)]
-    pub(crate) fn release(&mut self, raw_id: u32) -> Result<()> {
-        let buf = self.take(raw_id)?;
-        drop(buf);
-        Ok(())
-    }
-
     /// Releases every firmware-allocated buffer (called on cold reset/teardown).
     pub(crate) fn clear(&mut self) {
         for slot in self.slots.iter_mut() {

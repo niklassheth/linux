@@ -5,7 +5,7 @@
 //! physical [`OutputPort`]s, and the [`DisplayXbar`] crossbar into a single
 //! DRM KMS card.
 //!
-//! Satisfies all five core rewrite goals:
+//! Design goals:
 //! 1. **Engine / Port / Crossbar decoupling** — engines & ports register
 //!    independently and are paired dynamically on hotplug.
 //! 2. **Dynamic `dcpext` pool** — idle engines stay parked (`ColdOff`/`Parked`)
@@ -904,11 +904,14 @@ fn fail_route(
     if let Some(eng) = engine {
         let eid = eng.id;
         if let Err(e) = eng.retire_if(|| is_engine_unrouted(f, eid)) {
-            pr_warn!(
-                "appledrm: engine {} retire on failed route failed: {:?}\n",
-                eid.0,
-                e
-            );
+            // Retiring a dead engine tears it down and reports `EIO`.
+            if eng.is_usable() {
+                pr_warn!(
+                    "appledrm: engine {} retire on failed route failed: {:?}\n",
+                    eid.0,
+                    e
+                );
+            }
         }
     }
 }

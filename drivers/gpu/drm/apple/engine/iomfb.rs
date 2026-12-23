@@ -22,7 +22,7 @@ use kernel::workqueue::{self, impl_has_work, new_work, Work, WorkItem};
 use crate::common::mem::{DcpBuffer, MemTable, PhysRange, IOMMU_PAGE_SIZE};
 use crate::common::parser::{parse_m3_timing_params, parse_refresh_intervals};
 use crate::common::swap::{fixed_presentation_deadline, SwapTiming, SwapTracker};
-use crate::config::{BacklightModel, BlankPolicy, ChipConfig, IomfbAbi};
+use crate::config::{BacklightModel, ChipConfig, IomfbAbi};
 use crate::engine::EngineTransportBridge;
 use crate::engine::os_parser::{
     parse_color_elements, parse_display_attributes, parse_timing_elements, ParsedColorMode,
@@ -124,8 +124,6 @@ struct CbState {
     attrs: ParsedDisplayAttrs,
     refresh_intervals: RefreshIntervals,
     m3_timing: M3TimingParams,
-    /// Monotonic counter incremented on each `D453` async BICS DMA completion.
-    bics_dma_seq: u64,
     /// Optional fallback coverglass serial for `D400("DORPcoverglass-serial-number")`
     /// when not provided by device tree.
     coverglass_serial: KVec<u8>,
@@ -184,7 +182,6 @@ impl IomfbState {
                     attrs: ParsedDisplayAttrs::default(),
                     refresh_intervals: RefreshIntervals::default(),
                     m3_timing: M3TimingParams::default(),
-                    bics_dma_seq: 0,
                     coverglass_serial: KVec::new(),
                     boot_1_seen: false,
                     connected: false,
@@ -1438,12 +1435,6 @@ impl IomfbCore {
     }
 
     fn set_power_state_locked(&self, txn: &TxnGuard<'_>, power_on: bool) -> Result<()> {
-        if power_on
-            && self.cfg.blank_policy == BlankPolicy::KeepLinkZeroNits
-            && self.state.lock().power_state != 0
-        {
-            return Ok(());
-        }
         let abi = self.cfg.iomfb_abi.table();
         let state_val = if power_on { 1u64 } else { 0u64 };
         let req = abi.power_state_req(state_val);
@@ -1746,12 +1737,10 @@ impl IomfbCore {
                 st.cb.swaps.completed_seq,
             )
         };
-        let keep_link = self.cfg.blank_policy == BlankPolicy::KeepLinkZeroNits;
         if let Ok(clear_swap_id) = self.submit_swap_locked(
             &mut txn,
             &SwapSubmission {
                 clear: true,
-                brightness_milli_nits: if keep_link { Some(0) } else { None },
                 ..Default::default()
             },
         ) {
@@ -1763,9 +1752,6 @@ impl IomfbCore {
                     CLEAR_SWAP_TIMEOUT_MS,
                 );
             }
-        }
-        if keep_link {
-            return;
         }
         if self.cfg.abort_swaps_on_blank {
             if let Some(tag) = self.cfg.iomfb_abi.table().abort_swaps {
@@ -2602,7 +2588,6 @@ fn cb_bics_dma_complete(
     if raw_out.len() >= 4 {
         raw_out[..4].copy_from_slice(&0x0000_000eu32.to_le_bytes());
     }
-    host.st.bics_dma_seq = host.st.bics_dma_seq.wrapping_add(1);
     host.notify_wq = true;
     Ok(CallbackAction::AckNow)
 }

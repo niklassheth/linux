@@ -69,6 +69,9 @@ impl Quirks {
     /// Echo oslog cursor notifications before entering AP idle.
     pub const OSLOG_ACK: Self = Self(bindings::apple_rtkit_quirks_APPLE_RTKIT_QUIRK_OSLOG_ACK);
 
+    /// Flush ioreport before AP idle and wait for the idle notification after IOP idle.
+    pub const IDLE_SYNC: Self = Self(bindings::apple_rtkit_quirks_APPLE_RTKIT_QUIRK_IDLE_SYNC);
+
     /// Combines two quirk flags.
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -108,6 +111,17 @@ pub trait Operations {
         _message: u64,
     ) -> bool {
         false
+    }
+
+    /// Called when a non-management message was received on the optional second-host mailbox.
+    ///
+    /// Returns the message to send back on the same endpoint, if any. Called in non-IRQ context.
+    fn second_host_message(
+        _data: <Self::Data as ForeignOwnable>::Borrowed<'_>,
+        _endpoint: u8,
+        _message: u64,
+    ) -> Option<u64> {
+        None
     }
 
     /// Allocate a buffer for use by RTKit.
@@ -173,6 +187,24 @@ unsafe extern "C" fn recv_message_early_callback<T: Operations>(
     T::recv_message_early(unsafe { T::Data::borrow(cookie.cast()) }, endpoint, message)
 }
 
+unsafe extern "C" fn second_host_message_callback<T: Operations>(
+    cookie: *mut core::ffi::c_void,
+    endpoint: u8,
+    message: u64,
+    reply: *mut u64,
+) -> bool {
+    // SAFETY: cookie is always a T::Data in this API
+    let data = unsafe { T::Data::borrow(cookie.cast()) };
+    match T::second_host_message(data, endpoint, message) {
+        Some(word) => {
+            // SAFETY: The RTKit core passes a valid pointer for the reply.
+            unsafe { reply.write(word) };
+            true
+        }
+        None => false,
+    }
+}
+
 unsafe extern "C" fn shmem_setup_callback<T: Operations>(
     cookie: *mut core::ffi::c_void,
     bfr: *mut bindings::apple_rtkit_shmem,
@@ -236,6 +268,11 @@ impl<T: Operations> RtKit<T> {
         crashed: Some(crashed_callback::<T>),
         recv_message: Some(recv_message_callback::<T>),
         recv_message_early: Some(recv_message_early_callback::<T>),
+        second_host_message: if T::HAS_SECOND_HOST_MESSAGE {
+            Some(second_host_message_callback::<T>)
+        } else {
+            None
+        },
         shmem_setup: if T::HAS_SHMEM_ALLOC || T::HAS_SHMEM_MAP {
             Some(shmem_setup_callback::<T>)
         } else {

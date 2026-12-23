@@ -100,7 +100,7 @@ void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx,
 				 u32 swap_id, u64 present_ktime_ns,
 				 bool from_hw_ts, u64 counter_ticks,
 				 u64 clock0_ticks, u64 clock2_ticks);
-void appledrm_kms_crtc_crashed(struct appledrm_kms_handle *kms, u32 crtc_idx);
+void appledrm_kms_crtc_abort_flip(struct appledrm_kms_handle *kms, u32 crtc_idx);
 int appledrm_kms_commit_crtc(struct appledrm_kms_handle *kms, u32 crtc_idx);
 int appledrm_kms_suspend(struct appledrm_kms_handle *kms);
 int appledrm_kms_resume(struct appledrm_kms_handle *kms);

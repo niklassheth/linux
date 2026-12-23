@@ -823,8 +823,12 @@ static void appledrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_
 		ac->ctm_dirty = false;
 
 	spin_lock_irqsave(&ac->event_lock, flags);
-	if (swap < 0 || (ac->completed_swap_valid && ac->completed_swap_id == (u32)swap)) {
-		/* Nothing was submitted, or the swap already completed. */
+	if (swap < 0 || !ac->swap_in_flight ||
+	    (ac->completed_swap_valid && ac->completed_swap_id == (u32)swap)) {
+		/*
+		 * Nothing was submitted, teardown already aborted this flip,
+		 * or the swap already completed.
+		 */
 		ev = ac->pending_event;
 		ev_ref = ac->pending_event_vblank_ref;
 		ac->pending_event = NULL;
@@ -1694,7 +1698,7 @@ void appledrm_kms_deliver_vblank(struct appledrm_kms_handle *kms, u32 crtc_idx, 
 	drm_dev_exit(idx);
 }
 
-void appledrm_kms_crtc_crashed(struct appledrm_kms_handle *kms, u32 crtc_idx)
+void appledrm_kms_crtc_abort_flip(struct appledrm_kms_handle *kms, u32 crtc_idx)
 {
 	struct appledrm_crtc *ac;
 	unsigned long flags;

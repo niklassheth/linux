@@ -380,7 +380,7 @@ extern "C" {
         clock0_ticks: u64,
         clock2_ticks: u64,
     );
-    pub(crate) fn appledrm_kms_crtc_crashed(kms: *mut c_void, crtc_idx: u32);
+    pub(crate) fn appledrm_kms_crtc_abort_flip(kms: *mut c_void, crtc_idx: u32);
     pub(crate) fn appledrm_kms_commit_crtc(kms: *mut c_void, crtc_idx: u32) -> c_int;
     pub(crate) fn appledrm_kms_suspend(kms: *mut c_void) -> c_int;
     pub(crate) fn appledrm_kms_resume(kms: *mut c_void) -> c_int;

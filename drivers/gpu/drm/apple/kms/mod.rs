@@ -282,7 +282,7 @@ unsafe extern "C" fn appledrm_rs_connector_get_vrr_range(
 /// or `0` if its refresh rate is fixed.
 #[no_mangle]
 extern "C" fn appledrm_rs_crtc_vrr_max_interval_ns(port_id: u32) -> u64 {
-    coordinator::engine_for_port(PortId(port_id))
+    coordinator::leased_engine_for_port(PortId(port_id))
         .and_then(|e| e.iomfb.active_refresh_range())
         .map_or(0, |r| {
             r.maximum.saturating_mul(1_000_000_000) / APPLE_FW_CLOCK_HZ
@@ -370,8 +370,9 @@ unsafe extern "C" fn appledrm_rs_crtc_atomic_check(
     }
 }
 
-/// CRTC `atomic_enable` hook binding virtual `crtc_idx <-> PortId(port_id)`,
-/// selecting matching timing + color mode, and powering output on.
+/// CRTC `atomic_enable` hook selecting matching timing + color mode, powering
+/// output on, and installing the route-scoped `crtc_idx <-> (PortId, DcpEngine)`
+/// lease only once `enable_output()` succeeds.
 #[no_mangle]
 unsafe extern "C" fn appledrm_rs_crtc_enable(
     crtc_idx: u32,
@@ -385,33 +386,39 @@ unsafe extern "C" fn appledrm_rs_crtc_enable(
     let req = unsafe { &*mode };
 
     let pid = PortId(port_id);
-    coordinator::bind_crtc(crtc_idx, pid);
-
     let Some(port_lock) = coordinator::port_lock_handle(pid) else {
         return ENODEV.to_errno();
     };
     let _guard = port_lock.lock();
 
+    // Ensure no stale lease survives if this enable fails before `enable_output`.
+    let _ = coordinator::revoke_crtc_lease(crtc_idx, pid);
+
+    let Some(port) = coordinator::get_port(pid) else {
+        return ENODEV.to_errno();
+    };
     let Some(eng) = coordinator::engine_for_port(pid) else {
         return ENODEV.to_errno();
     };
-    let port = coordinator::get_port(pid);
-    let notch = port.as_ref().map(|p| p.panel_notch_height()).unwrap_or(0);
+    let notch = port.panel_notch_height();
 
-    if let Some(p) = port.as_ref() {
-        if p.has_fixed_sink() {
-            // Undo the blanking park: PHY first, then the engine.
-            if let Err(e) = p.wake_phy() {
-                pr_warn!("appledrm: port {} wake_phy failed: {:?}\n", port_id, e);
-            }
-            if let Err(e) = eng.wake_and_boot() {
-                pr_err!("appledrm: crtc {} port {} wake failed: {:?}\n", crtc_idx, port_id, e);
-                return e.to_errno();
-            }
+    if port.has_fixed_sink() {
+        // Undo the blanking park: PHY first, then the engine.
+        if let Err(e) = port.wake_phy() {
+            pr_warn!("appledrm: port {} wake_phy failed: {:?}\n", port_id, e);
         }
-        // The backlight target has to follow the output power-up.
-        p.restage_nits();
+        if let Err(e) = eng.wake_and_boot() {
+            pr_err!(
+                "appledrm: crtc {} port {} wake failed: {:?}\n",
+                crtc_idx,
+                port_id,
+                e
+            );
+            return e.to_errno();
+        }
     }
+    // The backlight target has to follow the output power-up.
+    port.restage_nits();
 
     let modes = match eng.iomfb.timing_modes() {
         Ok(m) => m,
@@ -467,7 +474,7 @@ unsafe extern "C" fn appledrm_rs_crtc_enable(
         color_mode_id: color_id,
         bootstrap_color_mode_id: boot_color_id,
         mode_vrr: tm.is_vrr(),
-        built_in: port.as_ref().is_some_and(|p| p.has_fixed_sink()),
+        built_in: port.has_fixed_sink(),
         period_nclks: tm.period_nclks(),
     };
     if let Err(e) = eng.enable_output(sel) {
@@ -482,6 +489,11 @@ unsafe extern "C" fn appledrm_rs_crtc_enable(
         }
         return e.to_errno();
     }
+
+    // Install the CRTC<->engine lease only after `enable_output()` succeeds,
+    // while still holding `PortLock` so a concurrent unplug cannot race it.
+    coordinator::bind_crtc_lease(crtc_idx, pid, port, eng.clone());
+
     let (lead_nclks, period_nclks) = eng.iomfb.timing_params();
     if lead_nclks != 0 || period_nclks != 0 {
         coordinator::notify_engine_timing_params(eng.id, lead_nclks, period_nclks);
@@ -489,37 +501,38 @@ unsafe extern "C" fn appledrm_rs_crtc_enable(
     0
 }
 
-/// CRTC `atomic_disable` hook aborting swaps, powering down display pipe,
-/// and unbinding virtual `crtc_idx <-> PortId(port_id)`.
+/// CRTC `atomic_disable` hook revoking the CRTC<->engine lease first, then
+/// blanking and powering down the leased display pipe.
 #[no_mangle]
 extern "C" fn appledrm_rs_crtc_disable(crtc_idx: u32, port_id: u32) {
     let pid = PortId(port_id);
     if let Some(port_lock) = coordinator::port_lock_handle(pid) {
         let _guard = port_lock.lock();
-        // An engine whose port went away was already shut off by the unplug.
-        if let Some(eng) = coordinator::engine_for_port(pid) {
+        // Revoke the lease first: if an unplug or crash already tore down this
+        // route, the lease is already gone and we will not touch a newly
+        // replugged engine.
+        if let Some((eng, port)) = coordinator::revoke_crtc_lease(crtc_idx, pid) {
             eng.disable_output();
-            if let Some(port) = coordinator::get_port(pid) {
-                if port.has_fixed_sink() && eng.cfg.blank_policy == BlankPolicy::PowerOffAndPark {
-                    if let Err(e) = eng.park() {
-                        pr_warn!(
-                            "appledrm: crtc {} port {} park failed: {:?}\n",
-                            crtc_idx,
-                            port_id,
-                            e
-                        );
-                    }
-                    let _ = port.sleep_phy();
+            if port.has_fixed_sink() && eng.cfg.blank_policy == BlankPolicy::PowerOffAndPark {
+                if let Err(e) = eng.park() {
+                    pr_warn!(
+                        "appledrm: crtc {} port {} park failed: {:?}\n",
+                        crtc_idx,
+                        port_id,
+                        e
+                    );
                 }
+                let _ = port.sleep_phy();
             }
         }
+    } else {
+        let _ = coordinator::revoke_crtc_lease(crtc_idx, pid);
     }
-    coordinator::unbind_crtc(crtc_idx, pid);
 }
 
 /// CRTC `atomic_flush` hook submitting up to 4 planes + optional CTM + staged
-/// panel brightness to firmware. Lock-free with respect to other ports and
-/// hotplugs: clones the port's routed engine snapshot and submits directly.
+/// panel brightness to firmware. Resolves `(DcpEngine, OutputPort)` exclusively
+/// from the leaf spinlock lease without touching `fabric.state`.
 #[no_mangle]
 unsafe extern "C" fn appledrm_rs_crtc_flush(
     crtc_idx: u32,
@@ -531,9 +544,10 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
     ctm9: *const u64,
 ) -> i64 {
     let pid = PortId(port_id);
-    // Short snapshot lookup: never holds any fabric/routing lock across RPCs.
-    let Some(eng) = coordinator::engine_for_port(pid) else {
-        return ENODEV.to_errno() as i64;
+    // Lease-only lookup under the leaf spinlock: no fabric mutex per frame, and
+    // a revoked/absent lease returns -ENOLINK so KMS retires via vblank timer.
+    let Some((eng, port)) = coordinator::lease_for_crtc(crtc_idx, pid) else {
+        return ENOLINK.to_errno() as i64;
     };
 
     if ctm_changed && eng.cfg.supports_ctm {
@@ -558,15 +572,11 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
 
     let mut sub = SwapSubmission {
         vrr,
+        brightness_milli_nits: port.take_pending_milli_nits(),
+        max_milli_nits: port.panel_max_milli_nits(),
         ..Default::default()
     };
-    let mut notch = 0u32;
-    let port = coordinator::get_port(pid);
-    if let Some(port) = port.as_ref() {
-        sub.brightness_milli_nits = port.take_pending_milli_nits();
-        sub.max_milli_nits = port.panel_max_milli_nits();
-        notch = port.panel_notch_height();
-    }
+    let notch = port.panel_notch_height();
 
     if !planes.is_null() && nr_planes > 0 {
         let count = (nr_planes as usize).min(SWAP_SURFACES);
@@ -597,9 +607,7 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
                 e
             );
             if sub.brightness_milli_nits.is_some() {
-                if let Some(port) = port.as_ref() {
-                    port.restage_nits();
-                }
+                port.restage_nits();
             }
             e.to_errno() as i64
         }

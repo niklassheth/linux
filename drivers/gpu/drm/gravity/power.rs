@@ -62,7 +62,9 @@ const IDLE_RELEASE_MS: i64 = 120;
 const PMP_KEEPALIVE_MS: u32 = 25;
 const BOOST_BURST_WINDOW_NS: u64 = 120_000_000;
 const BOOST_SUBMIT_THRESHOLD: u32 = 2;
-const RPM_AUTOSUSPEND_DELAY_MS: i32 = 50;
+/// At least [`IDLE_RELEASE_MS`], so that workloads that keep their boost across
+/// short gaps don't pay for a power domain cycle in each of them.
+const RPM_AUTOSUSPEND_DELAY_MS: i32 = 150;
 const PSTATE_IDLE: u32 = 1;
 
 /// RAII runtime-PM reference for the GPU platform device.

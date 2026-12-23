@@ -253,9 +253,12 @@ impl AfkRingState {
         self.control_reply = None;
     }
 
-    fn mark_dead(&mut self) {
+    /// Marks the endpoint dead; returns whether it was still alive.
+    fn mark_dead(&mut self) -> bool {
+        let first = self.ep_state != EpState::Dead;
         self.ep_state = EpState::Dead;
         self.fail_all_waiters(EIO);
+        first
     }
 }
 
@@ -264,6 +267,9 @@ impl AfkRingState {
 pub(crate) struct AfkEndpoint {
     /// RTKit endpoint number (`0x20..=0x3f`).
     pub(crate) ep: u8,
+    /// The engine cannot drive its output without this endpoint, so its failure
+    /// is the engine's failure. Any other endpoint fails alone.
+    critical: bool,
     /// Whether multi-fragment compact TX packets must wait for ring drain.
     drain_compact_fragments: bool,
     /// Monotonic command tag generator (shifted `<< 8` for compact status).
@@ -287,6 +293,7 @@ impl AfkEndpoint {
     /// Creates a new AFK endpoint bound to `ep`, `tx`, and `handler`.
     pub(crate) fn new(
         ep: u8,
+        critical: bool,
         drain_compact_fragments: bool,
         tx: Arc<EngineTransportBridge>,
         handler: Arc<dyn AfkEndpointHandler>,
@@ -310,6 +317,7 @@ impl AfkEndpoint {
         Arc::pin_init(
             try_pin_init!(Self {
                 ep,
+                critical,
                 drain_compact_fragments,
                 next_tag: AtomicU32::new(1),
                 tx,
@@ -336,19 +344,36 @@ impl AfkEndpoint {
     /// Marks the endpoint dead (e.g. on RTKit crash or unrecoverable ring error)
     /// and immediately wakes all blocked waiters.
     pub(crate) fn mark_dead(&self) {
-        {
-            let mut st = self.state.lock();
-            st.mark_dead();
-        }
+        self.state.lock().mark_dead();
         self.waitq.notify_all();
     }
 
-    /// Wakes waiters and escalates an internally-detected terminal AFK endpoint
-    /// failure to the owning `DcpEngine` (`FailKind::EndpointDead`). Must be
-    /// called with `self.state` and `self.tx_lock` released.
-    fn escalate_dead(&self) {
+    /// Returns whether the engine depends on this endpoint.
+    pub(crate) fn is_critical(&self) -> bool {
+        self.critical
+    }
+
+    /// Marks the endpoint dead after an unrecoverable transport error found on
+    /// the host side. This also kills the engine if the endpoint is critical;
+    /// otherwise the endpoint stays dead and the engine keeps running.
+    ///
+    /// Must be called without `self.state`. `self.tx_lock` may be held: the
+    /// escalation path does not send on AFK endpoints.
+    fn fail(&self) {
+        let first = self.state.lock().mark_dead();
         self.waitq.notify_all();
-        self.tx.on_endpoint_dead();
+        if !first {
+            return;
+        }
+        if self.critical {
+            self.tx.on_endpoint_dead();
+        } else {
+            pr_err!(
+                "appledrm: engine {} auxiliary AFK[ep:{:#04x}] failed; continuing without it\n",
+                self.tx.engine_id().0,
+                self.ep
+            );
+        }
     }
 
     /// Marks the endpoint terminally dead and frees its DMA ring allocation
@@ -422,6 +447,8 @@ impl AfkEndpoint {
             match st.ep_state {
                 // Endpoint never started on this firmware (e.g. optional aux EP).
                 EpState::Down => return Ok(()),
+                // The engine parks and resumes without a failed auxiliary endpoint.
+                EpState::Dead if !self.critical => return Ok(()),
                 EpState::Dead => return Err(EIO),
                 EpState::Idle if !allow_from_idle => return Ok(()),
                 EpState::Ready if allow_from_idle => return Ok(()),
@@ -505,6 +532,11 @@ impl AfkEndpoint {
         if (raw >> 48) == (RbepOpcode::InitAck as u64) {
             return Ok(());
         }
+        // A dead endpoint is never revived. If the engine outlived it, firmware
+        // may keep sending to it.
+        if self.state.lock().ep_state == EpState::Dead {
+            return Ok(());
+        }
         let msg = RbepMessage::decode(raw)?;
         match msg {
             RbepMessage::Init => {
@@ -518,6 +550,11 @@ impl AfkEndpoint {
                 let iova = ring_buf.iova;
                 let old = {
                     let mut st = self.state.lock();
+                    if st.ep_state == EpState::Dead {
+                        drop(st);
+                        self.tx.free_ring(ring_buf);
+                        return Err(EIO);
+                    }
                     let prev = st.buf.take();
                     st.buf = Some(ring_buf);
                     st.buf_tag = tag;
@@ -582,7 +619,9 @@ impl AfkEndpoint {
             RbepMessage::ShutdownAck => {
                 {
                     let mut st = self.state.lock();
-                    st.ep_state = EpState::Down;
+                    if st.ep_state != EpState::Dead {
+                        st.ep_state = EpState::Down;
+                    }
                     st.fail_all_waiters(ENODEV);
                 }
                 self.waitq.notify_all();
@@ -628,18 +667,16 @@ impl AfkEndpoint {
                         rx.data_size,
                         rx.block_size
                     );
-                    st.mark_dead();
                     drop(st);
-                    self.escalate_dead();
+                    self.fail();
                     return Err(EPROTO);
                 }
                 if rptr == wptr {
                     return Ok(());
                 }
                 if rptr > rx.data_size.saturating_sub(size_of::<QeHeader>()) {
-                    st.mark_dead();
                     drop(st);
-                    self.escalate_dead();
+                    self.fail();
                     return Err(EPROTO);
                 }
                 fence(Ordering::SeqCst);
@@ -655,9 +692,8 @@ impl AfkEndpoint {
                         qeh.magic.get(),
                         rptr
                     );
-                    st.mark_dead();
                     drop(st);
-                    self.escalate_dead();
+                    self.fail();
                     return Err(EPROTO);
                 }
                 let mut payload_len = qeh.size.get() as usize;
@@ -674,9 +710,8 @@ impl AfkEndpoint {
                             self.ep,
                             qeh.magic.get()
                         );
-                        st.mark_dead();
                         drop(st);
-                        self.escalate_dead();
+                        self.fail();
                         return Err(EPROTO);
                     }
                     payload_len = qeh.size.get() as usize;
@@ -690,9 +725,8 @@ impl AfkEndpoint {
                         payload_len,
                         rptr
                     );
-                    st.mark_dead();
                     drop(st);
-                    self.escalate_dead();
+                    self.fail();
                     return Err(EMSGSIZE);
                 }
 
@@ -1236,9 +1270,8 @@ impl AfkEndpoint {
                         total,
                         e
                     );
-                    self.mark_dead();
                     drop(_tx_guard);
-                    self.tx.on_endpoint_dead();
+                    self.fail();
                 }
                 return Err(e);
             }
@@ -1253,9 +1286,8 @@ impl AfkEndpoint {
                         total,
                         e
                     );
-                    self.mark_dead();
                     drop(_tx_guard);
-                    self.tx.on_endpoint_dead();
+                    self.fail();
                     return Err(e);
                 }
             }
@@ -1307,9 +1339,8 @@ impl AfkEndpoint {
             fence(Ordering::SeqCst);
             let rptr = buf.read_u32(tx.rptr_offset)? as usize;
             if rptr >= tx.data_size || (rptr % tx.block_size) != 0 {
-                st.mark_dead();
                 drop(st);
-                self.escalate_dead();
+                self.fail();
                 return Err(EPROTO);
             }
             if rptr == st.tx_wptr {
@@ -1362,9 +1393,8 @@ impl AfkEndpoint {
                     tx.data_size,
                     tx.block_size
                 );
-                st.mark_dead();
                 drop(st);
-                self.escalate_dead();
+                self.fail();
                 return Err(EPROTO);
             }
 

@@ -10,6 +10,18 @@
 use kernel::prelude::*;
 
 /// Reason an engine entered [`EngineState::Dead`].
+///
+/// `Dead` is terminal until the driver is rebound, which for a built-in panel
+/// means until reboot, so it is reserved for failures that leave the output
+/// unusable:
+/// - firmware crashed;
+/// - an IOMFB call was never answered: calls are strictly nested, so nothing can
+///   be sent past it;
+/// - the DPTX endpoint of an external engine failed;
+/// - a boot, park or resume step failed.
+///
+/// The other AFK endpoints (EDID, audio, HDCP, diagnostics) carry nothing that
+/// scanout depends on. They fail alone and the engine continues without them.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum FailKind {
     /// Coprocessor reported an RTKit crash.
@@ -22,7 +34,7 @@ pub(crate) enum FailKind {
     ParkFailed,
     /// Retained resume failed part-way.
     ResumeFailed,
-    /// An AFK endpoint entered terminal `Dead` state (ring corruption or TX failure).
+    /// A critical AFK endpoint failed (ring corruption or TX failure).
     EndpointDead,
 }
 

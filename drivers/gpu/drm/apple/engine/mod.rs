@@ -833,8 +833,28 @@ impl DcpEngine {
 
         // Reconnect started AFK rings in ascending endpoint order.
         for (_, afk) in self.afk_eps.iter() {
-            afk.retained_resume()?;
+            if let Err(e) = afk.retained_resume() {
+                self.tolerate_aux_failure(afk, "resume", e)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Decides whether parking or resuming continues after `afk` failed to take
+    /// part in it. An auxiliary endpoint is given up; a critical endpoint, or
+    /// an engine that has died meanwhile, returns the error.
+    fn tolerate_aux_failure(&self, afk: &AfkEndpoint, step: &str, e: Error) -> Result<()> {
+        if afk.is_critical() || !self.is_usable() {
+            return Err(e);
+        }
+        pr_err!(
+            "appledrm: engine {} auxiliary AFK[ep:{:#04x}] did not {} ({:?}); continuing without it\n",
+            self.id.0,
+            afk.ep,
+            step,
+            e
+        );
+        afk.mark_dead();
         Ok(())
     }
 
@@ -1072,7 +1092,9 @@ impl DcpEngine {
 
         // Walk AFK rings in descending endpoint order.
         for (_, afk) in self.afk_eps.iter().rev() {
-            afk.retained_idle()?;
+            if let Err(e) = afk.retained_idle() {
+                self.tolerate_aux_failure(afk, "idle", e)?;
+            }
         }
 
         {
@@ -1496,6 +1518,7 @@ impl platform::Driver for DcpEngineDriver {
                 SYSTEM_ENDPOINT,
                 AfkEndpoint::new(
                     SYSTEM_ENDPOINT,
+                    false,
                     cfg.drain_compact_fragments,
                     bridge.clone(),
                     system_ep.clone(),
@@ -1508,6 +1531,7 @@ impl platform::Driver for DcpEngineDriver {
                 DISP0_ENDPOINT,
                 AfkEndpoint::new(
                     DISP0_ENDPOINT,
+                    false,
                     cfg.drain_compact_fragments,
                     bridge.clone(),
                     iboot_ep.clone(),
@@ -1520,6 +1544,7 @@ impl platform::Driver for DcpEngineDriver {
                 DPAVSERV_ENDPOINT,
                 AfkEndpoint::new(
                     DPAVSERV_ENDPOINT,
+                    false,
                     cfg.drain_compact_fragments,
                     bridge.clone(),
                     dpavserv.clone(),
@@ -1533,6 +1558,7 @@ impl platform::Driver for DcpEngineDriver {
                     AV_ENDPOINT,
                     AfkEndpoint::new(
                         AV_ENDPOINT,
+                        false,
                         cfg.drain_compact_fragments,
                         bridge.clone(),
                         av_h.clone(),
@@ -1547,6 +1573,7 @@ impl platform::Driver for DcpEngineDriver {
                     cfg.dptx_endpoint,
                     AfkEndpoint::new(
                         cfg.dptx_endpoint,
+                        true,
                         cfg.drain_compact_fragments,
                         bridge.clone(),
                         dptx_h.clone(),
@@ -1576,6 +1603,7 @@ impl platform::Driver for DcpEngineDriver {
                         aux_ep,
                         AfkEndpoint::new(
                             aux_ep,
+                            false,
                             cfg.drain_compact_fragments,
                             bridge.clone(),
                             aux.clone(),

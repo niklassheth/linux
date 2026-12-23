@@ -128,6 +128,11 @@ const PMP_HW_T8142: PmpHwConfig = PmpHwConfig {
     mem_enable: None,
 };
 
+const PMP_HW_T6050: PmpHwConfig = PmpHwConfig {
+    mem_enable: Some((0x2_8680_8000, 4)),
+    ..PMP_HW_T8142
+};
+
 const PMP_HW_T8140: PmpHwConfig = PmpHwConfig {
     advertise_reply_index: false,
     pmc_bootstrap: false,
@@ -595,7 +600,7 @@ kernel::of_device_table!(
     OF_TABLE,
     <PmpDriver as platform::Driver>::IdInfo,
     [
-        (of::DeviceId::new(c"apple,t6050-pmp-v2"), &PMP_HW_T8142),
+        (of::DeviceId::new(c"apple,t6050-pmp-v2"), &PMP_HW_T6050),
         (of::DeviceId::new(c"apple,t8142-pmp-v2"), &PMP_HW_T8142),
         (of::DeviceId::new(c"apple,t8132-pmp-v2"), &PMP_HW_T8132),
         (of::DeviceId::new(c"apple,t8140-pmp-v2"), &PMP_HW_T8140),

@@ -831,8 +831,8 @@ pub(crate) const SCHEDULED_PROFILE_G17S: ScheduledProfile = ScheduledProfile {
     // another ASID, even after the compute end timestamp has been written.
     // Keep renders from different ASIDs eligible to run together.
     asid_barrier: super::AsidBarrier::Compute,
-    // M5 Pro macOS 27.3 firmware does not retire queue contexts via CloseContext;
-    // reuse live registered lanes and defer work-slot reclamation.
+    // The opcode differs here (0x13 rather than 0x14) and nothing needs it so
+    // far: reuse live registered lanes and defer work-slot reclamation.
     close_context_opcode: None,
     slot_pool_depth: 24,
     render_lane_reuse_ignores_priority: true,
@@ -1349,6 +1349,12 @@ pub(super) fn build_compute_program_g17s(
     Ok(ComputeProgram::from_parts(out, n))
 }
 
+/// Address space tag in the tail of every G17S work descriptor. With a wrong tag,
+/// fragment stores can still be invisible to the CPU after the render completes.
+fn context_tag_g17s(asid: u32) -> u32 {
+    asid << 2
+}
+
 pub(super) fn encode_compute_descriptor_g17s(
     out: &mut [u8],
     p: &ComputeDescriptorParams,
@@ -1384,7 +1390,7 @@ pub(super) fn encode_compute_descriptor_g17s(
     }
     put_u64(out, 0x0fc5, p.zero_page_va);
     out[0x0fcd] = 2; // grid_phase
-    put_u32(out, 0x0fd4, 4);
+    put_u32(out, 0x0fd4, context_tag_g17s(p.asid));
     Ok(())
 }
 
@@ -1991,7 +1997,7 @@ pub(super) fn encode_tiling_descriptor_g17s(
     put_u32(out, 0x0938, if p.vertex_store_flag { 0x1_1780 } else { 0xb380 });
     put_u64(out, 0x093f, p.shared_tail_va);
     out[0x0947] = 0x04;
-    put_u32(out, 0x094c, 0x0004_0000);
+    put_u32(out, 0x094e, context_tag_g17s(p.asid));
     Ok(())
 }
 
@@ -2026,7 +2032,7 @@ pub(super) fn encode_fragment_descriptor_g17s(
     put_u32(out, 0x21d0, 0xc000_0001);
     put_u64(out, 0x21d9, p.shared_tail_va);
     out[0x21e1] = 0x04;
-    put_u32(out, 0x21e8, 0x04);
+    put_u32(out, 0x21e8, context_tag_g17s(p.asid));
     put_u32(out, 0x2208, 0x100);
     put_u32(out, 0x220c, 0x100);
     Ok(())

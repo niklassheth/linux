@@ -1961,15 +1961,23 @@ impl IomfbCore {
             .ok_or(EINVAL)?;
 
         // Ensure DMA engine for this block is idle before starting.
+        let mut dma_idle = false;
         for _ in 0..1500 {
+            if kernel::current!().signal_pending() {
+                return Err(EINTR);
+            }
             let st = self.bics_poll_dma_status(tags, block_id)?;
             if st == 0 {
+                dma_idle = true;
                 break;
             }
             if st != 5 {
                 return Err(EIO);
             }
             fsleep(Delta::from_millis(20));
+        }
+        if !dma_idle {
+            return Err(ETIMEDOUT);
         }
 
         let buf = DcpBuffer::alloc(self.ops.clone(), mapped_size)?;
@@ -2071,9 +2079,10 @@ impl IomfbCore {
         req_len: usize,
     ) -> Result<(u32, KVec<u8>)> {
         let req_len = if req_len == 0 { 0xfbc } else { req_len };
-        if req_len < 0x1c || req_len > 0x1000 {
+        if req_len <= 0x1c || req_len > 0x1000 {
             return Err(EINVAL);
         }
+        let max_chunk_data = req_len - 0x1c;
         let mut p = [0u64; 5];
         for i in 0..params.len().min(5) {
             p[i] = params[i];
@@ -2087,6 +2096,9 @@ impl IomfbCore {
         let mut xfer_id = p[3];
         let mut initiated = false;
         for _ in 0..60 {
+            if kernel::current!().signal_pending() {
+                return Err(EINTR);
+            }
             let (st, _) = self.bics_get_block(block_id, sub, &p, req_len, &mut chunk)?;
             if st == 5 {
                 fsleep(Delta::from_millis(1000));
@@ -2114,7 +2126,6 @@ impl IomfbCore {
         let mut total_bytes: usize = 0;
         let mut total_chunks: u64 = 1;
         let mut idx: u64 = 0;
-        let max_chunk_data = req_len - 0x1c;
 
         while idx < total_chunks {
             p[0] = idx_flags | idx;
@@ -2122,6 +2133,9 @@ impl IomfbCore {
 
             let mut got_chunk = false;
             for _ in 0..60 {
+                if kernel::current!().signal_pending() {
+                    return Err(EINTR);
+                }
                 let (st, _) = self.bics_get_block(block_id, sub, &p, req_len, &mut chunk)?;
                 if st == 5 {
                     fsleep(Delta::from_millis(1000));
@@ -2149,7 +2163,7 @@ impl IomfbCore {
                     return Err(EINVAL);
                 }
                 out.reserve(total_bytes, GFP_KERNEL)?;
-                total_chunks = ((total_bytes + max_chunk_data - 1) / max_chunk_data) as u64;
+                total_chunks = total_bytes.div_ceil(max_chunk_data) as u64;
             }
 
             let rem = total_bytes.saturating_sub(out.len());

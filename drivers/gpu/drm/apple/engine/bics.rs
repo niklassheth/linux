@@ -19,8 +19,9 @@ pub(crate) struct BicsDevice {
 }
 
 // SAFETY: `BicsDevice` is created in `DcpEngineDriver::probe` and destroyed in
-// `Drop`; `misc_deregister` synchronizes with any in-flight ioctls before
-// `iomfb_raw` is released.
+// `Drop`; `appledrm_bics_unregister` deregisters the miscdevice, takes
+// `bdev->rwsem` for writing to drain all in-flight ioctls, and clears `ctx`
+// before `iomfb_raw` is released.
 unsafe impl Send for BicsDevice {}
 unsafe impl Sync for BicsDevice {}
 
@@ -39,7 +40,9 @@ impl BicsDevice {
             read_tbics: bics_read_tbics,
             set_serial: bics_set_serial,
         };
-        // SAFETY: `iomfb_raw` remains valid until `appledrm_bics_unregister` returns.
+        // SAFETY: `iomfb_raw` remains valid until `appledrm_bics_unregister`
+        // returns, after which `ctx` is cleared under `rwsem` and no ioctl
+        // callback can observe it.
         let bdev_raw = unsafe { shim::appledrm_bics_register(iomfb_raw.cast_mut().cast(), &ops) };
         if bdev_raw.is_null() {
             // SAFETY: registration failed; reclaim the `Arc` reference.
@@ -58,8 +61,11 @@ impl BicsDevice {
 
 impl Drop for BicsDevice {
     fn drop(&mut self) {
-        // SAFETY: `misc_deregister` waits for active ioctls to finish before
-        // we release the `Arc<IomfbCore>` reference.
+        // SAFETY: `appledrm_bics_unregister` calls `misc_deregister`, acquires
+        // `bdev->rwsem` for writing to drain all active ioctls and clear `ctx`,
+        // and drops its kref (leaving `bdev` alive until all open fds close).
+        // Once it returns, no callback can access `iomfb_raw`, so releasing the
+        // `Arc<IomfbCore>` reference is sound.
         unsafe {
             shim::appledrm_bics_unregister(self.bdev_raw);
             let _ = Arc::from_raw(self.iomfb_raw);
@@ -69,7 +75,10 @@ impl Drop for BicsDevice {
 
 #[inline]
 unsafe fn iomfb_ref<'a>(ctx: *mut c_void) -> &'a IomfbCore {
-    // SAFETY: `ctx` is the `Arc::into_raw` pointer owned by `BicsDevice`.
+    // SAFETY: `ctx` is the `Arc::into_raw` pointer owned by `BicsDevice`;
+    // `bics_shim.c` holds `bdev->rwsem` for reading across every callback after
+    // checking `bdev->ctx != NULL`, so `iomfb_raw` cannot be dropped while this
+    // reference is live.
     unsafe { &*ctx.cast::<IomfbCore>() }
 }
 

@@ -5,8 +5,11 @@
  */
 
 #include <linux/fs.h>
+#include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -21,9 +24,20 @@
 
 struct appledrm_bics_dev {
 	struct miscdevice misc;
+	struct kref ref;
+	struct rw_semaphore rwsem;
+	struct mutex ioctl_lock;
 	void *ctx;
 	struct appledrm_bics_ops ops;
 };
+
+static void appledrm_bics_release(struct kref *ref)
+{
+	struct appledrm_bics_dev *bdev =
+		container_of(ref, struct appledrm_bics_dev, ref);
+
+	kfree(bdev);
+}
 
 struct bics_dma_copy_ctx {
 	void __user *user_dst;
@@ -297,33 +311,82 @@ static long bics_ioctl_set_serial(struct appledrm_bics_dev *bdev, void __user *a
 	return bdev->ops.set_serial(bdev->ctx, req.serial, req.len);
 }
 
+static int bics_open(struct inode *inode, struct file *filp)
+{
+	struct appledrm_bics_dev *bdev =
+		container_of(filp->private_data, struct appledrm_bics_dev, misc);
+
+	/*
+	 * misc_open() holds misc_mtx across the list lookup and f_op->open(),
+	 * and misc_deregister() takes misc_mtx before returning. Because
+	 * appledrm_bics_unregister() drops its initial kref only after
+	 * misc_deregister() completes, bdev->ref is guaranteed >= 1 here.
+	 */
+	kref_get(&bdev->ref);
+	return 0;
+}
+
+static int bics_release(struct inode *inode, struct file *filp)
+{
+	struct appledrm_bics_dev *bdev =
+		container_of(filp->private_data, struct appledrm_bics_dev, misc);
+
+	kref_put(&bdev->ref, appledrm_bics_release);
+	return 0;
+}
+
 static long bics_unlocked_ioctl(struct file *filp, unsigned int cmd,
 				unsigned long arg)
 {
 	struct appledrm_bics_dev *bdev =
 		container_of(filp->private_data, struct appledrm_bics_dev, misc);
 	void __user *argp = (void __user *)arg;
+	long ret;
+
+	down_read(&bdev->rwsem);
+	if (!bdev->ctx) {
+		ret = -ENODEV;
+		goto out_unlock_rwsem;
+	}
+
+	ret = mutex_lock_killable(&bdev->ioctl_lock);
+	if (ret)
+		goto out_unlock_rwsem;
 
 	switch (cmd) {
 	case APPLE_DCP_BICS_IOC_CMD:
-		return bics_ioctl_cmd(bdev, argp);
+		ret = bics_ioctl_cmd(bdev, argp);
+		break;
 	case APPLE_DCP_BICS_IOC_UPLOAD:
-		return bics_ioctl_upload(bdev, argp);
+		ret = bics_ioctl_upload(bdev, argp);
+		break;
 	case APPLE_DCP_BICS_IOC_FETCH:
-		return bics_ioctl_fetch(bdev, argp);
+		ret = bics_ioctl_fetch(bdev, argp);
+		break;
 	case APPLE_DCP_BICS_IOC_DMA_READ:
-		return bics_ioctl_dma_read(bdev, argp);
+		ret = bics_ioctl_dma_read(bdev, argp);
+		break;
 	case APPLE_DCP_BICS_IOC_TBICS_READ:
-		return bics_ioctl_tbics_read(bdev, argp);
+		ret = bics_ioctl_tbics_read(bdev, argp);
+		break;
 	case APPLE_DCP_BICS_IOC_SET_SERIAL:
-		return bics_ioctl_set_serial(bdev, argp);
+		ret = bics_ioctl_set_serial(bdev, argp);
+		break;
 	default:
-		return -ENOTTY;
+		ret = -ENOTTY;
+		break;
 	}
+
+	mutex_unlock(&bdev->ioctl_lock);
+out_unlock_rwsem:
+	up_read(&bdev->rwsem);
+	return ret;
 }
 
 static const struct file_operations bics_fops = {
 	.owner		= THIS_MODULE,
+	.open		= bics_open,
+	.release	= bics_release,
 	.unlocked_ioctl	= bics_unlocked_ioctl,
 	.compat_ioctl	= compat_ptr_ioctl,
 };
@@ -341,6 +404,9 @@ struct appledrm_bics_dev *appledrm_bics_register(void *ctx,
 	if (!bdev)
 		return NULL;
 
+	kref_init(&bdev->ref);
+	init_rwsem(&bdev->rwsem);
+	mutex_init(&bdev->ioctl_lock);
 	bdev->ctx = ctx;
 	bdev->ops = *ops;
 	bdev->misc.minor = MISC_DYNAMIC_MINOR;
@@ -362,5 +428,8 @@ void appledrm_bics_unregister(struct appledrm_bics_dev *bdev)
 	if (!bdev)
 		return;
 	misc_deregister(&bdev->misc);
-	kfree(bdev);
+	down_write(&bdev->rwsem);
+	bdev->ctx = NULL;
+	up_write(&bdev->rwsem);
+	kref_put(&bdev->ref, appledrm_bics_release);
 }

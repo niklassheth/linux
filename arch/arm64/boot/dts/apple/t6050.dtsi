@@ -777,6 +777,8 @@
 		pmp_report: pmp-report@284240000 {
 			compatible = "apple,t6050-pmp-v2-report", "apple,t8142-pmp-v2-report";
 			reg = <0x2 0x84240000 0x0 0x20000>;
+			apple,pmgr-events = <&dcp_bw 0x108000>;
+			apple,pmgr-perf-vote = <&dcp_bw 0x4000>;
 			apple,pmp = <&pmp>;
 			power-domains = <&ps_pms_sram>;
 			#address-cells = <1>;
@@ -1341,6 +1343,7 @@
 		};
 
 		dcp_bw: bandwidth-registers@286700000 {
+			compatible = "syscon";
 			reg = <0x2 0x86700000 0x0 0x114000>;
 			#apple,bw-scratch-cells = <3>;
 		};

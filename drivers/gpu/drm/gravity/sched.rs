@@ -715,10 +715,10 @@ impl ActiveJob<'_> {
     }
 
     /// True if any in-flight command in this job still owes a host CPU
-    /// timestamp writeback (`BoundTimestamp::write_u64`). Follow-up work on
-    /// the same queue (such as `vkCmdCopyQueryPoolResults`) must wait until
-    /// those writebacks complete so GPU shaders never observe stale
-    /// `LIBAGX_QUERY_UNAVAILABLE` entries.
+    /// timestamp writeback (`BoundTimestamp::write_u64`).
+    ///
+    /// Follow-up compute on the same queue must wait until those writebacks
+    /// complete, see [`Self::next_cmd_reads_host_ts`].
     fn has_pending_host_ts(&self) -> bool {
         self.compute_flights.iter().any(|fl| {
             !fl.completed && (fl.user_ts_start.is_some() || fl.user_ts_end.is_some())
@@ -737,6 +737,18 @@ impl ActiveJob<'_> {
         })
     }
 
+    /// True if the next command to kick may read timestamps the host writes.
+    ///
+    /// Query results are copied and reset by compute shaders (such as for
+    /// `vkCmdCopyQueryPoolResults`), which must never observe a stale
+    /// `LIBAGX_QUERY_UNAVAILABLE` entry of an earlier command on the queue.
+    /// Renders don't access the timestamp buffer, and `RenderL2Flush` runs no
+    /// shader, so both may be kicked past a pending writeback.
+    #[inline]
+    fn next_cmd_reads_host_ts(&self) -> bool {
+        matches!(self.remaining_cmds.last(), Some(ParsedCmd::Compute(_)))
+    }
+
     #[inline]
     fn is_complete(&self) -> bool {
         self.remaining_cmds.is_empty() && !self.has_active_flights()
@@ -750,6 +762,13 @@ struct QuarantinedJob<'drm> {
     _work_guard: VmWorkGuard<'drm>,
     _power_guard: JobPowerGuard,
     _queue: QueueJobRef<'drm>,
+}
+
+/// True if a job of queue `qid` in `earlier` still owes a host timestamp writeback.
+fn queue_owes_host_ts(earlier: &[ActiveJob<'_>], qid: u32) -> bool {
+    earlier
+        .iter()
+        .any(|j| j.queue.id() == qid && j.has_pending_host_ts())
 }
 
 #[inline]
@@ -1803,12 +1822,15 @@ impl<'drm> GravityExecShared<'drm> {
                     pending_error: None,
                 };
 
-                let pending = st.active.iter().any(|j| {
-                    j.queue.id() == job.queue.id()
-                        && (!j.remaining_cmds.is_empty() || j.has_pending_host_ts())
-                });
-                if !pending {
-                    if let Err(e) = self.kick_ready_cmds_for_job(dev, &mut job) {
+                let qid = job.queue.id();
+                let pending = st
+                    .active
+                    .iter()
+                    .any(|j| j.queue.id() == qid && !j.remaining_cmds.is_empty());
+                let host_ts_owed = queue_owes_host_ts(&st.active, qid);
+                // Such a job stays queued as a whole, like one behind `pending`.
+                if !pending && !(host_ts_owed && job.next_cmd_reads_host_ts()) {
+                    if let Err(e) = self.kick_ready_cmds_for_job(dev, &mut job, host_ts_owed) {
                         if job.has_active_flights() {
                             job.remaining_cmds.clear();
                             job.pending_error = Some(e);
@@ -1907,7 +1929,15 @@ impl<'drm> GravityExecShared<'drm> {
     ///   hardware `EventGrid` dependencies, stopping gracefully on `EBUSY`
     ///   (all lane slots busy) or `EAGAIN` (all 8 geometry scratch slots busy).
     /// - Microsequence backend: kicks 1 command when `microseq_flight.is_none()`.
-    fn kick_ready_cmds_for_job(&self, dev: &Device<Bound>, job: &mut ActiveJob<'drm>) -> Result {
+    ///
+    /// Stops before a compute command while `host_ts_owed` (an earlier job on the
+    /// queue owes a host timestamp writeback) or while `job` itself owes one.
+    fn kick_ready_cmds_for_job(
+        &self,
+        dev: &Device<Bound>,
+        job: &mut ActiveJob<'drm>,
+        host_ts_owed: bool,
+    ) -> Result {
         if job.remaining_cmds.is_empty() {
             return Ok(());
         }
@@ -1975,13 +2005,15 @@ impl<'drm> GravityExecShared<'drm> {
         }
 
         let mut loop_err: Option<Error> = None;
-        while let Some(cmd) = job.remaining_cmds.pop() {
+        loop {
+            if job.next_cmd_reads_host_ts() && (host_ts_owed || job.has_pending_host_ts()) {
+                break;
+            }
+            let Some(cmd) = job.remaining_cmds.pop() else {
+                break;
+            };
             match self.kick_one_cmd(dev, job, &mut q_inner, &mut fw, cmd) {
-                Ok(None) => {
-                    if job.has_pending_host_ts() {
-                        break;
-                    }
-                }
+                Ok(None) => {}
                 Ok(Some(deferred_cmd)) => {
                     // Temporary resource backpressure (all lane or scratch slots
                     // in flight): re-push command and resume on next retirement.
@@ -3329,16 +3361,14 @@ impl<'drm> GravityExecShared<'drm> {
                 }
             }
         }
-        for job in st.active.iter_mut() {
+        for idx in 0..st.active.len() {
+                let (earlier, rest) = st.active.split_at_mut(idx);
+                let job = &mut rest[0];
                 let job_id = job.job_id;
                 if job_errors.iter().any(|&(id, _)| id == job_id) {
                     continue;
                 }
                 let qid = job.queue.id();
-                if job.has_pending_host_ts() {
-                    push_unique_u32(&mut blocked_queues, qid);
-                    continue;
-                }
                 if job.remaining_cmds.is_empty() {
                     if job.has_pending_ms_flush || !job.microseq_flights.is_empty() {
                         let mut q_inner = job.queue.lock_inner();
@@ -3370,8 +3400,13 @@ impl<'drm> GravityExecShared<'drm> {
                 if blocked_queues.iter().any(|&b| b == qid) {
                     continue;
                 }
+                let host_ts_owed = queue_owes_host_ts(earlier, qid);
+                if job.next_cmd_reads_host_ts() && (host_ts_owed || job.has_pending_host_ts()) {
+                    push_unique_u32(&mut blocked_queues, qid);
+                    continue;
+                }
                 let rem_before = job.remaining_cmds.len();
-                if let Err(e) = self.kick_ready_cmds_for_job(dev, job) {
+                if let Err(e) = self.kick_ready_cmds_for_job(dev, job, host_ts_owed) {
                     job.remaining_cmds.clear();
                     if job.has_active_flights() {
                         if job.pending_error.is_none() {
@@ -3384,7 +3419,7 @@ impl<'drm> GravityExecShared<'drm> {
                     if job.remaining_cmds.len() != rem_before {
                         record_queue_progress(&mut progressed_queues, qid, job_id);
                     }
-                    if !job.remaining_cmds.is_empty() || job.has_pending_host_ts() {
+                    if !job.remaining_cmds.is_empty() {
                         push_unique_u32(&mut blocked_queues, qid);
                     }
                 }

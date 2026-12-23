@@ -797,7 +797,7 @@ pub(crate) const SCHEDULED_PROFILE_G17S: ScheduledProfile = ScheduledProfile {
         render_max_grid: 32,
         render_reserved_mask: 0,
         compute_min_grid: 32,
-        compute_max_grid: 64,
+        compute_max_grid: 96,
         pb_slot_per_render_pair: false,
         render_extra_grids: (0, 0),
     },

@@ -785,7 +785,8 @@ pub(crate) const SKSM_SPEC_G17S: SksmSpec = SksmSpec {
 pub(crate) const SCHEDULED_PROFILE_G17S: ScheduledProfile = ScheduledProfile {
     codec: CODEC_G17S,
     native_mesh: Some(NativeMeshSpec {
-        payload_size: 0x8_0000,
+        // The hardware places object payloads in four 256 KiB regions.
+        payload_size: 0x10_0000,
         payload_align: 0x2_0000,
         flist_resource_class: 0,
         flist_page_scale: 0,

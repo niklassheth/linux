@@ -67,10 +67,15 @@ const BOOST_SUBMIT_THRESHOLD: u32 = 2;
 /// short gaps don't pay for a power domain cycle in each of them.
 const RPM_AUTOSUSPEND_DELAY_MS: i32 = 150;
 const PSTATE_IDLE: u32 = 1;
+/// How long firmware keeps seeing work as pending after the last job retired.
+///
+/// The work item runs on jiffies, so the hold can last one of them longer.
+const PENDING_HOLD: Delta = Delta::from_millis(1);
 
 /// Work item IDs of [`PowerController`].
 const BOOST_WORK: u64 = 0;
 const FLOOR_WORK: u64 = 1;
+const PENDING_WORK: u64 = 2;
 
 /// RAII runtime-PM reference for the GPU platform device.
 ///
@@ -102,6 +107,10 @@ struct SubmissionCounters {
     pending: u32,
     /// The part of `pending` that belongs to quarantined jobs and never retires.
     quarantined: u32,
+    /// When `pending` dropped to zero, while firmware is not told about it yet.
+    held_since: Option<Instant<Monotonic>>,
+    /// Whether to hold at all: firmware reads the counters and we are not stopping.
+    hold: bool,
     total: u32,
     pending_ptr: CachedFwPtr,
     total_ptr: CachedFwPtr,
@@ -110,7 +119,9 @@ struct SubmissionCounters {
 /// Power reference held by one job from submission until the GPU has retired it.
 ///
 /// Keeps the power domain up and counts the job's commands as pending, which
-/// stops firmware from powering the GPU off between dependent commands.
+/// stops firmware from powering the GPU off between dependent commands. Firmware
+/// learns that nothing is pending only after [`PENDING_HOLD`], which covers the
+/// gap until a job that depended on this one is started.
 pub(crate) struct JobPowerGuard {
     power: Arc<PowerController>,
     count: u32,
@@ -147,7 +158,15 @@ impl Drop for JobPowerGuard {
             c.quarantined -= self.count;
         }
         c.pending = c.pending.wrapping_sub(self.count);
-        c.pending_ptr.write_u32_fast(c.pending);
+        if c.pending == 0 && c.hold {
+            // Firmware still sees the previous, nonzero value.
+            c.held_since = Some(Instant::now());
+            drop(c);
+            self.power
+                .queue_work::<PENDING_WORK>(PENDING_HOLD.as_millis() as u32);
+        } else {
+            c.pending_ptr.write_u32_fast(c.pending);
+        }
     }
 }
 
@@ -267,11 +286,15 @@ pub(crate) struct PowerController {
     /// would hold up the boost.
     #[pin]
     floor_work: DelayedWork<PowerController, FLOOR_WORK>,
+    /// Tells firmware that nothing is pending once [`PENDING_HOLD`] has passed.
+    #[pin]
+    pending_work: DelayedWork<PowerController, PENDING_WORK>,
 }
 
 impl_has_delayed_work! {
     impl HasDelayedWork<Self, BOOST_WORK> for PowerController { self.idle_work }
     impl HasDelayedWork<Self, FLOOR_WORK> for PowerController { self.floor_work }
+    impl HasDelayedWork<Self, PENDING_WORK> for PowerController { self.pending_work }
 }
 
 enum PowerStep {
@@ -527,6 +550,26 @@ impl WorkItem<FLOOR_WORK> for PowerController {
     }
 }
 
+impl WorkItem<PENDING_WORK> for PowerController {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        let mut c = this.submissions.lock();
+        // `job_get()` ends the hold when new work arrives.
+        let Some(since) = c.held_since else {
+            return;
+        };
+        if since.elapsed() < PENDING_HOLD {
+            // Queued for an earlier hold than the current one.
+            drop(c);
+            this.queue_work::<PENDING_WORK>(1);
+            return;
+        }
+        c.held_since = None;
+        c.pending_ptr.write_u32_fast(c.pending);
+    }
+}
+
 impl PowerController {
     /// Run work item `ID` in `delay_ms`, or when it is due if it is already pending.
     fn queue_work<const ID: u64>(self: &Arc<Self>, delay_ms: u32)
@@ -578,6 +621,8 @@ impl PowerController {
             SubmissionCounters {
                 pending: 0,
                 quarantined: 0,
+                held_since: None,
+                hold: spec.is_some(),
                 total: 0,
                 pending_ptr: fw.cache_fw_u32(spec.map_or(0, |s| s.pending_va)),
                 total_ptr: fw.cache_fw_u32(spec.map_or(0, |s| s.total_va)),
@@ -613,6 +658,7 @@ impl PowerController {
                 submissions <- new_spinlock!(submissions),
                 idle_work <- new_delayed_work!("gravity_dvfs_idle"),
                 floor_work <- new_delayed_work!("gravity_dvfs_floor"),
+                pending_work <- new_delayed_work!("gravity_pending_hold"),
             }),
             GFP_KERNEL,
         )
@@ -709,7 +755,9 @@ impl PowerController {
         let pm = self.runtime_get()?;
         let count = count as u32;
         let mut c = self.submissions.lock();
+        // The hold doesn't count as pending: `HwData` needs checking all the same.
         let after_idle = c.pending == 0;
+        c.held_since = None;
         c.pending = c.pending.wrapping_add(count);
         c.total = c.total.wrapping_add(count);
         c.total_ptr.write_u32_fast(c.total);
@@ -788,8 +836,15 @@ impl PowerController {
     /// Synchronously stop and cancel all work items BEFORE acquiring `firmware.lock()`.
     pub(crate) fn stop_work(&self) {
         self.state.lock().stopped = true;
+        {
+            let mut c = self.submissions.lock();
+            c.hold = false;
+            c.held_since = None;
+            c.pending_ptr.write_u32_fast(c.pending);
+        }
         self.cancel_work::<BOOST_WORK>();
         self.cancel_work::<FLOOR_WORK>();
+        self.cancel_work::<PENDING_WORK>();
     }
 
     /// Release PMP bandwidth vote & restore GPU base pstate on driver teardown.

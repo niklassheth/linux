@@ -54,7 +54,11 @@ use crate::{
             TVB_CONTEXT_LIMIT, //
         }, //
     },
-    gem::Bo,
+    gem::{
+        is_dmabuf_bo,
+        Bo,
+        ExportWatch, //
+    },
     hw::{
         regs::uat,
         AsidRetire,
@@ -1359,7 +1363,8 @@ struct VmInner<'drm> {
     mappings: KVec<VmMapping>,
     deferred_unmaps: KVec<DeferredUnmap>,
     dmabuf_bos: Arc<KVec<(ARef<Bo>, bool)>>,
-    dmabuf_gen: u64,
+    /// `dmabuf_bos` no longer matches `mappings`.
+    dmabuf_stale: bool,
     in_flight_works: u32,
     /// Sequence number of the last submission, or zero if there was none yet.
     work_seq: u64,
@@ -1536,23 +1541,6 @@ impl VmInner<'_> {
         }
     }
 
-    /// Returns `true` if mutating a mapping of `bo` can change the cached
-    /// `dmabuf_bos` snapshot: either `bo` is currently PRIME-exported/imported,
-    /// or `bo` is a non-private BO still referenced in the cached snapshot
-    /// (covering the case where a previously exported `dma_buf` fd closed
-    /// before `GEM_CLOSE` / `VM_UNBIND`).
-    #[inline]
-    fn affects_dmabuf_cache(&self, bo: &Bo) -> bool {
-        if crate::gem::is_dmabuf_bo(bo) {
-            return true;
-        }
-        if self.dmabuf_bos.is_empty() || bo.private_vm_id().is_some() {
-            return false;
-        }
-        let raw = bo.as_raw();
-        self.dmabuf_bos.iter().any(|(b, _)| b.as_raw() == raw)
-    }
-
     /// Unmap/trim all live user mappings overlapping `[addr, end)`.
     ///
     /// When `in_flight_works == 0`, clears PTEs immediately, issues targeted
@@ -1623,7 +1611,7 @@ impl VmInner<'_> {
             let overlap_len = overlap_end - overlap_start;
 
             let old = self.mappings.remove(idx).map_err(|_| EINVAL)?;
-            if !touched_dmabuf && self.affects_dmabuf_cache(&old.bo) {
+            if !touched_dmabuf && is_dmabuf_bo(&old.bo) {
                 touched_dmabuf = true;
             }
 
@@ -1706,7 +1694,7 @@ impl VmInner<'_> {
                 }
             }
             if touched_dmabuf {
-                self.dmabuf_gen = 0;
+                self.dmabuf_stale = true;
             }
         }
         Ok(())
@@ -1776,7 +1764,7 @@ impl VmInner<'_> {
             }
         }
         if unmapped_any && self.in_flight_works == 0 {
-            if self.dmabuf_gen == 0 && !self.dmabuf_bos.is_empty() {
+            if self.dmabuf_stale && !self.dmabuf_bos.is_empty() {
                 if retired.dmabuf_snaps.reserve(1, GFP_NOWAIT).is_ok() {
                     if let Ok(empty) = Arc::new(KVec::new(), GFP_NOWAIT) {
                         let old = core::mem::replace(&mut self.dmabuf_bos, empty);
@@ -1788,10 +1776,10 @@ impl VmInner<'_> {
         res
     }
 
-    fn rebuild_dmabuf_bos(&mut self, cur_gen: u64, retired: &mut RetiredRefs) -> Result {
+    fn rebuild_dmabuf_bos(&mut self, retired: &mut RetiredRefs) -> Result {
         let mut raw_list: KVec<(usize, ARef<Bo>, bool)> = KVec::new();
         for m in self.mappings.iter() {
-            if !crate::gem::is_dmabuf_bo(&m.bo) {
+            if !is_dmabuf_bo(&m.bo) {
                 continue;
             }
             let writable = (m.iommu_prot & bindings::IOMMU_WRITE) != 0;
@@ -1815,7 +1803,7 @@ impl VmInner<'_> {
         retired.dmabuf_snaps.reserve(1, GFP_KERNEL)?;
         let old = core::mem::replace(&mut self.dmabuf_bos, Arc::new(dedup, GFP_KERNEL)?);
         let _ = retired.dmabuf_snaps.push_within_capacity(old);
-        self.dmabuf_gen = cur_gen;
+        self.dmabuf_stale = false;
         Ok(())
     }
 }
@@ -1943,6 +1931,8 @@ pub(crate) struct Vm<'drm> {
     kernel_pool_bytes: AtomicU64,
     /// Resident pages in evictable regions (what the shrinker could free).
     evictable_pages: AtomicU64,
+    /// Notified when a BO that this VM may have mapped is exported.
+    export_watch: Arc<ExportWatch>,
     /// Set when the shrinker evicts a region; cleared by [`Self::repopulate_evicted`].
     has_evicted: AtomicBool,
     /// Set once the GPU holds no more state for this closed VM, so that its ASID
@@ -2022,6 +2012,7 @@ impl<'drm> Vm<'drm> {
             0
         };
         let dmabuf_bos = Arc::new(KVec::new(), GFP_KERNEL)?;
+        let export_watch = ExportWatch::new()?;
 
         Arc::pin_init(
             try_pin_init!(Self {
@@ -2037,6 +2028,7 @@ impl<'drm> Vm<'drm> {
                 extra_exclusions: ExclusionSpans::new(),
                 kernel_pool_bytes: AtomicU64::new(dummy_bytes),
                 evictable_pages: AtomicU64::new(0),
+                export_watch,
                 has_evicted: AtomicBool::new(false),
                 gpu_state_retired: AtomicBool::new(false),
                 inner <- new_mutex!(VmInner {
@@ -2060,7 +2052,7 @@ impl<'drm> Vm<'drm> {
                     mappings: KVec::new(),
                     deferred_unmaps: KVec::new(),
                     dmabuf_bos,
-                    dmabuf_gen: crate::gem::export_generation(),
+                    dmabuf_stale: false,
                     in_flight_works: 0,
                     work_seq: 0,
                     active_work_seqs: KVec::new(),
@@ -2464,6 +2456,7 @@ impl<'drm> Vm<'drm> {
         // so pages automatically unpin when the final VM mapping drops.
         let sgt_pin = Arc::new(bo.pin_sg_table(dev)?, GFP_KERNEL)?;
         let sgt = sgt_pin.as_sg_table(dev)?;
+        bo.watch_export(&self.export_watch)?;
 
         let wait_start = kernel::time::Instant::<kernel::time::Monotonic>::now();
         let mut retired = RetiredRefs::new();
@@ -2552,7 +2545,6 @@ impl<'drm> Vm<'drm> {
             crate::mem::tlbi_va_range(a, addr, range);
         }
 
-        let is_dmabuf = crate::gem::is_dmabuf_bo(&bo);
         let insert_idx = inner.mappings.partition_point(|m| m.va < addr);
         if let Err(e) = kvec_insert(
             &mut inner.mappings,
@@ -2574,8 +2566,8 @@ impl<'drm> Vm<'drm> {
             return Err(e);
         }
 
-        if is_dmabuf {
-            inner.dmabuf_gen = 0;
+        if is_dmabuf_bo(&inner.mappings[insert_idx].bo) {
+            inner.dmabuf_stale = true;
         }
         Ok(())
     }
@@ -2647,7 +2639,7 @@ impl<'drm> Vm<'drm> {
                 let _ =
                     inner.drain_deferred(|| self.slots.lookup_vm_asid(self.vm_id), &mut retired);
             }
-            let affects_dmabuf = inner.affects_dmabuf_cache(bo);
+            let is_dmabuf = is_dmabuf_bo(bo);
             let mut idx = 0usize;
             let mut mutated = false;
             let mut unmapped_count = 0usize;
@@ -2709,8 +2701,8 @@ impl<'drm> Vm<'drm> {
                         inner.flush_without_asid();
                     }
                 }
-                if affects_dmabuf {
-                    inner.dmabuf_gen = 0;
+                if is_dmabuf {
+                    inner.dmabuf_stale = true;
                     if inner.in_flight_works == 0 && !inner.dmabuf_bos.is_empty() {
                         if let Ok(empty) = Arc::new(KVec::new(), GFP_KERNEL) {
                             old_dmabuf_snap =
@@ -2736,15 +2728,17 @@ impl<'drm> Vm<'drm> {
     }
 
     /// Fast O(1) snapshot of PRIME-exported/imported `dma_buf` BOs currently
-    /// mapped in this VM, refreshed lazily via O(K log K) dedup only after a
-    /// bind/unbind or PRIME export.
+    /// mapped in this VM, rebuilt from the mappings only after one of those BOs was
+    /// bound or unbound, or a mapped BO was exported.
     pub(crate) fn snapshot_dmabuf_bos(&self) -> Result<Arc<KVec<(ARef<Bo>, bool)>>> {
-        let cur_gen = crate::gem::export_generation();
         let mut retired = RetiredRefs::new();
         let res = {
             let mut inner = self.inner.lock();
-            if inner.dmabuf_gen != cur_gen {
-                inner.rebuild_dmabuf_bos(cur_gen, &mut retired)?;
+            if self.export_watch.take() {
+                inner.dmabuf_stale = true;
+            }
+            if inner.dmabuf_stale {
+                inner.rebuild_dmabuf_bos(&mut retired)?;
             }
             Ok(inner.dmabuf_bos.clone())
         };
@@ -4107,6 +4101,7 @@ impl PinnedDrop for Vm<'_> {
         // ASC cache flush regardless of which concurrent ioctl drops the
         // final `Arc<Vm>`.
         let _pm = self.power.runtime_get().ok();
+        self.export_watch.close();
         // Acquire `firmware.lock()` BEFORE detaching `render_pools` from
         // `self.inner` so a concurrent `pin_vm_asid()` cannot evict this VM's
         // ASID in the window where `render_pools` is `None` while `pb_slot` is

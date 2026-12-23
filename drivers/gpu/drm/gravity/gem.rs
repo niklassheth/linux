@@ -4,7 +4,7 @@
 //! GEM buffer objects built directly on [`kernel::drm::gem::shmem`].
 
 use core::sync::atomic::{
-    AtomicU64,
+    AtomicBool,
     Ordering, //
 };
 
@@ -19,7 +19,12 @@ use kernel::{
         }, //
     },
     prelude::*,
-    sync::aref::ARef,
+    sync::{
+        aref::ARef,
+        new_mutex,
+        Arc,
+        Mutex, //
+    },
     uapi, //
 };
 
@@ -35,11 +40,47 @@ use crate::{
 pub(crate) const ALLOWED_GEM_FLAGS: u32 = uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_WRITEBACK
     | uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE;
 
+/// Tells one VM that a BO it may have mapped was exported as a PRIME `dma_buf`.
+pub(crate) struct ExportWatch {
+    /// Set by an export, cleared by [`Self::take`].
+    exported: AtomicBool,
+    /// Set once the VM is gone, so that BOs can forget this watch.
+    closed: AtomicBool,
+}
+
+impl ExportWatch {
+    pub(crate) fn new() -> Result<Arc<Self>> {
+        Ok(Arc::new(
+            Self {
+                exported: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    /// Returns `true` if a watched BO was exported since the last call.
+    #[inline]
+    pub(crate) fn take(&self) -> bool {
+        self.exported.load(Ordering::Acquire) && self.exported.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Driver-private metadata attached to each Gravity GEM buffer object.
 #[pin_data]
 pub(crate) struct BoData {
     flags: u32,
     private_vm_id: Option<u32>,
+    /// Set by the first PRIME export and never cleared: the `dma_buf` lives on as
+    /// long as the BO has a handle.
+    exported: AtomicBool,
+    /// VMs to notify of the first export.
+    #[pin]
+    watches: Mutex<KVec<Arc<ExportWatch>>>,
 }
 
 impl BoData {
@@ -54,6 +95,36 @@ impl BoData {
     #[inline]
     pub(crate) fn private_vm_id(&self) -> Option<u32> {
         self.private_vm_id
+    }
+
+    /// Have the first PRIME export of this BO notify `watch`.
+    ///
+    /// Call this before mapping the BO, and check [`is_dmabuf_bo`] after adding the
+    /// mapping, both to not miss an export in between.
+    pub(crate) fn watch_export(&self, watch: &Arc<ExportWatch>) -> Result {
+        if self.private_vm_id.is_some() || self.exported.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut watches = self.watches.lock();
+        if watches.iter().any(|w| Arc::ptr_eq(w, watch)) {
+            return Ok(());
+        }
+        if watches.len() == watches.capacity() {
+            watches.retain(|w| !w.closed.load(Ordering::Relaxed));
+        }
+        watches.push(watch.clone(), GFP_KERNEL)?;
+        Ok(())
+    }
+
+    /// Record a PRIME export and notify the VMs watching for it.
+    fn mark_exported(&self) {
+        // Pairs with `watch_export()`: a VM that adds its watch only after the list
+        // was taken here sees `exported` once it has added its mapping.
+        self.exported.store(true, Ordering::Release);
+        let watches = core::mem::take(&mut *self.watches.lock());
+        for watch in watches.iter() {
+            watch.exported.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -72,6 +143,8 @@ impl gem::DriverObject for BoData {
         try_pin_init!(Self {
             flags: args.flags,
             private_vm_id: args.private_vm_id,
+            exported: AtomicBool::new(false),
+            watches <- new_mutex!(KVec::new()),
         })
     }
 
@@ -79,6 +152,8 @@ impl gem::DriverObject for BoData {
         try_pin_init!(Self {
             flags: 0,
             private_vm_id: None,
+            exported: AtomicBool::new(false),
+            watches <- new_mutex!(KVec::new()),
         })
     }
 
@@ -96,7 +171,7 @@ impl gem::DriverObject for BoData {
             return Err(EPERM);
         }
         let dmabuf = obj.prime_export(flags)?;
-        EXPORT_GEN.fetch_add(1, Ordering::Release);
+        obj.mark_exported();
         Ok(dmabuf)
     }
 }
@@ -135,24 +210,15 @@ pub(crate) fn create_bo(
     )
 }
 
-/// Monotonic counter bumped whenever any Gravity GEM BO is exported via PRIME
-/// `dma_buf`, allowing per-VM cached `dmabuf_bos` lists to refresh lazily in O(1).
-static EXPORT_GEN: AtomicU64 = AtomicU64::new(1);
-
-#[inline]
-pub(crate) fn export_generation() -> u64 {
-    EXPORT_GEN.load(Ordering::Acquire)
-}
-
-/// Returns `true` if `bo` is backed by or exported as a PRIME `dma_buf`
+/// Returns `true` if `bo` is backed by or was exported as a PRIME `dma_buf`
 /// (the only BOs whose `dma_resv` can be observed by `apple-drm` scanout or
-/// another DRM process).
+/// another DRM process). Once `true`, this never changes back.
 #[inline]
 pub(crate) fn is_dmabuf_bo(bo: &Bo) -> bool {
     if bo.private_vm_id().is_some() {
         return false;
     }
-    // SAFETY: `bo.as_raw()` is a live `drm_gem_object`.
-    let raw = bo.as_raw();
-    unsafe { !(*raw).dma_buf.is_null() || !(*raw).import_attach.is_null() }
+    // SAFETY: `bo.as_raw()` is a live `drm_gem_object`, and `import_attach` does not
+    // change after creation.
+    bo.exported.load(Ordering::Acquire) || unsafe { !(*bo.as_raw()).import_attach.is_null() }
 }

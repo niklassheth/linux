@@ -416,7 +416,14 @@ static enum hrtimer_restart appledrm_vblank_timer_fn(struct hrtimer *timer)
 	}
 	now = ktime_add_ns(ktime_get(), irq_snap_margin(ac->vblank_period));
 	next = ktime_add_ns(grid_floor(ac, now), ac->vblank_period);
-	hrtimer_set_expires(timer, next);
+	/*
+	 * A completion or modeset on another CPU can hrtimer_start() the timer
+	 * while this callback runs. It is then already queued with the newer
+	 * expiry, and the key of a queued timer must not change. All starts
+	 * happen under vblank_lock, so the check cannot race with one.
+	 */
+	if (!hrtimer_is_queued(timer))
+		hrtimer_set_expires(timer, next);
 	spin_unlock_irqrestore(&ac->vblank_lock, flags);
 
 	drm_crtc_handle_vblank(&ac->base);

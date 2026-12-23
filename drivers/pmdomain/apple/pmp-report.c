@@ -56,6 +56,10 @@ struct apple_pmp_report_offsets {
 	u32 status;
 	bool finalize_after_ready;
 	bool has_event_config;
+	/* Take the four PTD offsets above from the firmware's range table. */
+	bool ptd_ranges;
+	/* Vote for busy CPUs and GPU, zero for the default. */
+	u8 perf_vote;
 };
 
 struct apple_pmp_report {
@@ -300,6 +304,7 @@ static int apple_pmp_report_ptd_offsets(struct apple_pmp_report *rep,
 	}
 	if (!status || !request || !ack)
 		return dev_err_probe(rep->dev, -EINVAL, "missing PMP power-state PTD range\n");
+	rep->ptd_offsets.perf_vote = rep->offsets->perf_vote;
 	rep->offsets = &rep->ptd_offsets;
 	dev_info(rep->dev, "PTD power request %#x/%#x, ack %#x, status %#x\n",
 		 rep->offsets->tgt_read, rep->offsets->tgt_write,
@@ -326,7 +331,7 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	if (IS_ERR(rep->base))
 		return PTR_ERR(rep->base);
 	rep->offsets = of_device_get_match_data(dev);
-	if (!rep->offsets) {
+	if (rep->offsets->ptd_ranges) {
 		u64 status;
 
 		ret = apple_pmp_report_ptd_offsets(rep, resource_size(res));
@@ -348,7 +353,8 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	ret = apple_pmp_report_read_device_flags(rep);
 	if (ret)
 		return ret;
-	rep->cpu_vote = apple_pmp_cpu_vote_probe(pdev, rep->event_map, rep->event_off);
+	rep->cpu_vote = apple_pmp_cpu_vote_probe(pdev, rep->event_map, rep->event_off,
+						 rep->offsets->perf_vote);
 	if (IS_ERR(rep->cpu_vote))
 		return PTR_ERR(rep->cpu_vote);
 	dev_set_drvdata(dev, rep);
@@ -444,9 +450,19 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.has_event_config = true,
 };
 
+static const struct apple_pmp_report_offsets apple_pmp_offsets_t8142 = {
+	.ptd_ranges = true,
+};
+
+/* Memory has seven states here; native votes stop at DCS 6 and SoC 2. */
+static const struct apple_pmp_report_offsets apple_pmp_offsets_t6050 = {
+	.ptd_ranges = true,
+	.perf_vote = 0x26,
+};
+
 static const struct of_device_id apple_pmp_report_of_match[] = {
-	{ .compatible = "apple,t6050-pmp-v2-report" },
-	{ .compatible = "apple,t8142-pmp-v2-report" },
+	{ .compatible = "apple,t6050-pmp-v2-report", .data = &apple_pmp_offsets_t6050 },
+	{ .compatible = "apple,t8142-pmp-v2-report", .data = &apple_pmp_offsets_t8142 },
 	{ .compatible = "apple,t8132-pmp-v2-report", .data = &apple_pmp_offsets_t8132 },
 	{ .compatible = "apple,t8140-pmp-v2-report", .data = &apple_pmp_offsets_t8140 },
 	{ .compatible = "apple,t6041-pmp-v2-report", .data = &apple_pmp_offsets_t6041 },

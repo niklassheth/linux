@@ -159,7 +159,7 @@ apple_pmp_vote_note_activity(struct apple_pmp_vote_policy *policy,
 
 static inline int apple_pmp_vote_valid(unsigned int value)
 {
-	return (value & 0xf) <= 5 && (value >> 4) <= 3;
+	return (value & 0xf) <= 6 && (value >> 4) <= 3;
 }
 
 static inline unsigned int

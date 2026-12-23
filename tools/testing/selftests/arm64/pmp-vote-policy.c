@@ -70,7 +70,8 @@ int main(void)
 	assert(apple_pmp_vote_decide(&p, 14090, 0, 80, 0x35) == 0);
 	assert(apple_pmp_vote_valid(0) && apple_pmp_vote_valid(0x15));
 	assert(apple_pmp_vote_valid(0x25) && apple_pmp_vote_valid(0x35));
-	assert(!apple_pmp_vote_valid(0x36) && !apple_pmp_vote_valid(0x40));
+	assert(apple_pmp_vote_valid(0x26) && !apple_pmp_vote_valid(0x37) &&
+	       !apple_pmp_vote_valid(0x40));
 	assert(!apple_pmp_vote_valid(0x100));
 	/* Status must never be written back, including on teardown restore. */
 	assert(apple_pmp_cpm_control(0x056000fc, 1) == 0xfd);

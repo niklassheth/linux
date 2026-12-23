@@ -148,8 +148,12 @@ void apple_pmp_cpu_vote_gpu_activity(unsigned int active)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_cpu_vote_gpu_activity);
 
-/* Low nibble: DCS F1..F6; high nibble: SoC VMIN..VOVD. */
-static unsigned int cpu_vote_value = 0x35;
+/*
+ * Low nibble: DCS state from F1; high nibble: SoC VMIN..VOVD. The parameter
+ * overrides the value of the SoC, zero selects it.
+ */
+#define CPU_VOTE_DEFAULT 0x35
+static unsigned int cpu_vote_value;
 
 static int cpu_vote_set_value(const char *text, const struct kernel_param *kp)
 {
@@ -169,7 +173,7 @@ static const struct kernel_param_ops cpu_vote_value_ops = {
 	.get = param_get_uint,
 };
 module_param_cb(cpu_vote_value, &cpu_vote_value_ops, &cpu_vote_value, 0644);
-MODULE_PARM_DESC(cpu_vote_value, "CPU-load vote: DCS 0..5 and SoC 0..3");
+MODULE_PARM_DESC(cpu_vote_value, "CPU-load vote: DCS 0..6 and SoC 0..3 (0 = SoC default)");
 
 struct cpu_sample {
 	struct delayed_work work;
@@ -196,6 +200,7 @@ struct apple_pmp_cpu_vote {
 	struct device *dev;
 	struct regmap *events_map, *request_map;
 	u32 events_off, request_off;
+	unsigned int value;
 	struct cpm_cluster cpm[APPLE_PMP_MAX_CLUSTERS];
 	unsigned int cpm_count;
 	/* Serializes samples, release, statistics and teardown. */
@@ -318,6 +323,11 @@ static u32 cpu_vote_read_request(struct apple_pmp_cpu_vote *vote)
 
 	regmap_read(vote->request_map, vote->request_off, &val);
 	return val;
+}
+
+static u32 cpu_vote_raised(struct apple_pmp_cpu_vote *vote)
+{
+	return READ_ONCE(cpu_vote_value) ?: vote->value;
 }
 
 static void cpu_vote_write_request(struct apple_pmp_cpu_vote *vote, u32 value)
@@ -471,7 +481,7 @@ static void cpu_vote_release(struct work_struct *work)
 	if (!vote->stopping) {
 		next = apple_pmp_vote_decide(&vote->policy, now, inputs,
 					     CPU_VOTE_HOLD_MS,
-					     READ_ONCE(cpu_vote_value));
+					     cpu_vote_raised(vote));
 		cpu_vote_write(vote, next);
 		if (next)
 			mod_delayed_work(system_wq, &vote->release_work,
@@ -522,7 +532,7 @@ static void cpu_vote_sample(struct work_struct *work)
 		}
 	}
 	next = apple_pmp_vote_decide(&vote->policy, now, inputs,
-				     CPU_VOTE_HOLD_MS, READ_ONCE(cpu_vote_value));
+				     CPU_VOTE_HOLD_MS, cpu_vote_raised(vote));
 	cpu_vote_write(vote, next);
 	if (next)
 		mod_delayed_work(system_wq, &vote->release_work,
@@ -618,7 +628,7 @@ static ssize_t cpu_vote_show(struct device *dev, struct device_attribute *attr,
 		vote->active, vote->active_vote,
 		vote->active ? cpu_vote_read_request(vote) : 0, vote->last_cpu,
 		vote->last_load, vote->ticks, vote->changes, on,
-		now - vote->started_ns, READ_ONCE(cpu_vote_value),
+		now - vote->started_ns, cpu_vote_raised(vote),
 		CPU_VOTE_INTERVAL_MS, CPU_VOTE_HOLD_MS, CPU_VOTE_THRESHOLD,
 		READ_ONCE(cpu_vote_cpm) && !!vote->cpm_count,
 		vote->cpm_deferred, vote->last_e_load,
@@ -661,7 +671,8 @@ static DEVICE_ATTR_RO(cpu_vote);
 
 struct apple_pmp_cpu_vote *
 apple_pmp_cpu_vote_probe(struct platform_device *pdev,
-			 struct regmap *events_map, u32 events_off)
+			 struct regmap *events_map, u32 events_off,
+			 unsigned int value)
 {
 	struct device_node *np = pdev->dev.of_node;
 	struct apple_pmp_cpu_vote *vote;
@@ -685,6 +696,7 @@ apple_pmp_cpu_vote_probe(struct platform_device *pdev,
 	vote->dev = &pdev->dev;
 	vote->events_map = events_map;
 	vote->events_off = events_off;
+	vote->value = value ?: CPU_VOTE_DEFAULT;
 	vote->hotplug_state = -1;
 	mutex_init(&vote->lock);
 	INIT_DELAYED_WORK(&vote->release_work, cpu_vote_release);
@@ -810,7 +822,7 @@ void apple_pmp_cpu_vote_start(struct apple_pmp_cpu_vote *vote)
 	dev_info(
 		vote->dev,
 		"CPU/GPU memory/fabric vote enabled: sources=%#x value=%#x P=%*pbl period=%u ms threshold=%u%% E=%*pbl e_threshold=%u%% hold=%u ms\n",
-		READ_ONCE(cpu_vote_sources), READ_ONCE(cpu_vote_value),
+		READ_ONCE(cpu_vote_sources), cpu_vote_raised(vote),
 		cpumask_pr_args(&vote->p_cpus), CPU_VOTE_INTERVAL_MS,
 		CPU_VOTE_THRESHOLD, cpumask_pr_args(&vote->e_cpus),
 		READ_ONCE(cpu_vote_e_threshold), CPU_VOTE_HOLD_MS);

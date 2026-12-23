@@ -13,7 +13,8 @@ struct apple_pmp_cpu_vote *apple_pmp_report_cpu_vote(struct device *dev);
 
 struct apple_pmp_cpu_vote *
 apple_pmp_cpu_vote_probe(struct platform_device *pdev,
-			 struct regmap *events_map, u32 events_off);
+			 struct regmap *events_map, u32 events_off,
+			 unsigned int value);
 void apple_pmp_cpu_vote_start(struct apple_pmp_cpu_vote *vote);
 void apple_pmp_cpu_vote_stop(struct apple_pmp_cpu_vote *vote);
 void apple_pmp_cpu_vote_suspend(struct apple_pmp_cpu_vote *vote);

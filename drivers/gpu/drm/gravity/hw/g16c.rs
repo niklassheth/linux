@@ -730,6 +730,8 @@ pub(crate) const SCHEDULED_PROFILE_G16: ScheduledProfile = ScheduledProfile {
     maintenance_opcode: Some(crate::fw::proto::ControlOpcode::EngineMaintenance),
     close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
     slot_pool_depth: 8,
+    max_compute_inflight: 4,
+    max_render_inflight: 4,
     render_lane_reuse_ignores_priority: false,
     compute_event_grid_bias: 0,
     compute_support_mirrors_active_counter: false,

@@ -115,23 +115,19 @@ pub(crate) struct ComputeLaneState {
 }
 
 impl ComputeLaneState {
-    /// Acquire a reusable compute work slot with FIFO cool-down rotation
-    /// (up to 4 concurrently in flight across `prof.slot_pool_depth` slots).
+    /// Acquire a reusable compute work slot with FIFO cool-down rotation (up to
+    /// `prof.max_compute_inflight` in flight across `prof.slot_pool_depth` slots).
     pub(crate) fn acquire_slot(
         &mut self,
         dev: &Device<Bound>,
         slots: &MmuSlots,
         fw: &mut FirmwareSession,
     ) -> Result<(usize, ComputeWorkSlot)> {
-        const MAX_COMPUTE_INFLIGHT: usize = 4;
-        let slot_pool = fw
-            .chip()
-            .scheduled_profile()
-            .map_or(8, |p| p.slot_pool_depth);
-        if self.opening_in_flight || self.in_flight >= MAX_COMPUTE_INFLIGHT {
+        let prof = fw.chip().scheduled_profile().ok_or(EINVAL)?;
+        if self.opening_in_flight || self.in_flight >= prof.max_compute_inflight {
             return Err(EBUSY);
         }
-        if self.next_slot_id < slot_pool {
+        if self.next_slot_id < prof.slot_pool_depth {
             let idx = self.next_slot_id;
             let slot = self.storage.get_or_alloc_slot(dev, slots, fw, idx)?;
             self.next_slot_id += 1;
@@ -183,23 +179,19 @@ pub(crate) struct RenderLaneState {
 }
 
 impl RenderLaneState {
-    /// Acquire a reusable render work slot with FIFO cool-down rotation
-    /// (up to 4 concurrently in flight across `prof.slot_pool_depth` slots).
+    /// Acquire a reusable render work slot with FIFO cool-down rotation (up to
+    /// `prof.max_render_inflight` in flight across `prof.slot_pool_depth` slots).
     pub(crate) fn acquire_slot(
         &mut self,
         dev: &Device<Bound>,
         slots: &MmuSlots,
         fw: &mut FirmwareSession,
     ) -> Result<(usize, RenderWorkSlot)> {
-        const MAX_RENDER_INFLIGHT: usize = 4;
-        let slot_pool = fw
-            .chip()
-            .scheduled_profile()
-            .map_or(8, |p| p.slot_pool_depth);
-        if self.opening_in_flight || self.in_flight >= MAX_RENDER_INFLIGHT {
+        let prof = fw.chip().scheduled_profile().ok_or(EINVAL)?;
+        if self.opening_in_flight || self.in_flight >= prof.max_render_inflight {
             return Err(EBUSY);
         }
-        if self.next_slot_id < slot_pool {
+        if self.next_slot_id < prof.slot_pool_depth {
             let idx = self.next_slot_id;
             let slot = self.storage.get_or_alloc_slot(dev, slots, fw, idx)?;
             self.next_slot_id += 1;

@@ -219,6 +219,8 @@ pub(crate) const SCHEDULED_PROFILE_G17C: ScheduledProfile = ScheduledProfile {
     maintenance_opcode: None,
     close_context_opcode: None,
     slot_pool_depth: 24,
+    max_compute_inflight: 4,
+    max_render_inflight: 4,
     render_lane_reuse_ignores_priority: true,
     compute_event_grid_bias: 0,
     compute_support_mirrors_active_counter: false,

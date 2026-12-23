@@ -589,6 +589,18 @@ pub(crate) struct ScheduledProfile {
     /// Rotating work-slot pool depth per scheduled compute/render lane (`8` on
     /// `G16S`/`G16C`/`G17P`, `64` on `G17G` to match hardware slot cool-down).
     pub(crate) slot_pool_depth: usize,
+    /// Commands in flight per compute lane, i.e. per address space.
+    ///
+    /// Keep this well below `slot_pool_depth`: the slots left over are the cool-down
+    /// during which firmware may still write to a retired one. Must not exceed
+    /// `save_slot_count`.
+    pub(crate) max_compute_inflight: usize,
+    /// Commands in flight per render lane, i.e. per userspace queue.
+    ///
+    /// `slot_pool_depth` applies as above. Scenes also share 36 cycle addresses, and
+    /// where the 79-entry scene table wraps, two scenes only 7 renders apart use the
+    /// same one. So this must not exceed 7 on any chip with that table.
+    pub(crate) max_render_inflight: usize,
     /// Reuse or steal idle render lanes regardless of `QueuePriority`.
     pub(crate) render_lane_reuse_ignores_priority: bool,
     /// Bias subtracted from `event_grid` (masked to `& 0x3f`) when encoding compute

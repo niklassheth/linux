@@ -842,6 +842,10 @@ pub(crate) const SCHEDULED_PROFILE_G17S: ScheduledProfile = ScheduledProfile {
     // far: reuse live registered lanes and defer work-slot reclamation.
     close_context_opcode: None,
     slot_pool_depth: 24,
+    max_compute_inflight: 8,
+    // One less than the scene cycle allows, so that a cycle address is not reused
+    // the moment its last render retires.
+    max_render_inflight: 6,
     render_lane_reuse_ignores_priority: true,
     compute_event_grid_bias: 0,
     compute_support_mirrors_active_counter: false,

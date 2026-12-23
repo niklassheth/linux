@@ -1352,8 +1352,11 @@ struct VmInner<'drm> {
     dmabuf_bos: Arc<KVec<(ARef<Bo>, bool)>>,
     dmabuf_gen: u64,
     in_flight_works: u32,
+    /// Sequence number of the last submission, or zero if there was none yet.
     work_seq: u64,
     active_work_seqs: KVec<u64>,
+    /// Set once this VM gave up its ASID for good and `TTBAT` was cleared.
+    context_cleared: bool,
 }
 
 /// Stack-resident batch of pending GPU UAT TLB invalidations accumulated across
@@ -1473,6 +1476,29 @@ impl RetiredRefs {
 }
 
 impl VmInner<'_> {
+    /// Returns `true` if the GPU may hold cached translations of this VM.
+    ///
+    /// An ASID is only ever pinned for a job, after [`Vm::begin_work`] has set
+    /// `work_seq` under the `Vm::inner` lock. Before the first job there is
+    /// nothing to flush, and since the caller holds the lock, a page-table change
+    /// it made is visible before the ASID is pinned and installed. After the last
+    /// one, clearing `TTBAT` has flushed the TLB and nothing can refill it.
+    ///
+    /// Having no ASID right now is not enough. A VM whose ASID was taken by
+    /// another one stays installed in `TTBAT` until the new owner replaces it.
+    #[inline]
+    fn may_be_cached(&self) -> bool {
+        self.work_seq != 0 && !self.context_cleared
+    }
+
+    /// Flush the TLB after unmapping pages from a VM which has no ASID to target.
+    #[inline]
+    fn flush_without_asid(&self) {
+        if self.may_be_cached() {
+            crate::mem::tlbi_vmalle1os();
+        }
+    }
+
     /// Returns `true` if mutating a mapping of `bo` can change the cached
     /// `dmabuf_bos` snapshot: either `bo` is currently PRIME-exported/imported,
     /// or `bo` is a non-private BO still referenced in the cached snapshot
@@ -1639,7 +1665,7 @@ impl VmInner<'_> {
                 } else if let Some(a) = asid {
                     crate::mem::tlbi_va_range(a, addr, end - addr);
                 } else {
-                    crate::mem::tlbi_vmalle1os();
+                    self.flush_without_asid();
                 }
             }
             if touched_dmabuf {
@@ -1694,7 +1720,7 @@ impl VmInner<'_> {
             }
         }
         if unmapped_any && asid.is_none() {
-            crate::mem::tlbi_vmalle1os();
+            self.flush_without_asid();
         }
         if unmapped_any && self.in_flight_works == 0 {
             if self.dmabuf_gen == 0 && !self.dmabuf_bos.is_empty() {
@@ -1919,6 +1945,7 @@ impl<'drm> Vm<'drm> {
                     in_flight_works: 0,
                     work_seq: 0,
                     active_work_seqs: KVec::new(),
+                    context_cleared: false,
                 }),
             }),
             GFP_KERNEL,
@@ -2519,7 +2546,7 @@ impl<'drm> Vm<'drm> {
                             crate::mem::tlbi_aside1os(a);
                         }
                     } else {
-                        crate::mem::tlbi_vmalle1os();
+                        inner.flush_without_asid();
                     }
                 }
                 if affects_dmabuf {
@@ -3993,6 +4020,7 @@ impl PinnedDrop for Vm<'_> {
             }
             if let Ok(Some(rel_asid)) = self.slots.release_vm_asid(self.vm_id) {
                 if fw.clear_user_context(rel_asid).is_ok() {
+                    self.inner.lock().context_cleared = true;
                     self.slots.release_unified_operand(rel_asid, &mut fw);
                 }
             }

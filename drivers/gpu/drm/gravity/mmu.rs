@@ -1873,6 +1873,18 @@ impl ExclusionSpans {
     }
 }
 
+/// State of a [`Vm`] that a new job needs, read once by [`Vm::begin_work`].
+pub(crate) struct VmWorkState {
+    /// PRIME-exported/imported `dma_buf` BOs mapped in the VM.
+    pub(crate) dmabuf_bos: Arc<KVec<(ARef<Bo>, bool)>>,
+    pub(crate) has_operand_pool: bool,
+    pub(crate) has_render_pools: bool,
+    /// The VM has a unified operand pool mapped.
+    pub(crate) has_unified_operand: bool,
+    /// The pages for the next unified operand pool are already allocated.
+    has_spare_operand_pages: bool,
+}
+
 /// Name and process ID of the process that created a [`Vm`].
 pub(crate) struct VmOwner {
     comm: [u8; bindings::TASK_COMM_LEN as usize],
@@ -1917,6 +1929,10 @@ pub(crate) struct Vm<'drm> {
     uat_cfg: UatConfig,
     kernel_start: u64,
     kernel_end: u64,
+    /// Physical address of the root of `VmInner::pgtable`, which never changes.
+    root_phys: u64,
+    /// Physical address of the root of `VmInner::upper_pgtable`, if there is one.
+    upper_root_phys: Option<u64>,
     /// Per-VM upper bound of the kernel-owned bottom compact render aperture
     /// (`COMPACT_DYNAMIC_BASE + compact_size`, i.e., `0x10_0400_0000` on `G16*`
     /// and `0x10_0800_0000` on `G17P`, matching Mesa's `context_heap` base).
@@ -2013,6 +2029,8 @@ impl<'drm> Vm<'drm> {
         };
         let dmabuf_bos = Arc::new(KVec::new(), GFP_KERNEL)?;
         let export_watch = ExportWatch::new()?;
+        let root_phys = pgtable.root_phys();
+        let upper_root_phys = upper_pgtable.as_ref().map(|pt| pt.root_phys());
 
         Arc::pin_init(
             try_pin_init!(Self {
@@ -2021,6 +2039,8 @@ impl<'drm> Vm<'drm> {
                 uat_cfg,
                 kernel_start,
                 kernel_end,
+                root_phys,
+                upper_root_phys,
                 compact_reserved_end,
                 slots,
                 sgx,
@@ -2124,11 +2144,12 @@ impl<'drm> Vm<'drm> {
         self.inner.lock().spare_operand_pages.take()
     }
 
-    /// Allocate the pages of a unified operand pool if this VM has none mapped.
+    /// Allocate the pages of a unified operand pool if this VM had none according
+    /// to `state`.
     ///
     /// A pool is well over 100 MiB. Allocating and zeroing it takes long enough
     /// to stall every other client if it is left until the firmware lock is held.
-    fn prealloc_unified_operand(&self) -> Result {
+    fn prealloc_unified_operand(&self, state: &VmWorkState) -> Result {
         let OperandPoolSpec::DeviceSharedUnified {
             pool_base_va,
             state_size,
@@ -2138,17 +2159,14 @@ impl<'drm> Vm<'drm> {
         else {
             return Ok(());
         };
-        let has_pages = |inner: &VmInner<'_>| {
-            inner.unified_operand_key.is_some() || inner.spare_operand_pages.is_some()
-        };
-        if has_pages(&self.inner.lock()) {
+        if state.has_unified_operand || state.has_spare_operand_pages {
             return Ok(());
         }
         let pages = UnifiedOperandPages::alloc(pool_base_va, state_size, &stage)?;
         // Declared after `pages`, so that these are freed off-lock if another
         // thread was faster.
         let mut inner = self.inner.lock();
-        if !has_pages(&inner) {
+        if inner.unified_operand_key.is_none() && inner.spare_operand_pages.is_none() {
             inner.spare_operand_pages = Some(pages);
         }
         Ok(())
@@ -2164,12 +2182,9 @@ impl<'drm> Vm<'drm> {
     }
 
     /// Optional physical address of the per-VM upper root (`TTBAT[asid].ttb1`, M5 `G17G`).
-    pub(crate) fn upper_root_phys(&self) -> Option<u64> {
-        self.inner
-            .lock()
-            .upper_pgtable
-            .as_ref()
-            .map(|pt| pt.root_phys())
+    #[inline]
+    pub(crate) const fn upper_root_phys(&self) -> Option<u64> {
+        self.upper_root_phys
     }
 
     /// Returns `true` if this VM reserves `[COMPACT_RESERVED_START, self.compact_reserved_end)`
@@ -2284,8 +2299,8 @@ impl<'drm> Vm<'drm> {
     /// Called at job creation with the job's work guard held, so the shrinker
     /// leaves this VM alone until the job retires. The caller must not hold the
     /// firmware lock.
-    pub(crate) fn repopulate_evicted(&self) -> Result {
-        self.prealloc_unified_operand()?;
+    pub(crate) fn repopulate_evicted(&self, state: &VmWorkState) -> Result {
+        self.prealloc_unified_operand(state)?;
         if !self.has_evicted.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -2727,28 +2742,10 @@ impl<'drm> Vm<'drm> {
         self.inner.lock().pgtable.translate(va)
     }
 
-    /// Fast O(1) snapshot of PRIME-exported/imported `dma_buf` BOs currently
-    /// mapped in this VM, rebuilt from the mappings only after one of those BOs was
-    /// bound or unbound, or a mapped BO was exported.
-    pub(crate) fn snapshot_dmabuf_bos(&self) -> Result<Arc<KVec<(ARef<Bo>, bool)>>> {
-        let mut retired = RetiredRefs::new();
-        let res = {
-            let mut inner = self.inner.lock();
-            if self.export_watch.take() {
-                inner.dmabuf_stale = true;
-            }
-            if inner.dmabuf_stale {
-                inner.rebuild_dmabuf_bos(&mut retired)?;
-            }
-            Ok(inner.dmabuf_bos.clone())
-        };
-        drop(retired);
-        res
-    }
-
     /// Root L0 physical address of this VM's live page table.
-    pub(crate) fn root_phys(&self) -> u64 {
-        self.inner.lock().pgtable.root_phys()
+    #[inline]
+    pub(crate) const fn root_phys(&self) -> u64 {
+        self.root_phys
     }
 
     /// Live count of mapped 16 KiB pages in this VM.
@@ -3152,10 +3149,14 @@ impl<'drm> Vm<'drm> {
         dev: &Device<Bound>,
         prof: &crate::hw::ScheduledProfile,
     ) -> Result<(u8, u64, u64)> {
-        let _ = self.ensure_compute_scratch(dev, prof)?;
         let limit = prof.save_slot_count.min(64);
         let (slot_idx, save_area_va, robustness_va, need_map_from) = {
             let mut inner = self.inner.lock();
+            if inner.compute_scratch.is_none() {
+                drop(inner);
+                self.ensure_compute_scratch(dev, prof)?;
+                inner = self.inner.lock();
+            }
             let cs = inner.compute_scratch.as_mut().ok_or(EINVAL)?;
             let mut chosen = None;
             for i in 0..limit {
@@ -4046,33 +4047,55 @@ impl<'drm> Vm<'drm> {
     /// Increment `in_flight_works` and register a monotonic work epoch so
     /// concurrent `VM_UNBIND` / `GEM_CLOSE` operations defer PTE tear-down and
     /// BO/sg-table unpinning via [`DeferredUnmap`] until this work retires.
-    pub(crate) fn begin_work(&self) -> Result<u64> {
+    ///
+    /// Returns the epoch along with what else the job needs from the VM, to take
+    /// the lock only once. The list of `dma_buf` BOs is rebuilt from the mappings
+    /// only after one of those BOs was bound or unbound, or a mapped BO was exported.
+    pub(crate) fn begin_work(&self) -> Result<(u64, VmWorkState)> {
+        // Declared before the lock guard, to drop the old list off-lock.
+        let mut retired = RetiredRefs::new();
         let mut inner = self.inner.lock();
+        if self.export_watch.take() {
+            inner.dmabuf_stale = true;
+        }
+        if inner.dmabuf_stale {
+            inner.rebuild_dmabuf_bos(&mut retired)?;
+        }
         let next_works = inner.in_flight_works.checked_add(1).ok_or(EOVERFLOW)?;
         let seq = inner.work_seq.wrapping_add(1).max(1);
         inner.active_work_seqs.push(seq, GFP_KERNEL)?;
         inner.work_seq = seq;
         inner.in_flight_works = next_works;
-        Ok(seq)
+        let state = VmWorkState {
+            dmabuf_bos: inner.dmabuf_bos.clone(),
+            has_operand_pool: inner.operand_pool.is_some(),
+            has_render_pools: inner.render_pools.is_some(),
+            has_unified_operand: inner.unified_operand_key.is_some(),
+            has_spare_operand_pages: inner.spare_operand_pages.is_some(),
+        };
+        Ok((seq, state))
     }
 
     /// Decrement `in_flight_works` after GPU retirement and drain any deferred
     /// unmaps whose epoch precedes every remaining in-flight work on this VM.
-    pub(crate) fn end_work(&self, seq: u64) -> Result {
+    ///
+    /// Returns `true` if this was the last work in flight.
+    pub(crate) fn end_work(&self, seq: u64) -> bool {
         let mut retired = RetiredRefs::new();
-        let res = {
-            let mut inner = self.inner.lock();
-            if inner.in_flight_works == 0 {
-                return Err(EINVAL);
-            }
-            inner.in_flight_works -= 1;
-            if let Some(pos) = inner.active_work_seqs.iter().position(|&s| s == seq) {
-                let _ = inner.active_work_seqs.remove(pos);
-            }
-            inner.drain_deferred(|| self.slots.lookup_vm_asid(self.vm_id), &mut retired)
-        };
+        let mut inner = self.inner.lock();
+        if inner.in_flight_works == 0 {
+            return true;
+        }
+        inner.in_flight_works -= 1;
+        if let Some(pos) = inner.active_work_seqs.iter().position(|&s| s == seq) {
+            let _ = inner.active_work_seqs.remove(pos);
+        }
+        // An entry that fails to unmap stays queued for the next drain.
+        let _ = inner.drain_deferred(|| self.slots.lookup_vm_asid(self.vm_id), &mut retired);
+        let idle = inner.in_flight_works == 0;
+        drop(inner);
         drop(retired);
-        res
+        idle
     }
 
     /// Returns `true` if this VM must stay mapped for a while after its last work.

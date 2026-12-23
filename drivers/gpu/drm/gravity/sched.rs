@@ -92,7 +92,8 @@ use crate::{
     mmu::{
         MmuSlots,
         Vm,
-        VmOperandPool, //
+        VmOperandPool,
+        VmWorkState, //
     },
     pool::VmRenderPools,
     power::{
@@ -643,19 +644,28 @@ fn resolve_barrier(
 /// error, timeout, or teardown cancellation.
 pub(crate) struct VmWorkGuard<'drm> {
     vm: Arc<Vm<'drm>>,
-    seq: u64,
+    /// Epoch of the work, or `None` once it has ended.
+    seq: Option<u64>,
 }
 
 impl<'drm> VmWorkGuard<'drm> {
-    pub(crate) fn acquire(vm: Arc<Vm<'drm>>) -> Result<Self> {
-        let seq = vm.begin_work()?;
-        Ok(Self { vm, seq })
+    pub(crate) fn acquire(vm: Arc<Vm<'drm>>) -> Result<(Self, VmWorkState)> {
+        let (seq, state) = vm.begin_work()?;
+        let guard = Self { vm, seq: Some(seq) };
+        Ok((guard, state))
+    }
+
+    /// End the work and return `true` if the VM has none left in flight.
+    fn finish(mut self) -> bool {
+        self.seq.take().is_some_and(|seq| self.vm.end_work(seq))
     }
 }
 
 impl Drop for VmWorkGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.vm.end_work(self.seq);
+        if let Some(seq) = self.seq.take() {
+            self.vm.end_work(seq);
+        }
     }
 }
 
@@ -1300,6 +1310,7 @@ impl<'drm> GravityExecShared<'drm> {
         has_render: bool,
         batch_len: usize,
         is_microseq: bool,
+        vm_state: &VmWorkState,
     ) -> Result {
         // 1. Lock-free steady-state capacity check: only take `state.lock()` /
         //    `ready_queue.lock()` when the high-water mark grows beyond what is
@@ -1384,14 +1395,14 @@ impl<'drm> GravityExecShared<'drm> {
         let vm = queue.vm();
         let needs_compute_pool = has_compute
             && !matches!(self.chip.operand_pool, crate::hw::OperandPoolSpec::None)
-            && vm.operand_pool().is_none();
+            && !vm_state.has_operand_pool;
         // Render pools outlive the ASID, but a unified operand pool does not.
         let lost_unified_operand = matches!(
             self.chip.operand_pool,
             crate::hw::OperandPoolSpec::DeviceSharedUnified { .. }
-        ) && vm.unified_operand_key().is_none();
+        ) && !vm_state.has_unified_operand;
         let needs_render_pools =
-            has_render && (vm.render_pools().is_none() || lost_unified_operand);
+            has_render && (!vm_state.has_render_pools || lost_unified_operand);
         let needs_queue_init = {
             let q_inner = queue.lock_inner();
             match &q_inner.backend {
@@ -3796,11 +3807,10 @@ impl<'drm> GravityExecShared<'drm> {
         // `dma-coherent`, so unmapping an SG table invalidates the CPU caches of
         // the BO. If the fence signaled first, that could discard what userspace
         // wrote to the BO after waiting for it.
-        drop(_work_guard);
+        let vm_idle = _work_guard.finish();
         if let Some(ref pools_arc) = render_pools {
-            let vm = queue.vm();
-            if !vm.has_in_flight_work() {
-                pools_arc.lock().scratch.reclaim_idle(vm);
+            if vm_idle {
+                pools_arc.lock().scratch.reclaim_idle(queue.vm());
             }
         }
         drop(render_pools);
@@ -4204,7 +4214,7 @@ impl<'drm> GravityJob<'drm> {
         shared: Arc<GravityExecShared<'drm>>,
         queue: Arc<Queue<'drm>>,
         mut cmds: KVec<ParsedCmd>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, VmWorkState)> {
         let mut cl_count = 0usize;
         let mut rd_count = 0usize;
         for c in cmds.iter() {
@@ -4250,12 +4260,19 @@ impl<'drm> GravityJob<'drm> {
         // From here until the job retires the VM counts as busy, so the pool
         // shrinker leaves it alone. Give regions it evicted while the VM was
         // idle fresh pages now, in sleepable context, before any fence exists.
-        let work_guard = VmWorkGuard::acquire(queue.vm().clone())?;
-        queue.vm().repopulate_evicted()?;
-        shared.preprovision_for_submit(&queue, has_compute, has_render, batch_len, is_microseq)?;
+        let (work_guard, vm_state) = VmWorkGuard::acquire(queue.vm().clone())?;
+        queue.vm().repopulate_evicted(&vm_state)?;
+        shared.preprovision_for_submit(
+            &queue,
+            has_compute,
+            has_render,
+            batch_len,
+            is_microseq,
+            &vm_state,
+        )?;
         cmds.reverse();
         let queue_ref = Queue::acquire_job_ref(&queue);
-        Ok(Self {
+        let job = Self {
             shared,
             queue: Some(queue_ref),
             cmds,
@@ -4269,7 +4286,8 @@ impl<'drm> GravityJob<'drm> {
             has_render,
             reserved_batch_len: batch_len,
             jq_seqno: 0,
-        })
+        };
+        Ok((job, vm_state))
     }
 }
 
@@ -4414,7 +4432,6 @@ pub(crate) fn enqueue_submit_batch<'drm>(
     out_syncs: KVec<OutSync>,
     cmds: KVec<ParsedCmd>,
 ) -> Result {
-    let dmabuf_bos = queue.vm().snapshot_dmabuf_bos()?;
-    let job = GravityJob::new(shared.clone(), queue.clone(), cmds)?;
-    queue.submit_job(job, &dmabuf_bos, in_fences, out_syncs)
+    let (job, vm_state) = GravityJob::new(shared.clone(), queue.clone(), cmds)?;
+    queue.submit_job(job, &vm_state.dmabuf_bos, in_fences, out_syncs)
 }

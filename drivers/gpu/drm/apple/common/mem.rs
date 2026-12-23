@@ -57,8 +57,8 @@ pub(crate) struct DcpBuffer {
     piodma_mapped: bool,
 }
 
-// SAFETY: `DcpBuffer` uniquely owns its coherent DMA allocation and is only
-// accessed under `IomfbCore::state`.
+// SAFETY: `DcpBuffer` uniquely owns its coherent DMA allocation, which may be
+// accessed and freed from any thread.
 unsafe impl Send for DcpBuffer {}
 
 impl DcpBuffer {

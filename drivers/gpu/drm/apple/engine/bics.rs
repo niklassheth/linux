@@ -276,12 +276,11 @@ unsafe extern "C" fn bics_dma_read(
 ) -> c_int {
     let iomfb = unsafe { iomfb_ref(ctx) };
     match iomfb.bics_read_dma(block_id) {
-        Ok((buf, exact_len)) => {
-            // SAFETY: `buf.cpu_ptr()` is valid for `buf.mapped_size() >= exact_len` bytes.
-            let rc = unsafe { copy_cb(user_ctx, buf.cpu_ptr(), exact_len) };
-            drop(buf);
+        Ok(data) => {
+            // SAFETY: `data` is valid for reads of `data.len()` bytes.
+            let rc = unsafe { copy_cb(user_ctx, data.as_ptr(), data.len()) };
             if rc == 0 {
-                unsafe { *len_out = exact_len as u64 };
+                unsafe { *len_out = data.len() as u64 };
             }
             rc
         }

@@ -523,6 +523,35 @@ fn populate_swap_common(
     *out.presents_surface = u8::from(any_surface);
 }
 
+/// Host-side DMA buffers of the BICS calls, guarded by [`IomfbCore::bics_dma`].
+///
+/// A BICS call allocates, uses and frees its buffer under one hold of that lock.
+/// Whoever powers the engine down first takes the lock to clear `available`, so
+/// no buffer is ever mapped or unmapped on a gated DART.
+struct BicsDma {
+    /// The engine is running, so buffers may be mapped and unmapped.
+    available: bool,
+    /// Buffers of transfers that were abandoned before firmware reported them
+    /// finished, with their block ID. Firmware may still write to them, so they
+    /// stay mapped until the block's DMA is idle again or the engine is torn down.
+    abandoned: KVec<(u32, DcpBuffer)>,
+}
+
+impl BicsDma {
+    /// Returns `buf` if the transfer that used it finished, or abandons it if
+    /// the transfer failed in a way that leaves firmware's use of it unknown.
+    fn finish<T>(&mut self, block_id: u32, buf: DcpBuffer, res: Result<T>) -> Result<(T, DcpBuffer)> {
+        match res {
+            Ok(v) => Ok((v, buf)),
+            Err(e) => {
+                // Cannot fail: `bics_dma_begin` reserved the slot.
+                let _ = self.abandoned.push((block_id, buf), GFP_KERNEL);
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Proof that the caller holds [`IomfbCore::txn`].
 type TxnGuard<'a> = kernel::sync::MutexGuard<'a, SwapScratch>;
 
@@ -541,6 +570,11 @@ pub(crate) struct IomfbCore {
     txn: Mutex<SwapScratch>,
     #[pin]
     state: Mutex<KBox<IomfbState>>,
+    /// BICS DMA buffers. Taken before `txn`.
+    #[pin]
+    bics_dma: Mutex<BicsDma>,
+    /// Asks the holder of `bics_dma` to abandon a transfer it is polling.
+    bics_abort: AtomicBool,
     #[pin]
     ack_wq: CondVar,
     /// Dedicated work item executing deferred nested-RPC callbacks (e.g.
@@ -650,6 +684,14 @@ impl IomfbCore {
                 crashed: AtomicBool::new(false),
                 txn <- kernel::new_mutex!(scratch, "dcp_iomfb_txn"),
                 state <- kernel::new_mutex!(st, "dcp_iomfb"),
+                bics_dma <- kernel::new_mutex!(
+                    BicsDma {
+                        available: false,
+                        abandoned: KVec::new(),
+                    },
+                    "dcp_bics_dma"
+                ),
+                bics_abort: AtomicBool::new(false),
                 ack_wq <- kernel::new_condvar!("dcp_iomfb_wq"),
                 deferred_work <- new_work!("dcp_iomfb_deferred"),
                 alloc_work <- new_work!("dcp_iomfb_alloc"),
@@ -686,6 +728,7 @@ impl IomfbCore {
         }
         self.ack_wq.notify_all();
         self.cancel_deferred_work_sync();
+        self.stop_bics_dma().abandoned.clear();
 
         let _txn = self.txn.lock();
         let mut st = self.state.lock();
@@ -707,10 +750,20 @@ impl IomfbCore {
         self.ack_wq.notify_all();
     }
 
+    /// Ends any BICS transfer in progress and rejects further ones until
+    /// [`Self::set_online`]. Has to happen while the engine is still powered.
+    fn stop_bics_dma(&self) -> kernel::sync::MutexGuard<'_, BicsDma> {
+        self.bics_abort.store(true, Ordering::Release);
+        let mut dma = self.bics_dma.lock();
+        dma.available = false;
+        dma
+    }
+
     /// Stops accepting calls once the in-flight transaction has finished.
     /// Used before the coprocessor is parked: a call sent to a stopped
     /// coprocessor would never be answered.
     pub(crate) fn set_offline(&self) {
+        drop(self.stop_bics_dma());
         let _txn = self.txn.lock();
         self.state.lock().offline = true;
         self.ack_wq.notify_all();
@@ -718,8 +771,13 @@ impl IomfbCore {
 
     /// Accepts calls again after the coprocessor has (re)started.
     pub(crate) fn set_online(&self) {
-        let _txn = self.txn.lock();
-        self.state.lock().offline = false;
+        {
+            let _txn = self.txn.lock();
+            self.state.lock().offline = false;
+        }
+        let mut dma = self.bics_dma.lock();
+        dma.available = true;
+        self.bics_abort.store(false, Ordering::Release);
     }
 
     /// Allocates the 1 MiB IOMFB shmem window, sends `SET_SHMEM` on EP `0x37`,
@@ -1411,6 +1469,7 @@ impl IomfbCore {
     /// Quiesces IOMFB prior to retained engine retirement and stops accepting
     /// calls, all within one transaction.
     pub(crate) fn prepare_retained_sleep(&self) -> Result<()> {
+        drop(self.stop_bics_dma());
         let txn = self.txn.lock();
         let res = self.prepare_retained_sleep_locked(&txn);
         self.state.lock().offline = true;
@@ -1809,6 +1868,17 @@ impl IomfbCore {
         Ok(u32::from_le_bytes(out))
     }
 
+    /// Starts a BICS call that needs a DMA buffer. The buffer has to be freed
+    /// or abandoned before the returned guard is dropped.
+    fn bics_dma_begin(&self) -> Result<kernel::sync::MutexGuard<'_, BicsDma>> {
+        let mut dma = self.bics_dma.lock();
+        if !dma.available || self.crashed.load(Ordering::Acquire) {
+            return Err(ENODEV);
+        }
+        dma.abandoned.reserve(1, GFP_KERNEL)?;
+        Ok(dma)
+    }
+
     /// Uploads a single `A491` block with optional inline data and optional DMA payload.
     pub(crate) fn bics_upload_block(
         &self,
@@ -1819,35 +1889,41 @@ impl IomfbCore {
         dma_data: Option<&[u8]>,
     ) -> Result<u32> {
         let tags = self.bics_tags()?;
-        let _dma_buf: Option<DcpBuffer>;
-        let dma_desc = if let Some(bytes) = dma_data {
-            let mapped = (bytes.len() as u64)
-                .checked_next_multiple_of(IOMMU_PAGE_SIZE)
-                .ok_or(EINVAL)?;
-            if mapped == 0 || mapped > MAX_ALLOC_BUFFER_SIZE {
-                return Err(EINVAL);
-            }
-            let buf = DcpBuffer::alloc(self.ops.clone(), mapped)?;
-            // SAFETY: `buf.cpu_ptr()` is valid for `mapped >= bytes.len()` bytes.
-            unsafe {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cpu_ptr(), bytes.len());
-            }
-            let dva = buf.dva();
-            _dma_buf = Some(buf);
-            Some((dva, bytes.len() as u32))
-        } else {
-            _dma_buf = None;
-            None
+        const NAME: &str = "IOMFB::bics_set_block";
+        let Some(bytes) = dma_data else {
+            return self.bics_xfer_block_pkt(
+                tags.set_block,
+                NAME,
+                block_id,
+                sub,
+                params,
+                inline_data,
+                None,
+            );
         };
-        self.bics_xfer_block_pkt(
+        let mapped = (bytes.len() as u64)
+            .checked_next_multiple_of(IOMMU_PAGE_SIZE)
+            .ok_or(EINVAL)?;
+        if mapped == 0 || mapped > MAX_ALLOC_BUFFER_SIZE {
+            return Err(EINVAL);
+        }
+        let mut dma = self.bics_dma_begin()?;
+        let buf = DcpBuffer::alloc(self.ops.clone(), mapped)?;
+        // SAFETY: `buf.cpu_ptr()` is valid for `mapped >= bytes.len()` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cpu_ptr(), bytes.len());
+        }
+        let res = self.bics_xfer_block_pkt(
             tags.set_block,
-            "IOMFB::bics_set_block",
+            NAME,
             block_id,
             sub,
             params,
             inline_data,
-            dma_desc,
-        )
+            Some((buf.dva(), bytes.len() as u32)),
+        );
+        let (status, _buf) = dma.finish(block_id, buf, res)?;
+        Ok(status)
     }
 
     /// Uploads a TBICS block (`136` = `tbics_history`, `137` = `tbics_gain_map`)
@@ -1894,6 +1970,7 @@ impl IomfbCore {
         if mapped == 0 || mapped > MAX_ALLOC_BUFFER_SIZE {
             return Err(EINVAL);
         }
+        let mut dma = self.bics_dma_begin()?;
         let buf = DcpBuffer::alloc(self.ops.clone(), mapped)?;
         // SAFETY: zero newly allocated DMA buffer before firmware writes into it.
         unsafe {
@@ -1906,7 +1983,7 @@ impl IomfbCore {
         desc[5..8].fill(0xaa);
         desc[8..12].copy_from_slice(&(out.len() as u32).to_le_bytes());
 
-        let status = self.bics_xfer_block_pkt(
+        let res = self.bics_xfer_block_pkt(
             tags.read_tbics,
             "IOMFB::bics_read_tbics",
             block_id,
@@ -1914,7 +1991,8 @@ impl IomfbCore {
             &[],
             &desc,
             Some((buf.dva(), out.len() as u32)),
-        )?;
+        );
+        let (status, buf) = dma.finish(block_id, buf, res)?;
         if status == 0 {
             // SAFETY: `buf.cpu_ptr()` is valid for `mapped >= out.len()` bytes.
             unsafe {
@@ -1948,9 +2026,12 @@ impl IomfbCore {
     }
 
     /// Performs a full large-block async DMA read (`A498` -> `A497` -> allocate
-    /// DMA buffer -> `A495` -> poll `A497` + `D453`), returning the populated
-    /// [`DcpBuffer`] and exact byte length.
-    pub(crate) fn bics_read_dma(&self, block_id: u32) -> Result<(DcpBuffer, usize)> {
+    /// DMA buffer -> `A495` -> poll `A497` + `D453`), returning a copy
+    /// of the block.
+    ///
+    /// The copy lets the DMA buffer be freed here, under `bics_dma`. The caller
+    /// passes the data on to userspace, which may block for any length of time.
+    pub(crate) fn bics_read_dma(&self, block_id: u32) -> Result<KVVec<u8>> {
         let tags = self.bics_tags()?;
         let exact_size = self.bics_query_dma_size(block_id)?;
         if exact_size == 0 || exact_size > MAX_ALLOC_BUFFER_SIZE {
@@ -1960,11 +2041,16 @@ impl IomfbCore {
             .checked_next_multiple_of(IOMMU_PAGE_SIZE)
             .ok_or(EINVAL)?;
 
+        let mut dma = self.bics_dma_begin()?;
+
         // Ensure DMA engine for this block is idle before starting.
         let mut dma_idle = false;
         for _ in 0..1500 {
             if kernel::current!().signal_pending() {
                 return Err(EINTR);
+            }
+            if self.bics_abort.load(Ordering::Acquire) {
+                return Err(ENODEV);
             }
             let st = self.bics_poll_dma_status(tags, block_id)?;
             if st == 0 {
@@ -1979,7 +2065,10 @@ impl IomfbCore {
         if !dma_idle {
             return Err(ETIMEDOUT);
         }
+        // No transfer of this block is running any more.
+        dma.abandoned.retain(|(id, _)| *id != block_id);
 
+        let mut data = KVVec::with_capacity(exact_size as usize, GFP_KERNEL)?;
         let buf = DcpBuffer::alloc(self.ops.clone(), mapped_size)?;
         let dva = buf.dva();
 
@@ -1989,17 +2078,18 @@ impl IomfbCore {
         start_req[12..20].copy_from_slice(&dva.to_le_bytes());
         start_req[20..24].copy_from_slice(&(mapped_size as u32).to_le_bytes());
 
-        let start_status = {
+        let start_res = {
             let txn = self.txn.lock();
-            let resp: Le32 = self.call_typed(
+            self.call_typed::<_, Le32>(
                 &txn,
                 false,
                 tags.start_dma_read,
                 "IOMFB::bics_a495",
                 &start_req,
-            )?;
-            resp.get()
+            )
         };
+        let (start_resp, buf) = dma.finish(block_id, buf, start_res)?;
+        let start_status = start_resp.get();
         if start_status != 0 {
             pr_warn!(
                 "appledrm: engine {} BICS A495(blk={}) failed: {:#x}\n",
@@ -2010,11 +2100,29 @@ impl IomfbCore {
             return Err(EIO);
         }
 
-        // Poll A497 until 0 (D453 arrives inline on the final A497 poll).
+        // Firmware now writes to `buf` until it reports completion.
+        let res = self.bics_wait_dma_read(tags, block_id);
+        let ((), buf) = dma.finish(block_id, buf, res)?;
+        // SAFETY: `buf` is valid for `mapped_size >= exact_size` bytes and
+        // firmware has finished writing to it.
+        let src = unsafe { core::slice::from_raw_parts(buf.cpu_ptr(), exact_size as usize) };
+        data.extend_from_slice(src, GFP_KERNEL)?;
+        Ok(data)
+    }
+
+    /// Polls `A497` until the transfer started by `A495` has finished (`D453`
+    /// arrives inline on the final poll).
+    fn bics_wait_dma_read(&self, tags: crate::hw::BicsRpcTags, block_id: u32) -> Result<()> {
         for _ in 0..1500 {
+            if kernel::current!().signal_pending() {
+                return Err(EINTR);
+            }
+            if self.bics_abort.load(Ordering::Acquire) {
+                return Err(ENODEV);
+            }
             let st = self.bics_poll_dma_status(tags, block_id)?;
             if st == 0 {
-                return Ok((buf, exact_size as usize));
+                return Ok(());
             }
             if st != 5 {
                 pr_warn!(

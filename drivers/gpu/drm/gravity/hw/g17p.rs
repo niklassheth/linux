@@ -586,7 +586,10 @@ pub(crate) const TVB_SPEC_G17P: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
     fr_status_low_va: TVB_CONTEXT_BASE + 0x1a_8000,
     reserve_pages: 0x1020,
     block_id_skip_6: true,
-    growth_mode: TvbGrowthMode::FixedStep(10),
+    growth_mode: TvbGrowthMode::Doubling {
+        min_step: 10,
+        max_step: 64,
+    },
     first_grow_maint: false,
     reply_clears_context_word: true,
     reply_echoes_halt_count: false,

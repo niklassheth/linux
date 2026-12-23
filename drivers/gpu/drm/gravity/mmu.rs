@@ -74,6 +74,7 @@ use crate::{
     pool::{
         tvb::{
             CachedCompactTvb,
+            TvbBlockPages,
             MAX_ACTIVE_PB_SLOTS, //
         },
         VmRenderPools, //
@@ -1333,6 +1334,34 @@ pub(crate) struct VmComputeScratch {
     save_slot_in_use: u64,
 }
 
+/// Most memory that [`Vm::prealloc_tvb_blocks`] allocates for one job, to spread
+/// the cost of zeroing it over several submissions.
+const SPARE_TVB_BYTES_PER_JOB: usize = 4 << 20;
+
+/// TVB blocks allocated ahead of a VM's next mid-render growth, so that it doesn't
+/// have to be done while the GPU waits and the firmware lock is held.
+struct SpareTvbBlocks {
+    blocks: KVec<TvbBlockPages>,
+    block_size: usize,
+    /// How many blocks to keep, zero until the VM's TVB pool has grown once.
+    want: usize,
+}
+
+impl SpareTvbBlocks {
+    const fn new() -> Self {
+        Self {
+            blocks: KVec::new(),
+            block_size: 0,
+            want: 0,
+        }
+    }
+
+    #[inline]
+    fn missing(&self) -> usize {
+        self.want.saturating_sub(self.blocks.len())
+    }
+}
+
 struct VmInner<'drm> {
     pgtable: UatPageTable<'drm>,
     /// Optional per-VM upper root (`TTBAT[asid].ttb1`), active when `UpperRootPolicy::PerVmUpperTable`.
@@ -1355,6 +1384,7 @@ struct VmInner<'drm> {
     /// Pages for this VM's next unified operand pool, allocated ahead of taking
     /// the firmware lock. Always `None` while `unified_operand_key` is set.
     spare_operand_pages: Option<UnifiedOperandPages>,
+    spare_tvb: SpareTvbBlocks,
     render_pools: Option<Arc<Mutex<VmRenderPools>>>,
     /// PB slot owned by this VM when the chip ties PB slots to render grid pairs
     /// (`GridAllocSpec::pb_slot_per_render_pair`); freed when the VM drops.
@@ -1883,6 +1913,8 @@ pub(crate) struct VmWorkState {
     pub(crate) has_unified_operand: bool,
     /// The pages for the next unified operand pool are already allocated.
     has_spare_operand_pages: bool,
+    /// `(count, size)` of the spare TVB blocks which are not allocated yet.
+    missing_tvb_blocks: (usize, usize),
 }
 
 /// Name and process ID of the process that created a [`Vm`].
@@ -2066,6 +2098,7 @@ impl<'drm> Vm<'drm> {
                     operand_pool: None,
                     unified_operand_key: None,
                     spare_operand_pages: None,
+                    spare_tvb: SpareTvbBlocks::new(),
                     render_pools: None,
                     render_pb_slot: None,
                     compute_scratch: None,
@@ -2172,6 +2205,55 @@ impl<'drm> Vm<'drm> {
         Ok(())
     }
 
+    /// Set how many TVB blocks of `block_size` bytes to have ready for this VM's
+    /// next mid-render growth. They are allocated along with the following jobs.
+    pub(crate) fn set_spare_tvb_blocks(&self, want: usize, block_size: usize) {
+        let mut inner = self.inner.lock();
+        inner.spare_tvb.want = want;
+        inner.spare_tvb.block_size = block_size;
+    }
+
+    /// Take all TVB blocks set aside by [`Self::prealloc_tvb_blocks`].
+    pub(crate) fn take_spare_tvb_blocks(&self) -> KVec<TvbBlockPages> {
+        let blocks = core::mem::replace(&mut self.inner.lock().spare_tvb.blocks, KVec::new());
+        let pages: usize = blocks.iter().map(TvbBlockPages::num_pages).sum();
+        self.evictable_pages
+            .fetch_sub(pages as u64, Ordering::Relaxed);
+        blocks
+    }
+
+    /// Allocate some of the spare TVB blocks that this VM had missing according to
+    /// `state`. On failure, growing the pool has to allocate them instead.
+    fn prealloc_tvb_blocks(&self, state: &VmWorkState) -> Result {
+        let (missing, size) = state.missing_tvb_blocks;
+        if missing == 0 || size == 0 {
+            return Ok(());
+        }
+        let count = missing.min((SPARE_TVB_BYTES_PER_JOB / size).max(1));
+        let mut new = KVec::with_capacity(count, GFP_KERNEL)?;
+        for _ in 0..count {
+            new.push(TvbBlockPages::alloc(size)?, GFP_KERNEL)?;
+        }
+        // Declared after `new`, so that what other threads made redundant is freed
+        // off-lock.
+        let mut inner = self.inner.lock();
+        let spare = &mut inner.spare_tvb;
+        if spare.block_size != size {
+            return Ok(());
+        }
+        spare.blocks.reserve(count, GFP_KERNEL)?;
+        while spare.missing() != 0 {
+            let Some(block) = new.pop() else {
+                break;
+            };
+            // Counted first, as the shrinker subtracts what it finds in the list.
+            self.evictable_pages
+                .fetch_add(block.num_pages() as u64, Ordering::Relaxed);
+            let _ = spare.blocks.push_within_capacity(block);
+        }
+        Ok(())
+    }
+
     /// Reserve an exact VA range `[va, va + size)` inside this VM's kernel window.
     pub(crate) fn alloc_kernel_va_at(&self, va: u64, size: u64) -> Result {
         let end = va.checked_add(size).ok_or(EINVAL)?;
@@ -2223,9 +2305,9 @@ impl<'drm> Vm<'drm> {
         }
     }
 
-    /// Shrinker: if this VM has no work in flight, unmap and free the backing
-    /// of evictable regions until about `budget` pages are freed, keeping the
-    /// regions and their VA. Returns the number of pages freed.
+    /// Shrinker: if this VM has no work in flight, free its spare TVB blocks, then
+    /// unmap and free the backing of evictable regions until about `budget` pages
+    /// are freed, keeping the regions and their VA. Returns the number of pages freed.
     ///
     /// Runs in reclaim context: try-locks only, no allocation.
     fn evict_idle(&self, budget: u64) -> u64 {
@@ -2238,8 +2320,22 @@ impl<'drm> Vm<'drm> {
         let VmInner {
             pgtable,
             kernel_regions,
+            spare_tvb,
             ..
         } = &mut *guard;
+
+        // These were never mapped, so there is nothing to flush.
+        let mut spare_freed = 0u64;
+        while spare_freed < budget {
+            let Some(block) = spare_tvb.blocks.pop() else {
+                break;
+            };
+            spare_freed += block.num_pages() as u64;
+        }
+        self.evictable_pages
+            .fetch_sub(spare_freed, Ordering::Relaxed);
+        let budget = budget.saturating_sub(spare_freed);
+
         let resident = |r: &&mut KernelRegion| r.evictable && !r.pages.is_empty();
 
         // Break before make: unmap, flush the TLB, and only then free.
@@ -2252,7 +2348,7 @@ impl<'drm> Vm<'drm> {
             unmapped += reg.pages.len() as u64;
         }
         if unmapped == 0 {
-            return 0;
+            return spare_freed;
         }
         match self.slots.try_lookup_vm_asid(self.vm_id) {
             Some(asid) => crate::mem::tlbi_aside1os(asid),
@@ -2270,7 +2366,7 @@ impl<'drm> Vm<'drm> {
         }
         self.account_pages_removed(true, freed as usize);
         self.has_evicted.store(true, Ordering::Release);
-        freed
+        spare_freed + freed
     }
 
     /// Allocate and map fresh zeroed pages for one evicted region.
@@ -2294,13 +2390,15 @@ impl<'drm> Vm<'drm> {
     }
 
     /// Map fresh zeroed pages into every region the shrinker evicted, and set
-    /// aside the pages for a unified operand pool if the job will need one.
+    /// aside the pages for a unified operand pool if the job will need one, and
+    /// for the next growth of the TVB pool.
     ///
     /// Called at job creation with the job's work guard held, so the shrinker
     /// leaves this VM alone until the job retires. The caller must not hold the
     /// firmware lock.
     pub(crate) fn repopulate_evicted(&self, state: &VmWorkState) -> Result {
         self.prealloc_unified_operand(state)?;
+        let _ = self.prealloc_tvb_blocks(state);
         if !self.has_evicted.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -2926,13 +3024,34 @@ impl<'drm> Vm<'drm> {
             pages.push(page, GFP_KERNEL)?;
             phys_addrs.push(phys, GFP_KERNEL)?;
         }
+        self.map_region_pages(va, pages, &phys_addrs, evictable, true)
+    }
+
+    /// Map `pages`, whose physical addresses are `phys_addrs`, at the already
+    /// validated `va` in the primary page table as a new [`KernelRegion`].
+    ///
+    /// Without `flush`, the caller has to flush the TLB.
+    fn map_region_pages(
+        &self,
+        va: u64,
+        pages: KVVec<KernelPage>,
+        phys_addrs: &[u64],
+        evictable: bool,
+        flush: bool,
+    ) -> Result {
+        let num_pages = pages.len();
+        let size = num_pages * uat::PAGE_SIZE;
         crate::mem::dmb_oshst();
 
         let iommu_prot = user_leaf_iommu_prot(true, true).ok_or(EINVAL)?;
-        let asid = self.slots.lookup_vm_asid(self.vm_id);
+        let asid = if flush {
+            self.slots.lookup_vm_asid(self.vm_id)
+        } else {
+            None
+        };
         let mut inner = self.inner.lock();
         inner.kernel_regions.reserve(1, GFP_KERNEL)?;
-        map_page_list(&mut inner.pgtable, va, &phys_addrs, iommu_prot)?;
+        map_page_list(&mut inner.pgtable, va, phys_addrs, iommu_prot)?;
         if let Some(a) = asid {
             crate::mem::tlbi_va_range(a, va, size as u64);
         }
@@ -3659,6 +3778,37 @@ impl<'drm> Vm<'drm> {
         self.map_new_region(va, size, init_data, false, evictable)
     }
 
+    /// Map already allocated zeroed `pages`, whose physical addresses are
+    /// `phys_addrs`, as a render region in the primary page table.
+    ///
+    /// Does not flush the TLB, so that mapping several regions takes one flush. The
+    /// caller has to do it before the GPU accesses any of them.
+    pub(crate) fn map_render_pages_noflush(
+        &self,
+        va: u64,
+        pages: KVVec<KernelPage>,
+        phys_addrs: &[u64],
+    ) -> Result {
+        if PAGE_SIZE != uat::PAGE_SIZE
+            || pages.is_empty()
+            || pages.len() != phys_addrs.len()
+            || (va & uat::PAGE_OFFSET_MASK) != 0
+            || matches!(
+                self.uat_cfg.upper_root,
+                UpperRootPolicy::PerVmUpperTable { .. }
+            )
+        {
+            return Err(EINVAL);
+        }
+        let end = va
+            .checked_add((pages.len() * uat::PAGE_SIZE) as u64)
+            .ok_or(EINVAL)?;
+        if !self.is_valid_render_va(va, end) {
+            return Err(EINVAL);
+        }
+        self.map_region_pages(va, pages, phys_addrs, false, false)
+    }
+
     /// Unmap and release a previously allocated render region (e.g. LRU geometry eviction).
     pub(crate) fn unmap_and_free_render_region(&self, va: u64, size: usize) -> Result {
         let asid = self.slots.lookup_vm_asid(self.vm_id);
@@ -4072,6 +4222,7 @@ impl<'drm> Vm<'drm> {
             has_render_pools: inner.render_pools.is_some(),
             has_unified_operand: inner.unified_operand_key.is_some(),
             has_spare_operand_pages: inner.spare_operand_pages.is_some(),
+            missing_tvb_blocks: (inner.spare_tvb.missing(), inner.spare_tvb.block_size),
         };
         Ok((seq, state))
     }

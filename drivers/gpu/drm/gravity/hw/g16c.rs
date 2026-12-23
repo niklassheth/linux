@@ -797,7 +797,10 @@ pub(crate) const TVB_SPEC_G16: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
     fr_status_low_va: 0,
     reserve_pages: 6579 * TVB_PAGES_PER_BLOCK,
     block_id_skip_6: false,
-    growth_mode: TvbGrowthMode::FixedStep(32),
+    growth_mode: TvbGrowthMode::Doubling {
+        min_step: 32,
+        max_step: 256,
+    },
     first_grow_maint: true,
     reply_clears_context_word: false,
     reply_echoes_halt_count: false,

@@ -831,10 +831,29 @@ impl OperandPoolSpec {
 /// TVB mid-render growth strategy.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TvbGrowthMode {
-    /// Fixed block increment (e.g. `+10` blocks on `G16S`/`G16C`/`G17P`/`G17G`).
-    FixedStep(u32),
+    /// 2× geometric expansion, by at least `min_step` and at most `max_step` blocks.
+    Doubling { min_step: u32, max_step: u32 },
     /// 3× geometric expansion with backoff (`G16G`).
     Geometric3x,
+}
+
+impl TvbGrowthMode {
+    /// Number of blocks to add to a pool of `blocks` if they are already allocated.
+    pub(crate) fn step(self, blocks: u32) -> u32 {
+        match self {
+            Self::Doubling { min_step, max_step } => blocks.clamp(min_step, max_step),
+            Self::Geometric3x => blocks.saturating_mul(2),
+        }
+    }
+
+    /// Number of blocks to add to a pool of `blocks` if they have to be allocated
+    /// while the GPU waits for them.
+    pub(crate) fn inline_step(self, blocks: u32) -> u32 {
+        match self {
+            Self::Doubling { min_step, .. } => min_step,
+            Self::Geometric3x => self.step(blocks),
+        }
+    }
 }
 
 /// Compact-aperture ParameterManager / TVB sizing & protocol parameters (`G16`/`G17`).

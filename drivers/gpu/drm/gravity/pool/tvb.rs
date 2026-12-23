@@ -54,7 +54,6 @@ use crate::{
     hw::{
         regs::uat,
         CompactTvbSpec,
-        TvbGrowthMode,
         TvbSpec, //
     },
     mem::dsb_sy,
@@ -77,6 +76,42 @@ const PB_WINDOW_VA: u64 = crate::fw::proto::layout::FW_VA_BASE + 0x015e_8000;
 /// Timeout waiting for firmware to converge `ParameterManager` after `TvbGrowthReply`.
 const TVB_GROWTH_TIMEOUT_MS: i64 = 5_000;
 
+/// Most memory set aside for the next growth of one VM's pool.
+const MAX_SPARE_BYTES: u64 = 32 << 20;
+
+/// Zeroed pages for one TVB block, which are not mapped yet.
+///
+/// VMs which had to grow their pool keep some of these for the next time, see
+/// [`Vm::set_spare_tvb_blocks`].
+pub(crate) struct TvbBlockPages {
+    pages: KVVec<crate::mmu::KernelPage>,
+    phys: KVVec<u64>,
+}
+
+impl TvbBlockPages {
+    /// Allocate `size` bytes. Slow, so avoid calling this with the firmware lock held.
+    pub(crate) fn alloc(size: usize) -> Result<Self> {
+        let num_pages = size / uat::PAGE_SIZE;
+        let mut pages: KVVec<crate::mmu::KernelPage> = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
+        let mut phys: KVVec<u64> = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
+        for _ in 0..num_pages {
+            let pg = crate::mmu::KernelPage::alloc_zeroed()?;
+            let pa = pg.phys();
+            if (pa & !uat::PTE_ADDR_MASK) != 0 {
+                return Err(ERANGE);
+            }
+            pages.push(pg, GFP_KERNEL)?;
+            phys.push(pa, GFP_KERNEL)?;
+        }
+        Ok(Self { pages, phys })
+    }
+
+    #[inline]
+    pub(crate) fn num_pages(&self) -> usize {
+        self.pages.len()
+    }
+}
+
 /// Persistent kernel-owned `TTBR1` physical backing pages for one upper-root
 /// compact TVB region (`gpu_aux`, `gpu_scene_base`, `extra_control_regions`, or
 /// a 512 KiB TVB block). Preserved intact across ASID eviction/reattachment so
@@ -88,17 +123,13 @@ pub(crate) struct PersistentUpperRegion {
 }
 
 impl PersistentUpperRegion {
+    fn new(va: u64, block: TvbBlockPages) -> Self {
+        let TvbBlockPages { pages, phys } = block;
+        Self { va, pages, phys }
+    }
+
     fn alloc(va: u64, size: usize) -> Result<Self> {
-        let num_pages = size / uat::PAGE_SIZE;
-        let mut pages: KVVec<crate::mmu::KernelPage> = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
-        let mut phys: KVVec<u64> = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
-        for _ in 0..num_pages {
-            let pg = crate::mmu::KernelPage::alloc_zeroed()?;
-            let pa = pg.phys();
-            pages.push(pg, GFP_KERNEL)?;
-            phys.push(pa, GFP_KERNEL)?;
-        }
-        Ok(Self { va, pages, phys })
+        Ok(Self::new(va, TvbBlockPages::alloc(size)?))
     }
 
     #[inline]
@@ -1282,6 +1313,33 @@ impl TvbPool {
         }
     }
 
+    /// Map `block` at a new compact VA and add it to `self.block_ids`.
+    ///
+    /// The caller has to flush the TLB before telling firmware about it.
+    fn map_new_block(&mut self, vm: &Vm<'_>, c: &CompactTvbSpec, block: TvbBlockPages) -> Result {
+        // Reserve first, so that nothing can fail once the block is mapped.
+        self.block_ids.reserve(1, GFP_KERNEL)?;
+        if c.uses_upper_root {
+            self.upper_regions.reserve(1, GFP_KERNEL)?;
+        }
+        let va = vm.alloc_compact_tvb_va(c.block_stride, c.page_size)?;
+        let mapped = if c.uses_upper_root {
+            let reg = PersistentUpperRegion::new(va, block);
+            vm.map_existing_render_pages(va, &reg.phys, true).map(|()| {
+                let _ = self.upper_regions.push_within_capacity(reg);
+            })
+        } else {
+            vm.map_render_pages_noflush(va, block.pages, &block.phys)
+        };
+        if let Err(e) = mapped {
+            vm.free_compact_va(va, c.block_stride);
+            return Err(e);
+        }
+        let raw_id = ((va - TVB_CONTEXT_BASE) / c.page_size) as u32;
+        let _ = self.block_ids.push_within_capacity(raw_id);
+        Ok(())
+    }
+
     /// Service a live mid-render [`TvbGrowthRequest`] according to `self.spec`.
     #[expect(dead_code)]
     pub(crate) fn grow_mid_render(
@@ -1326,87 +1384,58 @@ impl TvbPool {
         let list_cap = ((c.block_list_size / 8) as u32)
             .min((c.page_list_size / (4 * c.pages_per_block as usize)) as u32);
         let growth_cap = self.max_blocks.saturating_sub(1).min(list_cap);
-        let target_blocks = match c.growth_mode {
-            TvbGrowthMode::FixedStep(step) => old_blocks.saturating_add(step).min(growth_cap),
-            TvbGrowthMode::Geometric3x => old_blocks.saturating_mul(3).min(growth_cap),
-        };
-        let additional = target_blocks.saturating_sub(old_blocks);
+        let room = growth_cap.saturating_sub(old_blocks);
 
+        // The GPU is stalled until the reply, and the firmware lock is held. Use the
+        // blocks set aside at job creation, and allocate only as many as it takes to
+        // make growing worthwhile if there are not enough of them.
+        let mut spare = vm.take_spare_tvb_blocks();
+        let count = c
+            .growth_mode
+            .inline_step(old_blocks)
+            .max(spare.len() as u32)
+            .min(room);
+        let first_new = self.block_ids.len();
         let mut granted = 0u32;
-        if additional > 0 {
-            let _ = self.block_ids.reserve(additional as usize, GFP_KERNEL);
-            let mut new_ids = KVec::new();
-            let mut new_raw_ids = KVec::new();
-            for _ in 0..additional {
-                let Ok(block_va) = vm.alloc_compact_tvb_va(c.block_stride, c.page_size) else {
-                    break;
-                };
-                if c.uses_upper_root {
-                    let Ok(reg) = PersistentUpperRegion::alloc(block_va, c.block_size as usize) else {
-                        vm.free_compact_va(block_va, c.block_stride);
-                        break;
-                    };
-                    if vm.map_existing_render_pages(reg.va, &reg.phys, true).is_err() {
-                        vm.free_compact_va(block_va, c.block_stride);
-                        break;
-                    }
-                    if self.upper_regions.push(reg, GFP_KERNEL).is_err() {
-                        vm.unmap_existing_render_pages(block_va, c.block_size as usize);
-                        vm.free_compact_va(block_va, c.block_stride);
-                        break;
-                    }
-                } else if vm
-                    .alloc_and_map_render_region(block_va, c.block_size as usize, None)
-                    .is_err()
-                {
-                    vm.free_compact_va(block_va, c.block_stride);
-                    break;
-                }
-                let id_root_tag = if c.uses_upper_root {
-                    TVB_UPPER_ROOT_ID_TAG
-                } else {
-                    0
-                };
-                let raw_id = ((block_va - TVB_CONTEXT_BASE) / c.page_size) as u32;
-                let block_id = raw_id | id_root_tag;
-                if new_ids.push(block_id, GFP_KERNEL).is_err()
-                    || new_raw_ids.push(raw_id, GFP_KERNEL).is_err()
-                {
-                    if c.uses_upper_root {
-                        vm.unmap_existing_render_pages(block_va, c.block_size as usize);
-                        let _ = self.upper_regions.pop();
-                    } else {
-                        let _ = vm.unmap_and_free_render_region(block_va, c.block_size as usize);
-                    }
-                    vm.free_compact_va(block_va, c.block_stride);
-                    break;
-                }
-                granted += 1;
+        while granted < count {
+            let block = match spare.pop() {
+                Some(block) => Ok(block),
+                None => TvbBlockPages::alloc(c.block_size as usize),
+            };
+            if block.and_then(|b| self.map_new_block(vm, &c, b)).is_err() {
+                break;
             }
-            if granted > 0 {
-                crate::mem::tlbi_aside1os(asid);
-                let mut append_bytes = KVVec::new();
-                append_bytes.extend_with((granted as usize) * 8, 0, GFP_KERNEL)?;
-                for (i, &bid) in new_ids.iter().enumerate() {
-                    put_u64(&mut append_bytes, i * 8, u64::from(bid));
-                }
-                fw.write_fw_bytes(
-                    self.block_list_va + u64::from(old_blocks) * 8,
-                    &append_bytes,
-                )?;
-                dsb_sy();
-                let new_total = old_blocks + granted;
-                fw.write_fw_u64(
-                    self.block_control_va,
-                    u64::from(new_total) | (u64::from(new_total) << 32),
-                )?;
-                dsb_sy();
-                self.blocks = new_total;
-                for &raw_id in new_raw_ids.iter() {
-                    let _ = self.block_ids.push(raw_id, GFP_KERNEL);
-                }
-            }
+            granted += 1;
         }
+        if granted > 0 {
+            crate::mem::tlbi_aside1os(asid);
+            let id_root_tag = if c.uses_upper_root {
+                TVB_UPPER_ROOT_ID_TAG
+            } else {
+                0
+            };
+            let mut entry_va = self.block_list_va + u64::from(old_blocks) * 8;
+            for &raw_id in self.block_ids[first_new..].iter() {
+                fw.write_fw_u64(entry_va, u64::from(raw_id | id_root_tag))?;
+                entry_va += 8;
+            }
+            dsb_sy();
+            let new_total = old_blocks + granted;
+            fw.write_fw_u64(
+                self.block_control_va,
+                u64::from(new_total) | (u64::from(new_total) << 32),
+            )?;
+            dsb_sy();
+            self.blocks = new_total;
+        }
+        // A pool that overflowed once is likely to do so again.
+        let next_step = c
+            .growth_mode
+            .step(self.blocks)
+            .min(growth_cap.saturating_sub(self.blocks))
+            .min((MAX_SPARE_BYTES / c.block_size) as u32);
+        vm.set_spare_tvb_blocks(next_step as usize, c.block_size as usize);
+
         let success = granted > 0;
         let mut reply_req = *req;
         if c.reply_clears_context_word {
@@ -1444,10 +1473,16 @@ impl TvbPool {
                 if fw_pages == expected_pages && fw_blocks == expected_blocks {
                     break;
                 }
-                if start.elapsed().as_millis() >= TVB_GROWTH_TIMEOUT_MS {
+                let elapsed = start.elapsed();
+                if elapsed.as_millis() >= TVB_GROWTH_TIMEOUT_MS {
                     return Err(ETIMEDOUT);
                 }
-                fsleep(Delta::from_micros(100));
+                // Firmware normally takes the blocks right after the reply.
+                fsleep(Delta::from_micros(match elapsed.as_micros_ceil() {
+                    0..=100 => 10,
+                    101..=1000 => 20,
+                    _ => 100,
+                }));
             }
         }
         Ok(true)

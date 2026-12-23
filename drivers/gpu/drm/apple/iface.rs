@@ -27,10 +27,17 @@ pub(crate) struct RefreshIntervals {
 }
 
 impl RefreshIntervals {
+    /// Longest believable refresh interval: one second. The driver generates
+    /// vblanks at the maximum interval while a panel idles in VRR mode.
+    const MAX_INTERVAL: u64 = 24_000_000;
+
     /// Returns `true` if the intervals describe a valid VRR range.
     #[inline]
     pub(crate) const fn is_valid_vrr(&self) -> bool {
-        self.minimum != 0 && self.maximum > self.minimum && self.step != 0
+        self.minimum != 0
+            && self.maximum > self.minimum
+            && self.maximum <= Self::MAX_INTERVAL
+            && self.step != 0
     }
 
     /// Returns `true` if a mode with frame period `period_nclks` runs at the

@@ -2411,6 +2411,7 @@ const fn make_g13_g14_boot(abi: ChipAbi, clusters: u8, max_power_mw: u32) -> Boo
         region_c_defaults: &[],
         primary_status_defaults: &[],
         power_spec: PowerSpec::FirmwareAutonomous,
+        submission_counters: None,
         default_max_pstate: 10,
         opp_promote_group5_row6: false,
         default_core_mask: None,

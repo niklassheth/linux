@@ -658,6 +658,7 @@ pub(crate) const BOOT_PROFILE_G17P: BootProfile = BootProfile {
         ptd_update_base: 0x3_003d_0000,
         dcs_base: 0x2_2040_0000,
     }),
+    submission_counters: None,
     default_max_pstate: 10,
     opp_promote_group5_row6: false,
     default_core_mask: Some(0x3d),

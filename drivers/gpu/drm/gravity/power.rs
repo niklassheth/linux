@@ -23,8 +23,10 @@ use kernel::{
     sync::{
         aref::ARef,
         new_mutex,
+        new_spinlock,
         Arc,
-        Mutex, //
+        Mutex,
+        SpinLock, //
     },
     time::{
         delay::fsleep,
@@ -51,7 +53,8 @@ use crate::{
         ChipConfig,
         DvfsPmpProfile,
         PowerSpec, //
-    }, //
+    },
+    mem::CachedFwPtr, //
 };
 
 const PMP_DVFS_TAG_BIT61: u64 = 1u64 << 61;
@@ -80,6 +83,36 @@ impl Drop for RuntimePmGuard {
                 let _ = bindings::pm_runtime_put_autosuspend(raw);
             }
         }
+    }
+}
+
+/// Host copy of the submission counters firmware reads from `RegionC`.
+///
+/// The host is their only writer. The pages may be mapped non-cacheable, where
+/// atomic read-modify-write is not available, so the values live here and are
+/// stored whole under the spinlock.
+struct SubmissionCounters {
+    pending: u32,
+    total: u32,
+    pending_ptr: CachedFwPtr,
+    total_ptr: CachedFwPtr,
+}
+
+/// Power reference held by one job from submission until the GPU has retired it.
+///
+/// Keeps the power domain up and counts the job's commands as pending, which
+/// stops firmware from powering the GPU off between dependent commands.
+pub(crate) struct JobPowerGuard {
+    power: Arc<PowerController>,
+    count: u32,
+    _pm: RuntimePmGuard,
+}
+
+impl Drop for JobPowerGuard {
+    fn drop(&mut self) {
+        let mut c = self.power.submissions.lock();
+        c.pending = c.pending.wrapping_sub(self.count);
+        c.pending_ptr.write_u32_fast(c.pending);
     }
 }
 
@@ -186,6 +219,8 @@ pub(crate) struct PowerController {
     submit_count: AtomicU32,
     #[pin]
     state: Mutex<PowerState>,
+    #[pin]
+    submissions: SpinLock<SubmissionCounters>,
     #[pin]
     idle_work: DelayedWork<PowerController>,
 }
@@ -412,6 +447,18 @@ impl PowerController {
             PowerSpec::HostDvfsAndPmpPtd(ref prof) => PtdIo::map(prof),
             PowerSpec::FirmwareAutonomous | PowerSpec::PmpActivityVoteOnly => None,
         };
+        // The mapping stays valid for as long as `firmware` is alive, which this
+        // controller guarantees by holding a reference to it.
+        let submissions = {
+            let fw = firmware.lock();
+            let spec = chip.boot_profile.submission_counters;
+            SubmissionCounters {
+                pending: 0,
+                total: 0,
+                pending_ptr: fw.cache_fw_u32(spec.map_or(0, |s| s.pending_va)),
+                total_ptr: fw.cache_fw_u32(spec.map_or(0, |s| s.total_va)),
+            }
+        };
         let now = Instant::<Monotonic>::now();
         Arc::pin_init(
             try_pin_init!(PowerController {
@@ -438,6 +485,7 @@ impl PowerController {
                     last_pmp_refresh: now,
                     stopped: false,
                 }),
+                submissions <- new_spinlock!(submissions),
                 idle_work <- new_delayed_work!("gravity_dvfs_idle"),
             }),
             GFP_KERNEL,
@@ -528,6 +576,23 @@ impl PowerController {
         to_result(unsafe { bindings::pm_runtime_resume_and_get(raw) })?;
         Ok(RuntimePmGuard {
             dev: Some(self.pdev.clone()),
+        })
+    }
+
+    /// Take the power reference for a job of `count` commands about to be kicked.
+    pub(crate) fn job_get(self: &Arc<Self>, count: usize) -> Result<JobPowerGuard> {
+        let pm = self.runtime_get()?;
+        let count = count as u32;
+        let mut c = self.submissions.lock();
+        c.pending = c.pending.wrapping_add(count);
+        c.total = c.total.wrapping_add(count);
+        c.total_ptr.write_u32_fast(c.total);
+        c.pending_ptr.write_u32_fast(c.pending);
+        drop(c);
+        Ok(JobPowerGuard {
+            power: self.clone(),
+            count,
+            _pm: pm,
         })
     }
 

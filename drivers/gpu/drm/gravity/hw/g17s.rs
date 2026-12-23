@@ -91,6 +91,7 @@ use crate::{
         ScheduledProfile,
         ScratchSpec,
         SksmSpec,
+        SubmissionCounterSpec,
         SubmissionModel,
         TimestampSpec,
         TvbGrowthMode,
@@ -940,6 +941,12 @@ pub(crate) const DOORBELLS_G17S: DoorbellMap = DoorbellMap {
     start_ctrl_msg: Some(0x0089_0000_0000_0000),
 };
 
+/// Submission counters in the macOS 27.3 `RegionC` layout (`+0x94`, `+0x98`).
+pub(crate) const SUBMISSION_COUNTERS_G17S: SubmissionCounterSpec = SubmissionCounterSpec {
+    pending_va: init_layout::REGION_C_VA + 0x94,
+    total_va: init_layout::REGION_C_VA + 0x98,
+};
+
 /// Boot & DVFS/PMP profile for M5 Pro (`T6050` / `G17S`, 2 clusters / 20 cores, 14 P-states).
 pub(crate) const BOOT_PROFILE_G17S: BootProfile = BootProfile {
     abi: ChipAbi::G17S,
@@ -978,6 +985,7 @@ pub(crate) const BOOT_PROFILE_G17S: BootProfile = BootProfile {
         ptd_update_base: 0x2_8425_0000,
         dcs_base: 0x22_2010_4000,
     }),
+    submission_counters: Some(SUBMISSION_COUNTERS_G17S),
     default_max_pstate: (boot_tables::PSTATES - 1) as u32,
     opp_promote_group5_row6: false,
     default_core_mask: None,

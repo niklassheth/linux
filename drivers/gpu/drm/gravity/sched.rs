@@ -96,8 +96,8 @@ use crate::{
     },
     pool::VmRenderPools,
     power::{
-        PowerController,
-        RuntimePmGuard, //
+        JobPowerGuard,
+        PowerController, //
     },
     queue::{
         Queue,
@@ -674,7 +674,7 @@ struct ActiveJob<'drm> {
     queue: QueueJobRef<'drm>,
     asid: u16,
     _work_guard: VmWorkGuard<'drm>,
-    _pm_guard: RuntimePmGuard,
+    _power_guard: JobPowerGuard,
     has_compute: bool,
     has_render: bool,
     is_microseq: bool,
@@ -743,7 +743,7 @@ impl ActiveJob<'_> {
 struct QuarantinedJob<'drm> {
     _asid: u16,
     _work_guard: VmWorkGuard<'drm>,
-    _pm_guard: RuntimePmGuard,
+    _power_guard: JobPowerGuard,
     _queue: QueueJobRef<'drm>,
 }
 
@@ -1675,7 +1675,7 @@ impl<'drm> GravityExecShared<'drm> {
                     );
                     continue;
                 }
-                let pm_guard = match self.power.runtime_get() {
+                let power_guard = match self.power.job_get(batch_len) {
                     Ok(g) => g,
                     Err(e) => {
                         if let Some(a) = acq_opt {
@@ -1708,7 +1708,7 @@ impl<'drm> GravityExecShared<'drm> {
                             Err(e) => {
                                 drop(fw);
                                 self.release_submit_reservation(res_len);
-                                drop(pm_guard);
+                                drop(power_guard);
                                 push_failed_imm(
                                     &mut failed_imm,
                                     FailedImmediateJob {
@@ -1730,7 +1730,7 @@ impl<'drm> GravityExecShared<'drm> {
                     && st.active.reserve(1, GFP_NOWAIT).is_err()
                 {
                     self.release_submit_reservation(res_len);
-                    drop(pm_guard);
+                    drop(power_guard);
                     let _ = self.slots.unpin_vm_asid(acq.asid, vm.id());
                     push_failed_imm(
                         &mut failed_imm,
@@ -1754,7 +1754,7 @@ impl<'drm> GravityExecShared<'drm> {
                     queue,
                     asid: acq.asid,
                     _work_guard: work_guard,
-                    _pm_guard: pm_guard,
+                    _power_guard: power_guard,
                     has_compute,
                     has_render,
                     is_microseq,
@@ -3518,7 +3518,7 @@ impl<'drm> GravityExecShared<'drm> {
                 let q = QuarantinedJob {
                     _asid: job.asid,
                     _work_guard: job._work_guard,
-                    _pm_guard: job._pm_guard,
+                    _power_guard: job._power_guard,
                     _queue: job.queue,
                 };
                 if let Err(e) = to_quarantine.push_within_capacity(q) {
@@ -3813,7 +3813,7 @@ impl<'drm> GravityExecShared<'drm> {
     /// forward progress for [`SCHED_TIMEOUT_MS`].
     ///
     /// Security invariant: GPU hangs are unrecoverable — mark firmware crashed
-    /// and QUARANTINE every in-flight job's `(asid, work_guard, pm_guard)`
+    /// and QUARANTINE every in-flight job's `(asid, work_guard, power_guard)`
     /// instead of releasing its pages or recycling its ASID while hung
     /// shaders/DMA may still be referencing them. Queued jobs that never kicked
     /// any hardware flight are finished cleanly with `ETIMEDOUT`.
@@ -3960,7 +3960,7 @@ impl<'drm> GravityExecShared<'drm> {
             let q = QuarantinedJob {
                 _asid: job.asid,
                 _work_guard: job._work_guard,
-                _pm_guard: job._pm_guard,
+                _power_guard: job._power_guard,
                 _queue: job.queue,
             };
             if let Err(err) = to_quarantine.push_within_capacity(q) {

@@ -304,6 +304,7 @@ pub(crate) const BOOT_PROFILE_G17C: BootProfile = BootProfile {
         ptd_update_base: 0x2_8425_0000,
         dcs_base: 0x22_2010_4000,
     }),
+    submission_counters: Some(g17s::SUBMISSION_COUNTERS_G17S),
     default_max_pstate: (g17s::boot_tables::PSTATES - 1) as u32,
     opp_promote_group5_row6: false,
     default_core_mask: None,

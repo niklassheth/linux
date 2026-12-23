@@ -2578,6 +2578,7 @@ pub(crate) const BOOT_PROFILE_G16G: BootProfile = BootProfile {
     region_c_defaults: REGION_C_DEFAULTS,
     primary_status_defaults: &[],
     power_spec: PowerSpec::PmpActivityVoteOnly,
+    submission_counters: None,
     default_max_pstate: 10,
     opp_promote_group5_row6: false,
     default_core_mask: None,

@@ -979,6 +979,18 @@ pub(crate) enum PowerSpec {
     HostDvfsAndPmpPtd(DvfsPmpProfile),
 }
 
+/// Firmware VAs of the host-owned submission counters in `RegionC`.
+///
+/// Firmware reads them to decide whether the GPU may be powered off once it
+/// runs out of work.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct SubmissionCounterSpec {
+    /// Commands submitted and not yet retired.
+    pub(crate) pending_va: u64,
+    /// Commands submitted since boot.
+    pub(crate) total_va: u64,
+}
+
 /// Static per-variant `HardwareData` and `PowerController` parameters for `G16S`/`G16C`.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct G16HwDataSpec {
@@ -1017,6 +1029,8 @@ pub(crate) struct BootProfile {
     pub(crate) region_c_defaults: &'static [(usize, u32)],
     pub(crate) primary_status_defaults: &'static [(usize, u32)],
     pub(crate) power_spec: PowerSpec,
+    /// Submission counters the host must maintain, where their location is known.
+    pub(crate) submission_counters: Option<SubmissionCounterSpec>,
     /// Fallback maximum P-state index when the device tree exposes `<= 1` OPP.
     pub(crate) default_max_pstate: u32,
     /// Promote OPP ladder group 5 branch B from row 5 to row 6 when active (`G16S`/`G16C`).

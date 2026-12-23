@@ -19,6 +19,7 @@ pub(crate) mod lifecycle;
 pub(crate) mod os_parser;
 
 use core::ffi::c_void;
+use core::mem::ManuallyDrop;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -159,13 +160,35 @@ impl rtkit::Operations for DcpRtkitOps {
 /// How long firmware gets to announce its sink after output power-on.
 const SINK_ANNOUNCE_TIMEOUT_MS: u32 = 2000;
 
-/// Send-side handle to the engine's RTKit client: null whenever no client
-/// exists (before probe finishes and from shutdown on).
-struct RtkitTxPtr(*const rtkit::RtKit<DcpRtkitOps>);
+/// Send-only handle to an engine's RTKit client.
+///
+/// The lifecycle methods of [`rtkit::RtKit`] take `Pin<&mut Self>` and some of
+/// them wait for firmware, which meanwhile exchanges messages with the AFK and
+/// IOMFB endpoints. Those sends cannot borrow the client that is being woken or
+/// parked, nor wait for its lock without deadlocking the receive path. They go
+/// through this separate handle instead, which never refers to the owned `RtKit`
+/// value: only the C client behind both is shared, and that supports sending
+/// concurrently with any lifecycle call except its destruction.
+struct RtkitSender(ManuallyDrop<rtkit::RtKit<DcpRtkitOps>>);
 
-// SAFETY: the pointer is only dereferenced under `EngineTransportBridge::rtkit_tx`,
-// and `RtKit` message sends are safe from any thread.
-unsafe impl Send for RtkitTxPtr {}
+impl RtkitSender {
+    /// Creates a send handle for the client owned by `rtk`.
+    ///
+    /// # Safety
+    ///
+    /// The handle must be dropped before `rtk` is.
+    unsafe fn new(rtk: &rtkit::RtKit<DcpRtkitOps>) -> Self {
+        // SAFETY: `rtk` is valid for reads. `RtKit` consists of raw pointers
+        // only, so a bitwise copy asserts no unique ownership in itself. The
+        // copy is never dropped, so the client is still freed exactly once, and
+        // the caller guarantees that it is not used after that.
+        Self(ManuallyDrop::new(unsafe { ptr::read(rtk) }))
+    }
+
+    fn send(&self, ep: u8, msg: u64) -> Result<()> {
+        self.0.send_message_shared(ep, msg, true)
+    }
+}
 
 /// Thin bridge giving `AfkEndpoint` and `IomfbCore` access to `DcpEngine`
 /// without cyclic ownership loops.
@@ -176,10 +199,11 @@ pub(crate) struct EngineTransportBridge {
     piodma_raw: *mut c_void,
     bw_scratch: Option<(u64, u32)>,
     clk_hz: u64,
-    /// Every send holds this lock, and shutdown clears the pointer under it
+    /// `None` whenever no client exists (before probe finishes and from teardown
+    /// on). Every send holds this lock, and teardown clears the handle under it
     /// before destroying the client, so a sender never sees a dead client.
     #[pin]
-    rtkit_tx: SpinLock<RtkitTxPtr>,
+    rtkit_tx: SpinLock<Option<RtkitSender>>,
 }
 
 // SAFETY: `dev_raw` and `piodma_raw` remain valid while the owning `DcpEngine`
@@ -201,18 +225,11 @@ impl EngineTransportBridge {
     }
 
     pub(crate) fn send_rtkit(&self, ep: u8, msg: u64) -> Result<()> {
-        let tx = self.rtkit_tx.lock();
-        if tx.0.is_null() {
-            return Err(ENODEV);
-        }
-        // SAFETY: a non-null pointer names the live pinned client; it cannot be
-        // destroyed while `rtkit_tx` is held (see `DcpEngine::shutdown`).
-        let rtk = unsafe { &*tx.0 };
-        rtk.send_message_shared(ep, msg, true)
+        self.rtkit_tx.lock().as_ref().ok_or(ENODEV)?.send(ep, msg)
     }
 
-    fn set_rtkit(&self, rtk: *const rtkit::RtKit<DcpRtkitOps>) {
-        self.rtkit_tx.lock().0 = rtk;
+    fn set_rtkit(&self, sender: Option<RtkitSender>) {
+        *self.rtkit_tx.lock() = sender;
     }
 
     pub(crate) fn send(&self, ep: u8, msg: u64) -> Result<()> {
@@ -777,7 +794,7 @@ impl DcpEngine {
         }
         self.with_teardown_power(pwr, |pwr| {
             let _ = self.set_asc_cpu_run(pwr, false);
-            self.bridge.set_rtkit(ptr::null());
+            self.bridge.set_rtkit(None);
             // Callbacks still queued are flushed by the client's destructor; they
             // find the send side closed. Drop it outside the `rtkit` lock.
             let rtk = self.rtkit.lock().take();
@@ -1303,7 +1320,7 @@ impl DcpEngine {
 #[pinned_drop]
 impl PinnedDrop for DcpEngine {
     fn drop(self: Pin<&mut Self>) {
-        self.bridge.set_rtkit(ptr::null());
+        self.bridge.set_rtkit(None);
         *self.rtkit.lock() = None;
     }
 }
@@ -1454,7 +1471,7 @@ impl platform::Driver for DcpEngineDriver {
                 piodma_raw,
                 bw_scratch,
                 clk_hz,
-                rtkit_tx <- kernel::new_spinlock!(RtkitTxPtr(ptr::null()), "dcp_rtkit_tx"),
+                rtkit_tx <- kernel::new_spinlock!(None, "dcp_rtkit_tx"),
             }),
             GFP_KERNEL,
         )?;
@@ -1617,9 +1634,11 @@ impl platform::Driver for DcpEngineDriver {
             rtkit::RtKit::<DcpRtkitOps>::new(pdev.as_ref(), None, 0, engine.clone())?,
             GFP_KERNEL,
         )?;
-        let rtk_raw: *const rtkit::RtKit<DcpRtkitOps> = &*rtk;
+        // SAFETY: the client is only dropped by `DcpEngine::teardown_locked` and
+        // `DcpEngine::drop`, which both clear the bridge's send handle first.
+        let sender = unsafe { RtkitSender::new(&rtk) };
         *engine.rtkit.lock() = Some(rtk);
-        bridge_for_rtk.set_rtkit(rtk_raw);
+        bridge_for_rtk.set_rtkit(Some(sender));
 
         pr_info!(
             "appledrm: probed Layer-1 engine {} ({}, abi={:?}, planes={}, iboot_active={})\n",

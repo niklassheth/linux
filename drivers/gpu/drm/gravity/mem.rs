@@ -6,7 +6,13 @@
 
 #![expect(dead_code)]
 
-use core::ptr::NonNull;
+use core::{
+    ptr::NonNull,
+    sync::atomic::{
+        AtomicU64,
+        Ordering, //
+    }, //
+};
 
 use kernel::{
     bindings,
@@ -742,6 +748,32 @@ impl CachedFwPtr {
         true
     }
 
+    /// Write a little-endian `u64` directly via volatile store if cached.
+    #[inline]
+    pub(crate) fn write_u64_fast(&self, val: u64) -> bool {
+        let Some(p) = self.ptr else {
+            return false;
+        };
+        // SAFETY: Constructor verified 8-byte alignment and bounds in live
+        // coherent DMA / `MEMREMAP_WB` firmware memory; caller holds session lock.
+        unsafe { core::ptr::write_volatile(p.as_ptr().cast::<u64>(), val.to_le()) };
+        true
+    }
+
+    /// Copy `src` into contiguous firmware RAM directly if cached.
+    #[inline]
+    pub(crate) fn write_bytes_fast(&self, src: &[u8]) -> bool {
+        let Some(p) = self.ptr else {
+            return false;
+        };
+        // SAFETY: Constructor verified `src.len()` contiguous bytes in live
+        // coherent DMA / `MEMREMAP_WB` firmware memory; caller holds session lock.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), p.as_ptr(), src.len());
+        }
+        true
+    }
+
     /// Copy `dst.len()` contiguous bytes directly if cached.
     #[inline]
     pub(crate) fn read_bytes_fast(&self, dst: &mut [u8]) -> bool {
@@ -758,6 +790,9 @@ impl CachedFwPtr {
     }
 }
 
+/// Source of [`FirmwareMemory::host_stamp`] values. Zero is never handed out.
+static NEXT_HOST_STAMP: AtomicU64 = AtomicU64::new(1);
+
 /// Session-owned firmware backing store unifying bootloader-reserved carveouts
 /// (`ttbs`, `pagetables`, `l2`, `handoff`) and driver-allocated coherent DMA
 /// pages so every firmware physical address is bounds-checked and cache-safe.
@@ -767,6 +802,12 @@ pub(crate) struct FirmwareMemory {
     l2: Option<ReservedMem>,
     handoff: ReservedMem,
     allocs: KVec<DmaBuffer>,
+    /// Identifies this instance and the set of buffers it has not freed yet.
+    ///
+    /// Replaced by a value never used before whenever a buffer is freed. A host
+    /// pointer from [`Self::host_page`] is therefore valid while the stamp read
+    /// along with it is still current.
+    host_stamp: u64,
 }
 
 enum PhysTarget<'a> {
@@ -793,7 +834,23 @@ impl FirmwareMemory {
             l2,
             handoff: ReservedMem::map(regions.handoff)?,
             allocs: KVec::new(),
+            host_stamp: NEXT_HOST_STAMP.fetch_add(1, Ordering::Relaxed),
         })
+    }
+
+    /// Current stamp of the host pointers returned by [`Self::host_page`].
+    #[inline]
+    pub(crate) fn host_stamp(&self) -> u64 {
+        self.host_stamp
+    }
+
+    /// CPU pointer to the whole 16 KiB page at `page_phys`, or null if it is not
+    /// firmware RAM owned by `self` (e.g. MMIO or a userspace timestamp BO).
+    ///
+    /// The page stays mapped for as long as [`Self::host_stamp`] is unchanged.
+    pub(crate) fn host_page(&self, page_phys: u64) -> *mut u8 {
+        self.phys_ptr(page_phys, uat::PAGE_SIZE)
+            .map_or(core::ptr::null_mut(), |p| p.cast_mut())
     }
 
     #[inline]
@@ -849,6 +906,9 @@ impl FirmwareMemory {
     pub(crate) fn free_dma(&mut self, phys: u64) {
         let idx = self.allocs.partition_point(|a| a.dma_addr() < phys);
         if idx < self.allocs.len() && self.allocs[idx].dma_addr() == phys {
+            // Expire all cached host pointers before the pages go away. This
+            // covers every VA that maps them, not just the one being unmapped.
+            self.host_stamp = NEXT_HOST_STAMP.fetch_add(1, Ordering::Relaxed);
             let _ = self.allocs.remove(idx);
         }
     }

@@ -16,6 +16,8 @@
 
 #![expect(dead_code)]
 
+use core::cell::Cell;
+
 use kernel::{
     device::{
         Bound,
@@ -38,6 +40,7 @@ use crate::{
     mem::{
         tlbi_aside1os,
         tlbi_vmalle1os,
+        CachedFwPtr,
         FirmwareMemory, //
     }, //
 };
@@ -357,23 +360,50 @@ struct SavedBootTable {
     bytes: KVVec<u8>,
 }
 
-/// Kernel/firmware UAT address-space manager owning:
-/// - the bootloader-inherited firmware high-VA root (`pagetables.base`),
-/// - optional dual-ASC secondary L0 mirror (`pagetables.base + 0x40000`),
-/// - context-0 and context-1 low-VA roots (and per-context empty high roots),
-/// - `TTBAT` slot installation and teardown restoration.
+/// Number of entries in the software TLB for firmware high VAs.
 const FW_TLB_ENTRIES: usize = 512;
 
-struct FwTlb {
-    va: [core::sync::atomic::AtomicU64; FW_TLB_ENTRIES],
-    pa: [core::sync::atomic::AtomicU64; FW_TLB_ENTRIES],
+/// Cached translation of one 16 KiB firmware high-VA page.
+#[derive(Copy, Clone)]
+struct FwTlbEntry {
+    /// Page VA, or zero if the entry is empty.
+    va: u64,
+    pa: u64,
+    /// CPU pointer to the page, or null if it is not in [`FirmwareMemory`].
+    /// Only meaningful while `host_stamp` matches [`FirmwareMemory::host_stamp`].
+    host: *mut u8,
+    /// Zero, which never matches, until `host` is resolved.
+    host_stamp: u64,
 }
+
+impl FwTlbEntry {
+    #[inline]
+    const fn new(va: u64, pa: u64) -> Self {
+        Self {
+            va,
+            pa,
+            host: core::ptr::null_mut(),
+            host_stamp: 0,
+        }
+    }
+}
+
+/// Direct-mapped software TLB for the firmware high-VA space.
+///
+/// `Cell` makes this `!Sync`, so an entry can never be read half-updated.
+struct FwTlb {
+    entries: [Cell<FwTlbEntry>; FW_TLB_ENTRIES],
+}
+
+// SAFETY: The raw pointers refer to kernel mappings which are valid on any
+// thread, and are only dereferenced with the owning `FirmwareMemory` borrowed.
+unsafe impl Send for FwTlb {}
 
 impl FwTlb {
     fn new_boxed() -> Result<KBox<Self>> {
-        let mut tlb = KBox::new_uninit(GFP_KERNEL)?;
-        // SAFETY: AtomicU64 has the exact same layout as u64, and all-zero
-        // is a valid initial state (va = 0 means empty TLB slot).
+        let mut tlb = KBox::<Self>::new_uninit(GFP_KERNEL)?;
+        // SAFETY: `Cell<T>` has the layout of `T`, and all-zero is a valid
+        // `FwTlbEntry` (integers and a null raw pointer) that marks it empty.
         unsafe {
             core::ptr::write_bytes(tlb.as_mut_ptr(), 0, 1);
             Ok(tlb.assume_init())
@@ -381,38 +411,37 @@ impl FwTlb {
     }
 
     #[inline]
-    fn slot(page_va: u64) -> usize {
-        ((page_va >> uat::PAGE_SHIFT) as usize) & (FW_TLB_ENTRIES - 1)
+    fn slot(&self, page_va: u64) -> &Cell<FwTlbEntry> {
+        &self.entries[((page_va >> uat::PAGE_SHIFT) as usize) & (FW_TLB_ENTRIES - 1)]
     }
 
     #[inline]
-    fn lookup(&self, page_va: u64) -> Option<u64> {
-        let idx = Self::slot(page_va);
-        if self.va[idx].load(core::sync::atomic::Ordering::Relaxed) == page_va && page_va != 0 {
-            Some(self.pa[idx].load(core::sync::atomic::Ordering::Relaxed))
-        } else {
-            None
-        }
+    fn lookup(&self, page_va: u64) -> Option<FwTlbEntry> {
+        let entry = self.slot(page_va).get();
+        (entry.va == page_va && page_va != 0).then_some(entry)
     }
 
     #[inline]
-    fn insert(&self, page_va: u64, page_pa: u64) {
-        if page_va != 0 {
-            let idx = Self::slot(page_va);
-            self.pa[idx].store(page_pa, core::sync::atomic::Ordering::Relaxed);
-            self.va[idx].store(page_va, core::sync::atomic::Ordering::Relaxed);
+    fn insert(&self, entry: FwTlbEntry) {
+        if entry.va != 0 {
+            self.slot(entry.va).set(entry);
         }
     }
 
     #[inline]
     fn invalidate_page(&self, page_va: u64) {
-        let idx = Self::slot(page_va);
-        if self.va[idx].load(core::sync::atomic::Ordering::Relaxed) == page_va {
-            self.va[idx].store(0, core::sync::atomic::Ordering::Relaxed);
+        let slot = self.slot(page_va);
+        if slot.get().va == page_va {
+            slot.set(FwTlbEntry::new(0, 0));
         }
     }
 }
 
+/// Kernel/firmware UAT address-space manager owning:
+/// - the bootloader-inherited firmware high-VA root (`pagetables.base`),
+/// - optional dual-ASC secondary L0 mirror (`pagetables.base + 0x40000`),
+/// - context-0 and context-1 low-VA roots (and per-context empty high roots),
+/// - `TTBAT` slot installation and teardown restoration.
 pub(crate) struct FirmwarePageTables {
     fw_ias: u32,
     secondary_l0_mirror: bool,
@@ -710,7 +739,7 @@ impl FirmwarePageTables {
                 return Err(EBUSY);
             }
             mem.write_pte_u64(slot, encode_leaf_pte(phys, pte_flags))?;
-            self.fw_tlb.insert(va, phys);
+            self.fw_tlb.insert(FwTlbEntry::new(va, phys));
             va += page as u64;
             phys += page as u64;
             len -= page;
@@ -740,7 +769,7 @@ impl FirmwarePageTables {
                 let pa = mem.alloc_dma(dev, uat::PAGE_SIZE)?;
                 let l2 = self.walk_or_alloc_l2(dev, mem, self.fw_root, idx)?;
                 mem.write_pte_u64(l2 + (idx.l2 as u64) * 8, encode_leaf_pte(pa, pte_flags))?;
-                self.fw_tlb.insert(cur, pa);
+                self.fw_tlb.insert(FwTlbEntry::new(cur, pa));
             }
             cur += page;
         }
@@ -850,17 +879,56 @@ impl FirmwarePageTables {
         Ok(())
     }
 
-    /// Translate any byte address inside firmware high-VA space to physical PA.
-    pub(crate) fn translate_fw(&self, mem: &FirmwareMemory, va: u64) -> Result<u64> {
+    /// Look up the page containing `va` in the software TLB, walking the
+    /// firmware page table on a miss.
+    #[inline]
+    fn translate_fw_page(&self, mem: &FirmwareMemory, va: u64) -> Result<FwTlbEntry> {
         let page_va = va & !uat::PAGE_OFFSET_MASK;
-        if let Some(page_pa) = self.fw_tlb.lookup(page_va) {
-            return Ok(page_pa + (va & uat::PAGE_OFFSET_MASK));
+        if let Some(entry) = self.fw_tlb.lookup(page_va) {
+            return Ok(entry);
         }
         let idx = UatIndices::from_fw_va_ias(page_va, self.fw_ias).ok_or(EINVAL)?;
         let pte = Self::lookup_pte(mem, self.fw_root, idx)?.ok_or(EFAULT)?;
-        let page_pa = pte & uat::PTE_ADDR_MASK;
-        self.fw_tlb.insert(page_va, page_pa);
-        Ok(page_pa + (va & uat::PAGE_OFFSET_MASK))
+        let entry = FwTlbEntry::new(page_va, pte & uat::PTE_ADDR_MASK);
+        self.fw_tlb.insert(entry);
+        Ok(entry)
+    }
+
+    /// Translate any byte address inside firmware high-VA space to physical PA.
+    pub(crate) fn translate_fw(&self, mem: &FirmwareMemory, va: u64) -> Result<u64> {
+        Ok(self.translate_fw_page(mem, va)?.pa + (va & uat::PAGE_OFFSET_MASK))
+    }
+
+    /// Translate `va` to its PA and, if possible, a direct CPU pointer to the
+    /// `len` bytes there, which skips the search in [`FirmwareMemory`].
+    ///
+    /// The pointer is empty if `va` is not aligned to `align`, if the access
+    /// crosses the page, or if the page is not in `mem`. The caller must then use
+    /// the PA with the checked accessors of `mem`. It must not keep the pointer
+    /// beyond the borrow of `mem`.
+    #[inline]
+    fn resolve_fw(
+        &self,
+        mem: &FirmwareMemory,
+        va: u64,
+        len: usize,
+        align: u64,
+    ) -> Result<(u64, CachedFwPtr)> {
+        let mut entry = self.translate_fw_page(mem, va)?;
+        if entry.host_stamp != mem.host_stamp() {
+            entry.host = mem.host_page(entry.pa);
+            entry.host_stamp = mem.host_stamp();
+            self.fw_tlb.insert(entry);
+        }
+        let off = va & uat::PAGE_OFFSET_MASK;
+        let pa = entry.pa + off;
+        if entry.host.is_null() || (va & (align - 1)) != 0 || len > uat::PAGE_SIZE - off as usize {
+            return Ok((pa, CachedFwPtr::empty()));
+        }
+        // SAFETY: `host` was returned by `mem.host_page()` and the stamp is
+        // unchanged, so it points to a mapped page, and `off < PAGE_SIZE`.
+        let ptr = unsafe { entry.host.add(off as usize) };
+        Ok((pa, CachedFwPtr::from_raw(ptr)))
     }
 
     /// Translate any byte address inside context `slot` low-VA space to PA.
@@ -874,25 +942,37 @@ impl FirmwarePageTables {
 
     /// Read a firmware-updated `u32` at firmware high VA `va`.
     pub(crate) fn read_fw_u32(&self, mem: &FirmwareMemory, va: u64) -> Result<u32> {
-        let pa = self.translate_fw(mem, va)?;
-        mem.read_phys_u32(pa)
+        let (pa, ptr) = self.resolve_fw(mem, va, 4, 4)?;
+        match ptr.read_u32_fast() {
+            Some(val) => Ok(val),
+            None => mem.read_phys_u32(pa),
+        }
     }
 
     /// Read a firmware-updated `u64` at firmware high VA `va`.
     pub(crate) fn read_fw_u64(&self, mem: &FirmwareMemory, va: u64) -> Result<u64> {
-        let pa = self.translate_fw(mem, va)?;
-        mem.read_phys_u64(pa)
+        let (pa, ptr) = self.resolve_fw(mem, va, 8, 8)?;
+        match ptr.read_u64_fast() {
+            Some(val) => Ok(val),
+            None => mem.read_phys_u64(pa),
+        }
     }
 
-    /// Write a `u32` at firmware high VA `va` and clean/invalidate its line.
+    /// Write a `u32` at firmware high VA `va`.
     pub(crate) fn write_fw_u32(&self, mem: &mut FirmwareMemory, va: u64, val: u32) -> Result {
-        let pa = self.translate_fw(mem, va)?;
+        let (pa, ptr) = self.resolve_fw(mem, va, 4, 4)?;
+        if ptr.write_u32_fast(val) {
+            return Ok(());
+        }
         mem.write_phys_u32(pa, val)
     }
 
-    /// Write a `u64` at firmware high VA `va` and clean/invalidate its line.
+    /// Write a `u64` at firmware high VA `va`.
     pub(crate) fn write_fw_u64(&self, mem: &mut FirmwareMemory, va: u64, val: u64) -> Result {
-        let pa = self.translate_fw(mem, va)?;
+        let (pa, ptr) = self.resolve_fw(mem, va, 8, 8)?;
+        if ptr.write_u64_fast(val) {
+            return Ok(());
+        }
         mem.write_phys_u64(pa, val)
     }
 
@@ -904,8 +984,10 @@ impl FirmwarePageTables {
             let cur = va.checked_add(off as u64).ok_or(EINVAL)?;
             let page_rem = uat::PAGE_SIZE - ((cur as usize) & (uat::PAGE_SIZE - 1));
             let chunk = page_rem.min(src.len() - off);
-            let pa = self.translate_fw(mem, cur)?;
-            mem.write_phys_bytes(pa, &src[off..off + chunk])?;
+            let (pa, ptr) = self.resolve_fw(mem, cur, chunk, 1)?;
+            if !ptr.write_bytes_fast(&src[off..off + chunk]) {
+                mem.write_phys_bytes(pa, &src[off..off + chunk])?;
+            }
             off += chunk;
         }
         Ok(())
@@ -918,8 +1000,10 @@ impl FirmwarePageTables {
             let cur = va.checked_add(off as u64).ok_or(EINVAL)?;
             let page_rem = uat::PAGE_SIZE - ((cur as usize) & (uat::PAGE_SIZE - 1));
             let chunk = page_rem.min(dst.len() - off);
-            let pa = self.translate_fw(mem, cur)?;
-            mem.read_phys_bytes(pa, &mut dst[off..off + chunk])?;
+            let (pa, ptr) = self.resolve_fw(mem, cur, chunk, 1)?;
+            if !ptr.read_bytes_fast(&mut dst[off..off + chunk]) {
+                mem.read_phys_bytes(pa, &mut dst[off..off + chunk])?;
+            }
             off += chunk;
         }
         Ok(())
@@ -1016,6 +1100,8 @@ impl FirmwarePageTables {
         while off < size {
             let cur_va = va.checked_add(off as u64).ok_or(EINVAL)?;
             let idx = UatIndices::from_fw_va_ias(cur_va, self.fw_ias).ok_or(EINVAL)?;
+            // Before `on_unmapped`, which may free the page.
+            self.fw_tlb.invalidate_page(cur_va);
             let e0 = mem.read_phys_u64(self.fw_root + (idx.l0 as u64) * 8)?;
             if (e0 & uat::PTE_BRANCH) == uat::PTE_BRANCH {
                 let e1 = mem.read_phys_u64((e0 & uat::PTE_ADDR_MASK) + (idx.l1 as u64) * 8)?;
@@ -1029,7 +1115,6 @@ impl FirmwarePageTables {
                     }
                 }
             }
-            self.fw_tlb.invalidate_page(cur_va);
             off += uat::PAGE_SIZE;
         }
         Ok(())

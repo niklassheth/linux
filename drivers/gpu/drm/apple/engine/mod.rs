@@ -469,7 +469,8 @@ impl DcpEngine {
     }
 
     /// Monotonically latches the first terminal failure reason into `self.dead`
-    /// and clears `awaiting_iboot_handoff`.
+    /// and clears `awaiting_iboot_handoff`. Every path to `Dead` comes through
+    /// here, so this is also where the loss of the output is logged, once.
     fn latch_dead(&self, kind: FailKind) -> FailKind {
         self.awaiting_iboot_handoff.store(false, Ordering::Release);
         match self.dead.compare_exchange(
@@ -478,7 +479,23 @@ impl DcpEngine {
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => kind,
+            Ok(_) => {
+                // Engines without DPTX ports drive the built-in panel, for
+                // which there is no other engine.
+                let lost = if self.cfg.num_dptx_ports == 0 {
+                    "the built-in panel"
+                } else {
+                    "this engine"
+                };
+                pr_err!(
+                    "appledrm: engine {} ({}) is DEAD ({:?}): {} stays off until driver rebind or reboot\n",
+                    self.id.0,
+                    self.cfg.name,
+                    kind,
+                    lost
+                );
+                kind
+            }
             Err(existing) => FailKind::from_u8(existing).unwrap_or(kind),
         }
     }

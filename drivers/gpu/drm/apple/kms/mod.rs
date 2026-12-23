@@ -599,13 +599,8 @@ unsafe extern "C" fn appledrm_rs_crtc_flush(
 
     match eng.submit_swap(&sub) {
         Ok(swap_id) => swap_id as i64,
+        // Logged by `IomfbCore::submit_swap`.
         Err(e) => {
-            pr_warn!(
-                "appledrm: crtc {} port {} submit_swap failed: {:?}\n",
-                crtc_idx,
-                port_id,
-                e
-            );
             if sub.brightness_milli_nits.is_some() {
                 port.restage_nits();
             }

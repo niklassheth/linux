@@ -100,6 +100,11 @@ const MAX_ALLOC_BUFFER_SIZE: u64 = 96 * 1024 * 1024;
 /// channel is declared dead.
 const RPC_TIMEOUT_MS: u32 = 10_000;
 
+/// The same for BICS calls. They work on tens of megabytes of panel data with
+/// arguments chosen by userspace, and are not part of driving the output. Wait
+/// longer before giving up the panel over one: a late answer only costs a stall.
+const BICS_RPC_TIMEOUT_MS: u32 = 30_000;
+
 /// Largest response payload a synchronous call can return (one shmem context region).
 const MAX_RESP_LEN: usize = REGION_SIZE;
 
@@ -561,6 +566,8 @@ pub(crate) struct IomfbCore {
     cfg: &'static ChipConfig,
     ops: Arc<EngineTransportBridge>,
     crashed: AtomicBool,
+    /// The last frame swap failed. Set and tested only for logging.
+    swap_failing: AtomicBool,
     /// Serializes whole outbound transactions (a modeset, a power change, a
     /// `swap_start` + `swap_submit` pair, the retirement notification) and
     /// owns the pre-allocated swap scratch buffer.
@@ -682,6 +689,7 @@ impl IomfbCore {
                 cfg,
                 ops,
                 crashed: AtomicBool::new(false),
+                swap_failing: AtomicBool::new(false),
                 txn <- kernel::new_mutex!(scratch, "dcp_iomfb_txn"),
                 state <- kernel::new_mutex!(st, "dcp_iomfb"),
                 bics_dma <- kernel::new_mutex!(
@@ -1224,7 +1232,7 @@ impl IomfbCore {
         // SAFETY: `Req: WireWrite` guarantees all bytes are initialized wire data.
         let in_bytes =
             unsafe { core::slice::from_raw_parts((req as *const Req).cast::<u8>(), in_len) };
-        self.call_raw_txn_held::<Resp>(false, tag, name, in_bytes)
+        self.call_raw_txn_held::<Resp>(RPC_TIMEOUT_MS, false, tag, name, in_bytes)
     }
 
     /// Performs a synchronous outbound typed RPC call using an explicit ABI
@@ -1241,19 +1249,46 @@ impl IomfbCore {
         // SAFETY: `Req: WireWrite` guarantees all bytes are initialized wire data.
         let in_bytes =
             unsafe { core::slice::from_raw_parts((req as *const Req).cast::<u8>(), in_len) };
-        self.call_raw_txn_held::<Resp>(oob, tag, name, in_bytes)
+        self.call_raw_txn_held::<Resp>(RPC_TIMEOUT_MS, oob, tag, name, in_bytes)
     }
 
-    /// Inner synchronous raw-bytes RPC helper; caller must hold `self.txn`
-    /// (or be running inside a deferred callback triggered by the `self.txn` holder).
+    /// Typed-response form of [`Self::call_raw`], with the same locking rule.
     fn call_raw_txn_held<Resp: WireRead>(
         &self,
+        timeout_ms: u32,
         oob: bool,
         tag: &[u8; 4],
         name: &'static str,
         in_bytes: &[u8],
     ) -> Result<Resp> {
         let resp_len = core::mem::size_of::<Resp>();
+        self.call_raw(
+            timeout_ms,
+            oob,
+            tag,
+            name,
+            in_bytes,
+            resp_len,
+            Resp::read_from_slice,
+        )
+    }
+
+    /// Performs one synchronous RPC and passes its `resp_len`-byte response to
+    /// `read`. The caller must hold `self.txn` (or be running inside a deferred
+    /// callback triggered by the `self.txn` holder).
+    ///
+    /// A call that is not answered within `timeout_ms` kills the engine: calls
+    /// are strictly nested, so nothing else can be sent while it is pending.
+    fn call_raw<R>(
+        &self,
+        timeout_ms: u32,
+        oob: bool,
+        tag: &[u8; 4],
+        name: &'static str,
+        in_bytes: &[u8],
+        resp_len: usize,
+        read: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<R> {
         if resp_len > MAX_RESP_LEN {
             return Err(EMSGSIZE);
         }
@@ -1284,7 +1319,7 @@ impl IomfbCore {
             return Err(e);
         }
 
-        let mut remaining = msecs_to_jiffies(RPC_TIMEOUT_MS);
+        let mut remaining = msecs_to_jiffies(timeout_ms);
         let mut st = self.state.lock();
         while st.ack_seq[cidx] != expected_seq {
             if self.crashed.load(Ordering::Acquire) || st.shmem_cpu.is_null() {
@@ -1298,91 +1333,58 @@ impl IomfbCore {
                 self.crashed.store(true, Ordering::Release);
                 drop(st);
                 pr_err!(
-                    "appledrm: engine {} IOMFB call {} was not answered; escalating to engine failure\n",
+                    "appledrm: engine {} IOMFB call {} was not answered within {} ms; escalating to engine failure\n",
                     self.ops.engine_id().0,
-                    name
+                    name,
+                    timeout_ms
                 );
                 self.ops.on_rpc_timeout();
                 return Err(ETIMEDOUT);
             }
             remaining = self.ack_wq.wait_timeout(&mut st, remaining);
         }
-        if resp_len == 0 {
-            Resp::read_from_slice(&[])
-        } else if st.last_ack_buf[cidx].len() >= resp_len {
-            Resp::read_from_slice(&st.last_ack_buf[cidx][..resp_len])
-        } else {
-            Err(EPROTO)
-        }
+        read(st.last_ack_buf[cidx].get(..resp_len).ok_or(EPROTO)?)
     }
 
-    /// Synchronous raw-bytes RPC helper copying the response directly into a
-    /// caller-supplied buffer (avoids placing large replies such as `A492`'s
-    /// `0x1004`-byte output on the kernel stack).
-    fn call_raw_into(
+    /// Performs a BICS call with a typed request and response.
+    fn call_bics<Req: WireWrite, Resp: WireRead>(
         &self,
         _txn: &TxnGuard<'_>,
-        oob: bool,
+        tag: &[u8; 4],
+        name: &'static str,
+        req: &Req,
+    ) -> Result<Resp> {
+        let in_len = core::mem::size_of::<Req>();
+        // SAFETY: `Req: WireWrite` guarantees all bytes are initialized wire data.
+        let in_bytes =
+            unsafe { core::slice::from_raw_parts((req as *const Req).cast::<u8>(), in_len) };
+        self.call_raw_txn_held::<Resp>(BICS_RPC_TIMEOUT_MS, false, tag, name, in_bytes)
+    }
+
+    /// Performs a BICS call that copies its response directly into `out_buf`
+    /// (avoids placing large replies such as `A492`'s `0x1004`-byte output on
+    /// the kernel stack).
+    fn call_bics_into(
+        &self,
+        _txn: &TxnGuard<'_>,
         tag: &[u8; 4],
         name: &'static str,
         in_bytes: &[u8],
         out_buf: &mut [u8],
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let resp_len = out_buf.len();
-        if resp_len > MAX_RESP_LEN {
-            return Err(EMSGSIZE);
-        }
-        let mut st = self.state.lock();
-        if st.shmem_cpu.is_null() || st.offline {
-            return Err(ENODEV);
-        }
-        if self.crashed.load(Ordering::Acquire) {
-            return Err(EIO);
-        }
-        let shmem_ptr = st.shmem_cpu;
-
-        let (ctx, offset, len, _depth) = {
-            // SAFETY: `shmem_ptr` is exclusively accessed under `self.state`.
-            let shmem = unsafe { shmem_as_mut_slice(shmem_ptr) };
-            prepare_tx_raw(shmem, &mut st.channels, oob, tag, in_bytes, resp_len)?
-        };
-        let cidx = ctx.idx();
-        let expected_seq = st.ack_seq[cidx].wrapping_add(1);
-        drop(st);
-
-        if let Err(e) = self
-            .ops
-            .rtkit_send(IOMFB_ENDPOINT, IomfbRtkitMsg::encode_msg(ctx, len, offset))
-        {
-            let _ = self.state.lock().channels[cidx].pop();
-            return Err(e);
-        }
-
-        let mut remaining = msecs_to_jiffies(RPC_TIMEOUT_MS);
-        let mut st = self.state.lock();
-        while st.ack_seq[cidx] != expected_seq {
-            if self.crashed.load(Ordering::Acquire) || st.shmem_cpu.is_null() {
-                return Err(ENODEV);
-            }
-            if remaining == 0 {
-                st.offline = true;
-                self.crashed.store(true, Ordering::Release);
-                drop(st);
-                pr_err!(
-                    "appledrm: engine {} IOMFB call {} was not answered; escalating to engine failure\n",
-                    self.ops.engine_id().0,
-                    name
-                );
-                self.ops.on_rpc_timeout();
-                return Err(ETIMEDOUT);
-            }
-            remaining = self.ack_wq.wait_timeout(&mut st, remaining);
-        }
-        if st.last_ack_buf[cidx].len() < resp_len {
-            return Err(EPROTO);
-        }
-        out_buf.copy_from_slice(&st.last_ack_buf[cidx][..resp_len]);
-        Ok(resp_len)
+        self.call_raw(
+            BICS_RPC_TIMEOUT_MS,
+            false,
+            tag,
+            name,
+            in_bytes,
+            resp_len,
+            |resp| {
+                out_buf.copy_from_slice(resp);
+                Ok(())
+            },
+        )
     }
 
     /// Runs the standard IOMFB startup RPC sequence after `Initialized`.
@@ -1599,7 +1601,22 @@ impl IomfbCore {
     /// that `swap_id` through [`EngineTransportBridge::on_swap_complete`].
     pub(crate) fn submit_swap(&self, sub: &SwapSubmission) -> Result<u32> {
         let mut txn = self.txn.lock();
-        self.submit_swap_locked(&mut txn, sub)
+        let res = self.submit_swap_locked(&mut txn, sub);
+        // A persistent failure repeats at the frame rate: log only transitions.
+        let was_failing = self.swap_failing.swap(res.is_err(), Ordering::Relaxed);
+        match &res {
+            Err(e) if !was_failing => pr_warn!(
+                "appledrm: engine {} swaps are failing: {:?}\n",
+                self.ops.engine_id().0,
+                e
+            ),
+            Ok(_) if was_failing => pr_info!(
+                "appledrm: engine {} swaps are working again\n",
+                self.ops.engine_id().0
+            ),
+            _ => {}
+        }
+        res
     }
 
     fn submit_swap_locked(&self, txn: &mut TxnGuard<'_>, sub: &SwapSubmission) -> Result<u32> {
@@ -1614,10 +1631,12 @@ impl IomfbCore {
             )
         };
         let start_resp: SwapStartRespV26 =
-            self.call_raw_txn_held(false, abi.swap_start, "IOMFB::swap_start", start_bytes)?;
+            self.call_raw_txn_held(RPC_TIMEOUT_MS, false, abi.swap_start, "IOMFB::swap_start", start_bytes)?;
         let (swap_id, start_ret) = (start_resp.swap_id.get(), start_resp.ret.get());
         if start_ret != 0 {
-            pr_warn!("IOMFB swap_start returned {:#x}\n", start_ret);
+            if !self.swap_failing.load(Ordering::Relaxed) {
+                pr_warn!("IOMFB swap_start returned {:#x}\n", start_ret);
+            }
             return Err(EIO);
         }
 
@@ -1651,11 +1670,13 @@ impl IomfbCore {
         );
         let submit_ticks = self.ops.cntvct_ticks();
         let submit_resp: SwapSubmitRespV26 =
-            self.call_raw_txn_held(false, abi.swap_submit, "IOMFB::swap_submit", wire_bytes)?;
+            self.call_raw_txn_held(RPC_TIMEOUT_MS, false, abi.swap_submit, "IOMFB::swap_submit", wire_bytes)?;
         let ack_ticks = self.ops.cntvct_ticks();
         let submit_ret = submit_resp.ret.get();
         if submit_ret != 0 {
-            pr_warn!("IOMFB swap_submit id={} returned {:#x}\n", swap_id, submit_ret);
+            if !self.swap_failing.load(Ordering::Relaxed) {
+                pr_warn!("IOMFB swap_submit id={} returned {:#x}\n", swap_id, submit_ret);
+            }
             return Err(EIO);
         }
         self.ops
@@ -1822,7 +1843,7 @@ impl IomfbCore {
 
         let txn = self.txn.lock();
         let resp: Le32 =
-            self.call_typed(&txn, false, tags.set_parameter, "IOMFB::bics_command", &req)?;
+            self.call_bics(&txn, tags.set_parameter, "IOMFB::bics_command", &req)?;
         Ok(resp.get())
     }
 
@@ -1864,7 +1885,7 @@ impl IomfbCore {
 
         let mut out = [0u8; 4];
         let txn = self.txn.lock();
-        self.call_raw_into(&txn, false, tag, name, &pkt, &mut out)?;
+        self.call_bics_into(&txn, tag, name, &pkt, &mut out)?;
         Ok(u32::from_le_bytes(out))
     }
 
@@ -2011,7 +2032,7 @@ impl IomfbCore {
         req[12..16].copy_from_slice(&[0, 0xaa, 0xaa, 0xaa]);
         let txn = self.txn.lock();
         let resp: Le64 =
-            self.call_typed(&txn, false, tags.query_dma_size, "IOMFB::bics_a498", &req)?;
+            self.call_bics(&txn, tags.query_dma_size, "IOMFB::bics_a498", &req)?;
         Ok(resp.get())
     }
 
@@ -2021,7 +2042,7 @@ impl IomfbCore {
         req[8..12].copy_from_slice(&block_id.to_le_bytes());
         let txn = self.txn.lock();
         let resp: Le32 =
-            self.call_typed(&txn, false, tags.poll_dma_read, "IOMFB::bics_a497", &req)?;
+            self.call_bics(&txn, tags.poll_dma_read, "IOMFB::bics_a497", &req)?;
         Ok(resp.get())
     }
 
@@ -2080,9 +2101,8 @@ impl IomfbCore {
 
         let start_res = {
             let txn = self.txn.lock();
-            self.call_typed::<_, Le32>(
+            self.call_bics::<_, Le32>(
                 &txn,
-                false,
                 tags.start_dma_read,
                 "IOMFB::bics_a495",
                 &start_req,
@@ -2166,7 +2186,7 @@ impl IomfbCore {
         reply.resize(0x1004, 0u8, GFP_KERNEL)?;
         {
             let txn = self.txn.lock();
-            self.call_raw_into(&txn, false, tags.get_block, "IOMFB::bics_a492", &req, &mut reply)?;
+            self.call_bics_into(&txn, tags.get_block, "IOMFB::bics_a492", &req, &mut reply)?;
         }
         let status = u32::from_le_bytes([reply[0x1000], reply[0x1001], reply[0x1002], reply[0x1003]]);
         let copy_len = req_len.min(out.len());

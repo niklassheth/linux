@@ -132,7 +132,7 @@ impl VmRenderPools {
         asid: u16,
         fw: &mut FirmwareSession,
     ) -> Result {
-        self.operand.attach_for_asid(dev, slots, asid, fw)?;
+        self.operand.attach_for_asid(dev, slots, vm, asid, fw)?;
         if let Some(ref tvb) = self.tvb {
             if !matches!(fw.chip().tvb, crate::hw::TvbSpec::Compact(_)) || tvb.bound_asid == asid {
                 return Ok(());

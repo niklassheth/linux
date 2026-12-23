@@ -301,6 +301,18 @@ pub(crate) enum TimestampSpec {
     HostTickWriteback { tick_hz: u64 },
 }
 
+/// Order of the SKSM transactions relative to publishing the submission (inner
+/// write pointers and outer TX entries). Firmware is only known to work with the
+/// order listed for its generation.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SksmKickOrder {
+    /// Arm every stage first, then publish all stages and ring their doorbells
+    /// (`G16S`/`G16C`).
+    ArmBeforePublish,
+    /// Publish, arm and ring the doorbell for one stage at a time (`G17S`).
+    PublishBeforeArm,
+}
+
 /// Per-generation SKSM indirect MMIO selector encoding parameters.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SksmSpec {
@@ -312,6 +324,7 @@ pub(crate) struct SksmSpec {
     pub(crate) resume_only_after_bind: bool,
     /// Low tag bits OR'd with stage nibble `(1|2|3) << 60` into `SKSM_DATA` bind address.
     pub(crate) bind_tag_low: u64,
+    pub(crate) kick_order: SksmKickOrder,
 }
 
 /// Hardware kick framing used by the Scheduled submission backend.
@@ -757,8 +770,8 @@ pub(crate) enum OperandPoolSpec {
         compute: OperandStageSpec,
         render: OperandStageSpec,
     },
-    /// M5 Pro (`G17S`): single device-wide unified operand pool shared across both
-    /// compute and render and mapped at identical `ttb0` VAs in every VM.
+    /// `G17S`/`G17C`: one unified pool with a render and a compute bank per hardware
+    /// ASID, mapped at identical `ttb0` VAs in every VM.
     DeviceSharedUnified {
         global_bank_va: u64,
         pool_base_va: u64,

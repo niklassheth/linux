@@ -108,7 +108,7 @@ pub(crate) const SGX_PHYS_BASE: u64 = 0x23_0000_0000;
 /// M5 Pro (`G17S`) `ctx0` alias base (`0x72_0000_0000`).
 pub(crate) const CTX0_ALIAS_BASE: u64 = 0x72_0000_0000;
 
-/// Device-wide unified operand pool VA base (`0x72_0000_0000`) and reserved span (`80 MiB`).
+/// Unified operand pool VA base (`0x72_0000_0000`) and reserved span (`80 MiB`).
 pub(crate) const SHARED_OPERAND_BASE_VA: u64 = 0x72_0000_0000;
 pub(crate) const SHARED_OPERAND_RESERVED_SIZE: u64 = 0x1200_0000;
 
@@ -779,6 +779,7 @@ pub(crate) const SKSM_SPEC_G17S: SksmSpec = SksmSpec {
     send_control_kick: false,
     resume_only_after_bind: true,
     bind_tag_low: 0x0280_0000_0000_0000,
+    kick_order: crate::hw::SksmKickOrder::PublishBeforeArm,
 };
 
 /// M5 Pro (`G17S`) scheduled wrapped SKSM profile (macOS `27.3`, 2-cluster, native mesh + RT + neural).
@@ -848,7 +849,7 @@ pub(crate) const SCHEDULED_PROFILE_G17S: ScheduledProfile = ScheduledProfile {
     merge_work_record_on_wrap_reuse: false,
 };
 
-/// M5 Pro (`G17S`) unified device-wide 2-cluster operand pool (`16 × 4 MiB = 64 MiB`).
+/// M5 Pro (`G17S`) unified per-ASID 2-cluster operand pool (`16 × 4 MiB = 64 MiB`).
 pub(crate) const OPERAND_SPEC_G17S: OperandPoolSpec = OperandPoolSpec::DeviceSharedUnified {
     global_bank_va: GLOBAL_OPERAND_BANK_VA,
     pool_base_va: SHARED_OPERAND_BASE_VA,

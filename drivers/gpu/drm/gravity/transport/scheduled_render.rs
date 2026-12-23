@@ -26,7 +26,11 @@ use crate::{
         FirmwareSession,
         FwLifecycleHook, //
     },
-    channel::sksm_kick_stage,
+    channel::{
+        sksm_gate_closed,
+        sksm_kick_render,
+        sksm_kick_stage, //
+    },
     driver::SgxIoMem,
     flight::{
         ring_reached,
@@ -83,6 +87,7 @@ use crate::{
         ScheduledCompletionMode,
         ScheduledFraming,
         ScheduledKickMode,
+        SksmKickOrder,
         TvbSpec, //
     },
     mem::dsb_sy,
@@ -512,6 +517,11 @@ pub(crate) fn stage_and_kick_render(
     {
         return Err(EBUSY);
     }
+    if matches!(prof.kick_mode, ScheduledKickMode::SksmAndDoorbell(_))
+        && !sksm_gate_closed(sgx_io)?
+    {
+        return Err(EBUSY);
+    }
     let tvb_spec = match chip.tvb {
         TvbSpec::Compact(c) => c,
         TvbSpec::BufferManager { .. } => return Err(EINVAL),
@@ -558,6 +568,126 @@ pub(crate) fn stage_and_kick_render(
         input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
     }
     res
+}
+
+/// Publish a fully staged render submission and kick it, in the order the
+/// firmware generation expects. Returns the outer TX totals of `(FR, TA)`.
+///
+/// On error, firmware may already own part of the submission.
+fn publish_render(
+    fw: &mut FirmwareSession,
+    sgx_io: &SgxIoMem<'_>,
+    input: &RenderKickInput<'_, '_>,
+    new_fr_inner_write: u32,
+    new_ta_inner_write: u32,
+) -> Result<(u64, u64)> {
+    let chip = fw.chip();
+    let prof = chip.scheduled_profile().ok_or(EINVAL)?;
+    let storage = &input.storage;
+    let fr_outer = OuterRingSlot::new(
+        0,
+        storage.fr_queue_va,
+        new_fr_inner_write as u16,
+        input.fr_grid,
+        input.first_on_queue,
+        Stage::Fragment,
+    );
+    let ta_outer = OuterRingSlot::new(
+        0,
+        storage.ta_queue_va,
+        new_ta_inner_write as u16,
+        input.ta_grid,
+        input.first_on_queue,
+        Stage::Tiling,
+    );
+
+    if let ScheduledKickMode::SksmAndDoorbell(ref sksm) = prof.kick_mode {
+        if sksm.kick_order == SksmKickOrder::PublishBeforeArm {
+            fw.write_fw_u32(
+                storage.fr_pointers_va + POINTER_WRITE_OFFSET,
+                new_fr_inner_write,
+            )?;
+            dsb_sy();
+            let fr_total = fw.push_work_tx(input.fr_channel_idx, &fr_outer)?;
+            dsb_sy();
+            sksm_kick_stage(
+                sgx_io,
+                sksm,
+                Stage::Fragment,
+                u32::from(input.fr_grid),
+                storage.fr_scratch_low_va,
+                input.sksm_bound,
+                false,
+            )?;
+            fw.ring_work_doorbell(input.priority, Stage::Fragment)?;
+
+            fw.write_fw_u32(
+                storage.ta_pointers_va + POINTER_WRITE_OFFSET,
+                new_ta_inner_write,
+            )?;
+            dsb_sy();
+            let ta_total = fw.push_work_tx(input.ta_channel_idx, &ta_outer)?;
+            dsb_sy();
+            sksm_kick_stage(
+                sgx_io,
+                sksm,
+                Stage::Tiling,
+                u32::from(input.ta_grid),
+                storage.ta_scratch_low_va,
+                input.sksm_bound,
+                true,
+            )?;
+            fw.ring_work_doorbell(input.priority, Stage::Tiling)?;
+            if sksm.send_control_kick {
+                fw.send_rtkit(
+                    0,
+                    RtkitEndpoint::Doorbell as u8,
+                    chip.doorbells.control_kick_msg,
+                )?;
+            }
+            return Ok((fr_total, ta_total));
+        }
+        sksm_kick_render(
+            sgx_io,
+            sksm,
+            u32::from(input.fr_grid),
+            storage.fr_scratch_low_va,
+            u32::from(input.ta_grid),
+            storage.ta_scratch_low_va,
+            input.sksm_bound,
+        )?;
+    }
+
+    fw.write_fw_u32(
+        storage.fr_pointers_va + POINTER_WRITE_OFFSET,
+        new_fr_inner_write,
+    )?;
+    fw.write_fw_u32(
+        storage.ta_pointers_va + POINTER_WRITE_OFFSET,
+        new_ta_inner_write,
+    )?;
+    dsb_sy();
+    let fr_total = fw.push_work_tx(input.fr_channel_idx, &fr_outer)?;
+    let ta_total = fw.push_work_tx(input.ta_channel_idx, &ta_outer)?;
+    dsb_sy();
+
+    match prof.kick_mode {
+        ScheduledKickMode::PlainDoorbell => {
+            fw.ring_work_doorbell(input.priority, Stage::Tiling)?;
+        }
+        ScheduledKickMode::SksmAndDoorbell(ref sksm) => {
+            fw.ring_work_doorbell(input.priority, Stage::Fragment)?;
+            fw.ring_work_doorbell(input.priority, Stage::Tiling)?;
+            if sksm.send_control_kick {
+                fw.send_rtkit(
+                    0,
+                    RtkitEndpoint::Doorbell as u8,
+                    chip.doorbells.control_kick_msg,
+                )?;
+            }
+        }
+    }
+    Ok((fr_total, ta_total))
 }
 
 fn stage_and_kick_render_with_scratch(
@@ -1267,83 +1397,15 @@ fn stage_and_kick_render_with_scratch(
     let new_fr_inner_write = (input.fr_inner_write + fr_count) % cap;
     let new_ta_inner_write = (input.ta_inner_write + ta_count) % cap;
 
-    // 8. Kick hardware: FR BEFORE TA, matching macOS interleaved order:
-    //    FR pointers + FR outer TX + SKSM FR + doorbell FR, then
-    //    TA pointers + TA outer TX + SKSM TA + doorbell TA.
+    // 8. Kick hardware, FR before TA. Drain the control ring first, since a
+    //    failure there can still be backed out.
     dsb_sy();
     if prof.drain_control_before_render {
         fw.wait_control_drained()?;
     }
-
-    let fr_outer = OuterRingSlot::new(
-        0,
-        input.storage.fr_queue_va,
-        new_fr_inner_write as u16,
-        input.fr_grid,
-        input.first_on_queue,
-        Stage::Fragment,
-    );
-    let ta_outer = OuterRingSlot::new(
-        0,
-        input.storage.ta_queue_va,
-        new_ta_inner_write as u16,
-        input.ta_grid,
-        input.first_on_queue,
-        Stage::Tiling,
-    );
-
-    fw.write_fw_u32(
-        input.storage.fr_pointers_va + POINTER_WRITE_OFFSET,
-        new_fr_inner_write,
-    )?;
-    dsb_sy();
-    let fr_outer_total = fw.push_work_tx(input.fr_channel_idx, &fr_outer)?;
-    dsb_sy();
-    if let ScheduledKickMode::SksmAndDoorbell(ref sksm) = prof.kick_mode {
-        sksm_kick_stage(
-            sgx_io,
-            sksm,
-            Stage::Fragment,
-            u32::from(input.fr_grid),
-            input.storage.fr_scratch_low_va,
-            input.sksm_bound,
-            false,
-        )?;
-        fw.ring_work_doorbell(input.priority, Stage::Fragment)?;
-    }
-
-    fw.write_fw_u32(
-        input.storage.ta_pointers_va + POINTER_WRITE_OFFSET,
-        new_ta_inner_write,
-    )?;
-    dsb_sy();
-    let ta_outer_total = fw.push_work_tx(input.ta_channel_idx, &ta_outer)?;
-    dsb_sy();
-
-    match prof.kick_mode {
-        ScheduledKickMode::PlainDoorbell => {
-            fw.ring_work_doorbell(input.priority, Stage::Tiling)?;
-        }
-        ScheduledKickMode::SksmAndDoorbell(ref sksm) => {
-            sksm_kick_stage(
-                sgx_io,
-                sksm,
-                Stage::Tiling,
-                u32::from(input.ta_grid),
-                input.storage.ta_scratch_low_va,
-                input.sksm_bound,
-                true,
-            )?;
-            fw.ring_work_doorbell(input.priority, Stage::Tiling)?;
-            if sksm.send_control_kick {
-                fw.send_rtkit(
-                    0,
-                    RtkitEndpoint::Doorbell as u8,
-                    chip.doorbells.control_kick_msg,
-                )?;
-            }
-        }
-    }
+    let (fr_outer_total, ta_outer_total) =
+        publish_render(fw, sgx_io, input, new_fr_inner_write, new_ta_inner_write)
+            .map_err(|e| fw.fail_partial_publish("render", e))?;
 
     let event_counter_va = event_control_va + 0x0c;
     let flight = RenderFlight {

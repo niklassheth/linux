@@ -226,7 +226,7 @@ pub(crate) const SCHEDULED_PROFILE_G17C: ScheduledProfile = ScheduledProfile {
     merge_work_record_on_wrap_reuse: false,
 };
 
-/// M5 Max (`G17C`, 100% UNTESTED) unified device-wide 4-cluster operand pool
+/// M5 Max (`G17C`, 100% UNTESTED) unified per-ASID 4-cluster operand pool
 /// (`32 × 8 MiB` per bank, `0x8_0000` compute state span).
 pub(crate) const OPERAND_SPEC_G17C: OperandPoolSpec = OperandPoolSpec::DeviceSharedUnified {
     global_bank_va: g17s::GLOBAL_OPERAND_BANK_VA,

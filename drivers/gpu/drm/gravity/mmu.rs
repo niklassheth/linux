@@ -162,7 +162,7 @@ pub(crate) struct MmuSlots {
     #[pin]
     shared_compute: Mutex<Option<SharedComputeBacking>>,
     #[pin]
-    per_asid_unified: Mutex<KVec<(u16, SharedComputeBacking)>>,
+    unified_operands: Mutex<KVec<UnifiedOperandSlot>>,
     #[pin]
     cached_tvbs: Mutex<KVec<Option<CachedCompactTvb>>>,
     #[pin]
@@ -207,7 +207,7 @@ impl MmuSlots {
                 operand_bank_tags <- new_mutex!(KBox::new([None; layout::MAX_OPERAND_BANKS], GFP_KERNEL)?),
                 fw_arena <- new_mutex!(fw_arena),
                 shared_compute <- new_mutex!(None),
-                per_asid_unified <- new_mutex!(KVec::new()),
+                unified_operands <- new_mutex!(KVec::new()),
                 cached_tvbs <- new_mutex!(cached_tvbs),
                 cached_render_operands <- new_mutex!(cached_render_operands),
                 lane_pool <- new_mutex!(crate::queue::ScheduledLanePool::new()),
@@ -230,9 +230,67 @@ impl MmuSlots {
         &self.shared_compute
     }
 
-    /// Access the per-ASID unified operand pool cache (`G17S`/`G17C`).
-    pub(crate) fn per_asid_unified(&self) -> &Mutex<KVec<(u16, SharedComputeBacking)>> {
-        &self.per_asid_unified
+    /// Access the per-ASID unified operand pools (`G17S`/`G17C`).
+    ///
+    /// Locked after the firmware session and `VmRenderPools`, before `VmInner`.
+    pub(crate) fn unified_operands(&self) -> &Mutex<KVec<UnifiedOperandSlot>> {
+        &self.unified_operands
+    }
+
+    /// Returns `true` if `asid` has a populated unified operand pool.
+    pub(crate) fn has_unified_operand(&self, asid: u16) -> bool {
+        self.unified_operands
+            .lock()
+            .iter()
+            .any(|s| s.asid == asid && s.backing.is_some())
+    }
+
+    /// Unmap the unified operand pool of `asid` from `vm`, which lost that ASID.
+    pub(crate) fn detach_unified_operand(&self, vm: &Vm<'_>, asid: u16) {
+        let operands = self.unified_operands.lock();
+        let Some(slot) = operands.iter().find(|s| s.asid == asid) else {
+            return;
+        };
+        if vm.unified_operand_key() != Some((asid, slot.generation)) {
+            return;
+        }
+        if let Some(backing) = slot.backing.as_ref() {
+            for (va, phys, _) in backing.spans.iter() {
+                vm.unmap_existing_kernel_pages(*va, phys.len() * uat::PAGE_SIZE);
+            }
+        }
+        vm.set_unified_operand_key(None);
+        vm.clear_operand_pool();
+    }
+
+    /// Free the unified operand pool of `asid` and clear its `GlobalBank` slots.
+    ///
+    /// The GPU must be done with the pool: the caller has quiesced the firmware
+    /// and cleared `TTBAT[asid]`. Nothing is freed once firmware has crashed.
+    pub(crate) fn release_unified_operand(&self, asid: u16, fw: &mut FirmwareSession) {
+        let crate::hw::OperandPoolSpec::DeviceSharedUnified { global_bank_va, .. } =
+            fw.chip().operand_pool
+        else {
+            return;
+        };
+        if fw.has_crashed() {
+            return;
+        }
+        let mut operands = self.unified_operands.lock();
+        let Some(slot) = operands
+            .iter_mut()
+            .find(|s| s.asid == asid && s.backing.is_some())
+        else {
+            return;
+        };
+        // The render and compute banks of an ASID are adjacent.
+        let banks_va = global_bank_va + u64::from(asid) * 2 * GLOBAL_BANK_SIZE as u64;
+        if let Err(e) = fw.write_fw_bytes(banks_va, &[0u8; 2 * GLOBAL_BANK_SIZE]) {
+            pr_err!("gravity: failed to clear operand banks of ASID {asid}: {e:?}\n");
+            return;
+        }
+        dsb_sy();
+        slot.backing = None;
     }
 
     /// Access the device-wide pooled Scheduled compute/render lane allocator.
@@ -1125,6 +1183,25 @@ const COMPACT_DYNAMIC_SIZE_LOW_KERNEL: u64 = 0x0300_0000;
 const COMPACT_HIGH_OVERFLOW_BASE: u64 = TVB_CONTEXT_LIMIT - 0x4000_0000;
 const COMPACT_HIGH_OVERFLOW_SIZE: u64 = 0x4000_0000;
 
+/// Size of one operand bank descriptor in the firmware `GlobalBank` array.
+pub(crate) const GLOBAL_BANK_SIZE: usize = 0x40;
+
+/// Unified operand pool of one hardware ASID (`G17S`/`G17C`).
+///
+/// The firmware pages stay allocated when the pool is freed, since queues and
+/// firmware may still name them. They are rewritten for the next pool.
+pub(crate) struct UnifiedOperandSlot {
+    pub(crate) asid: u16,
+    /// Changes whenever `backing` is replaced, so a VM can tell whether the pool
+    /// it has mapped is still the current one.
+    pub(crate) generation: u64,
+    pub(crate) compute_support_va: u64,
+    pub(crate) compute_aux_va: u64,
+    pub(crate) render_support_va: u64,
+    pub(crate) render_aux_va: u64,
+    pub(crate) backing: Option<SharedComputeBacking>,
+}
+
 impl SharedComputeBacking {
     /// Allocate a page-backed span with `pattern` repeated across all `size` bytes.
     ///
@@ -1263,6 +1340,8 @@ struct VmInner<'drm> {
     aliased_render_ranges: KVec<(u64, u64)>,
     upper_aliased_ranges: KVec<(u64, u64)>,
     operand_pool: Option<VmOperandPool>,
+    /// `(asid, generation)` of the unified operand pool mapped into this VM.
+    unified_operand_key: Option<(u16, u64)>,
     render_pools: Option<Arc<Mutex<VmRenderPools>>>,
     /// PB slot owned by this VM when the chip ties PB slots to render grid pairs
     /// (`GridAllocSpec::pb_slot_per_render_pair`); freed when the VM drops.
@@ -1716,8 +1795,6 @@ pub(crate) struct Vm<'drm> {
     /// Set once any kernel/alias/overflow allocation falls outside the static
     /// excluded windows checked locklessly in [`Self::is_valid_user_va`].
     has_extra_user_exclusions: AtomicBool,
-    /// Set once the device-wide unified operand pool spans have been mapped into this VM.
-    device_shared_operand_mapped: AtomicBool,
     /// Resident bytes backed by driver-owned `KernelPage` regions in this VM.
     kernel_pool_bytes: AtomicU64,
     /// Resident pages in evictable regions (what the shrinker could free).
@@ -1814,7 +1891,6 @@ impl<'drm> Vm<'drm> {
                 sgx,
                 power,
                 has_extra_user_exclusions: AtomicBool::new(false),
-            device_shared_operand_mapped: AtomicBool::new(false),
                 kernel_pool_bytes: AtomicU64::new(dummy_bytes),
                 evictable_pages: AtomicU64::new(0),
                 has_evicted: AtomicBool::new(false),
@@ -1832,6 +1908,7 @@ impl<'drm> Vm<'drm> {
                     aliased_render_ranges: KVec::new(),
                     upper_aliased_ranges: KVec::new(),
                     operand_pool: None,
+                    unified_operand_key: None,
                     render_pools: None,
                     render_pb_slot: None,
                     compute_scratch: None,
@@ -1884,12 +1961,14 @@ impl<'drm> Vm<'drm> {
         self.kernel_end
     }
 
-    /// Atomically claim one-time mapping of the device-wide unified operand pool into this VM.
-    #[inline]
-    pub(crate) fn claim_device_shared_operand_map(&self) -> bool {
-        !self
-            .device_shared_operand_mapped
-            .swap(true, Ordering::AcqRel)
+    /// `(asid, generation)` of the unified operand pool mapped into this VM.
+    pub(crate) fn unified_operand_key(&self) -> Option<(u16, u64)> {
+        self.inner.lock().unified_operand_key
+    }
+
+    /// Record which unified operand pool is mapped into this VM.
+    pub(crate) fn set_unified_operand_key(&self, key: Option<(u16, u64)>) {
+        self.inner.lock().unified_operand_key = key;
     }
 
     /// Reserve an exact VA range `[va, va + size)` inside this VM's kernel window.
@@ -3829,6 +3908,11 @@ impl<'drm> Vm<'drm> {
         self.inner.lock().operand_pool = Some(pool);
     }
 
+    /// Forget this VM's compute operand pool, which it lost with its ASID.
+    pub(crate) fn clear_operand_pool(&self) {
+        self.inner.lock().operand_pool = None;
+    }
+
     /// Increment `in_flight_works` and register a monotonic work epoch so
     /// concurrent `VM_UNBIND` / `GEM_CLOSE` operations defer PTE tear-down and
     /// BO/sg-table unpinning via [`DeferredUnmap`] until this work retires.
@@ -3908,7 +3992,9 @@ impl PinnedDrop for Vm<'_> {
                 fw.quiesce_before_asid_clear();
             }
             if let Ok(Some(rel_asid)) = self.slots.release_vm_asid(self.vm_id) {
-                let _ = fw.clear_user_context(rel_asid);
+                if fw.clear_user_context(rel_asid).is_ok() {
+                    self.slots.release_unified_operand(rel_asid, &mut fw);
+                }
             }
             if let Some(pools) = render_pools {
                 pools.lock().release(&self.slots, &mut fw, Some(&*self.sgx));

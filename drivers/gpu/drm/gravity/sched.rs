@@ -105,6 +105,7 @@ use crate::{
         QueueInner,
         QueueJobRef, //
     },
+    slots::AsidAcquire,
     sync::{
         lookup_in_sync,
         OutSync,
@@ -698,13 +699,17 @@ struct ActiveJob<'drm> {
     has_pending_ms_flush: bool,
     last_render_cmd: Option<(u32, uapi::drm_asahi_cmd_render)>,
     any_oom: bool,
+    /// A command failed when firmware may already have picked it up, so that it
+    /// has no flight, but the job must be quarantined like one that does.
+    partly_published: bool,
     pending_error: Option<Error>,
 }
 
 impl ActiveJob<'_> {
     #[inline]
     fn has_active_flights(&self) -> bool {
-        !self.compute_flights.is_empty()
+        self.partly_published
+            || !self.compute_flights.is_empty()
             || !self.render_flights.is_empty()
             || !self.microseq_flights.is_empty()
     }
@@ -1223,31 +1228,45 @@ impl<'drm> GravityExecShared<'drm> {
         drop(quarantined);
     }
 
-    /// When `AsidAllocator` evicts an idle VM from a hardware ASID, detach that
-    /// VM's compact TVB pool back to `MmuSlots::cached_tvbs` BEFORE the incoming
-    /// VM binds the ASID so `PBState[pb_slot]` is immediately reattachable.
+    /// When `AsidAllocator` evicts an idle VM from a hardware ASID, take back what
+    /// that VM holds of the ASID BEFORE the incoming VM binds it: its compact TVB
+    /// pool returns to `MmuSlots::cached_tvbs`, so `PBState[pb_slot]` is
+    /// immediately reattachable, and a unified operand pool is freed.
     ///
-    /// Caller MUST hold `self.firmware` so eviction, TVB detachment, and
+    /// Caller MUST hold `self.firmware` so eviction, detachment, and
     /// `ensure_user_context()` form a single atomic transition with no window
     /// for another thread to observe the reassigned ASID prematurely.
-    fn detach_evicted_vm_tvb_locked(&self, evicted_vm_id: Option<u32>, fw: &mut FirmwareSession) {
-        let Some(evicted_id) = evicted_vm_id else {
+    fn detach_evicted_vm_locked(&self, acq: &AsidAcquire, fw: &mut FirmwareSession) {
+        let Some(evicted_id) = acq.evicted_vm else {
             return;
         };
         if fw.has_crashed() {
             return;
         }
+        let has_unified = self.slots.has_unified_operand(acq.asid);
+        if has_unified {
+            fw.quiesce_before_asid_clear();
+        }
+        // A VM that is already being dropped is not found, and waits for the
+        // firmware lock to release what it still owns.
         if let Some(guard) = self.drm_dev.registration_guard() {
             guard.registration_data_with(|reg| {
                 reg.mmu.with_vm_by_id(evicted_id, |evicted_vm| {
-                    let Some(pools_arc) = evicted_vm.render_pools() else {
-                        return;
-                    };
-                    fw.quiesce_before_asid_clear();
-                    let mut pools = pools_arc.lock();
-                    pools.detach_compact_tvb(evicted_vm, &self.slots, fw, Some(&self.sgx));
+                    if let Some(pools_arc) = evicted_vm.render_pools() {
+                        if !has_unified {
+                            fw.quiesce_before_asid_clear();
+                        }
+                        let mut pools = pools_arc.lock();
+                        pools.detach_compact_tvb(evicted_vm, &self.slots, fw, Some(&self.sgx));
+                    }
+                    if has_unified {
+                        self.slots.detach_unified_operand(evicted_vm, acq.asid);
+                    }
                 });
             });
+        }
+        if has_unified && fw.clear_user_context(acq.asid).is_ok() {
+            self.slots.release_unified_operand(acq.asid, fw);
         }
     }
 
@@ -1347,7 +1366,13 @@ impl<'drm> GravityExecShared<'drm> {
         let needs_compute_pool = has_compute
             && !matches!(self.chip.operand_pool, crate::hw::OperandPoolSpec::None)
             && vm.operand_pool().is_none();
-        let needs_render_pools = has_render && vm.render_pools().is_none();
+        // Render pools outlive the ASID, but a unified operand pool does not.
+        let lost_unified_operand = matches!(
+            self.chip.operand_pool,
+            crate::hw::OperandPoolSpec::DeviceSharedUnified { .. }
+        ) && vm.unified_operand_key().is_none();
+        let needs_render_pools =
+            has_render && (vm.render_pools().is_none() || lost_unified_operand);
         let needs_queue_init = {
             let q_inner = queue.lock_inner();
             match &q_inner.backend {
@@ -1394,7 +1419,7 @@ impl<'drm> GravityExecShared<'drm> {
             }
         };
         let asid = acq.asid;
-        self.detach_evicted_vm_tvb_locked(acq.evicted_vm, &mut fw);
+        self.detach_evicted_vm_locked(&acq, &mut fw);
 
         let prov_res: Result = (|| {
             self.power.on_submit();
@@ -1575,7 +1600,7 @@ impl<'drm> GravityExecShared<'drm> {
                         let mut fw = self.firmware.lock();
                         match self.slots.pin_vm_asid(q_ref.vm().id()) {
                             Ok(acq) => {
-                                self.detach_evicted_vm_tvb_locked(acq.evicted_vm, &mut fw);
+                                self.detach_evicted_vm_locked(&acq, &mut fw);
                                 if !fw.has_crashed() {
                                     let _ = fw.ensure_user_context(
                                         dev,
@@ -1702,7 +1727,7 @@ impl<'drm> GravityExecShared<'drm> {
                         let mut fw = self.firmware.lock();
                         match self.slots.pin_vm_asid(vm.id()) {
                             Ok(a) => {
-                                self.detach_evicted_vm_tvb_locked(a.evicted_vm, &mut fw);
+                                self.detach_evicted_vm_locked(&a, &mut fw);
                                 a
                             }
                             Err(e) => {
@@ -1774,6 +1799,7 @@ impl<'drm> GravityExecShared<'drm> {
                     has_pending_ms_flush: false,
                     last_render_cmd: None,
                     any_oom: false,
+                    partly_published: false,
                     pending_error: None,
                 };
 
@@ -1963,6 +1989,8 @@ impl<'drm> GravityExecShared<'drm> {
                     break;
                 }
                 Err(e) => {
+                    // Firmware was alive above, see `fail_partial_publish()`.
+                    job.partly_published = fw.has_crashed();
                     loop_err = Some(e);
                     break;
                 }

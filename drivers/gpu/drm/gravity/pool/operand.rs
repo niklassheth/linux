@@ -197,7 +197,7 @@ impl RenderOperandPool {
             };
             // Attach/reserve the per-ASID operand bank BEFORE populating
             // `vm.upper_pgtable` so transient `EBUSY` leaves zero orphaned PTEs.
-            pool.attach_for_asid(dev, slots, asid, fw)?;
+            pool.attach_for_asid(dev, slots, vm, asid, fw)?;
             let map_res: Result = (|| {
                 if stage_spec.repeat_directory {
                     vm.alloc_and_map_upper_region_tiled(directory_va, dir_size, &dir_bytes, true, false)?;
@@ -460,15 +460,24 @@ impl RenderOperandPool {
         }
     }
 
-    /// Attach or lazily initialize the `G17G` upper-root render operand bank
-    /// paired 1:1 with hardware `asid` (`operand_bank == asid`, strictly `< 64`).
+    /// Attach the render operand pool that belongs to hardware `asid`, creating
+    /// it if necessary: the `G17G` upper-root bank (`operand_bank == asid`,
+    /// strictly `< 64`) or the `G17S`/`G17C` unified pool. Pools owned by the VM
+    /// need no work.
     pub(crate) fn attach_for_asid(
         &mut self,
         dev: &Device<Bound>,
         slots: &MmuSlots,
+        vm: &Vm<'_>,
         asid: u16,
         fw: &mut FirmwareSession,
     ) -> Result {
+        if matches!(fw.chip().operand_pool, OperandPoolSpec::DeviceSharedUnified { .. }) {
+            let aux_ordinal = self.aux_ordinal;
+            *self = Self::create(dev, slots, vm, asid, fw)?;
+            self.aux_ordinal = aux_ordinal;
+            return Ok(());
+        }
         if !self.is_upper_render {
             self.last_asid = asid;
             return Ok(());

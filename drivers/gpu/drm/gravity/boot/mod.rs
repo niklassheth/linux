@@ -1094,6 +1094,15 @@ impl FirmwareSession {
         self.notify_hub.signal();
     }
 
+    /// Handle a failure after a submission was partly published. Firmware may
+    /// already own its memory, so it can neither be retried nor released: mark
+    /// firmware crashed and return an error callers don't retry.
+    pub(crate) fn fail_partial_publish(&self, what: &str, err: Error) -> Error {
+        pr_err!("gravity: {what} submission failed after it was partly published: {err:?}\n");
+        self.mark_crashed();
+        EIO
+    }
+
     /// Clone the shared IRQ wakeup hub for registering async completion work.
     #[inline]
     pub(crate) fn notify_hub(&self) -> Arc<AscNotifyHub> {

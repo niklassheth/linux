@@ -10,7 +10,11 @@
 
 use kernel::{
     io::Io,
-    prelude::*, //
+    prelude::*,
+    time::{
+        delay::udelay,
+        Delta, //
+    }, //
 };
 
 use crate::{
@@ -344,6 +348,29 @@ impl OuterTxChannel {
     }
 }
 
+/// Longest wait for the SKSM gate once a submission is committed.
+const SKSM_GATE_TIMEOUT_US: u32 = 1_000;
+
+/// Whether the indirect SKSM aperture is free for a new transaction.
+///
+/// Checked before anything of a submission is staged, where backing out with
+/// `EBUSY` is still possible.
+pub(crate) fn sksm_gate_closed(sgx_io: &SgxIoMem<'_>) -> Result<bool> {
+    Ok(sgx_io.try_read(sgx::SKSM_GATE)?.value() == sgx::SKSM_GATE_CLOSED)
+}
+
+/// Wait for the SKSM gate to close. Callers are already committed to the
+/// submission here, so this never returns `EBUSY`.
+fn sksm_wait_gate_closed(sgx_io: &SgxIoMem<'_>) -> Result {
+    for _ in 0..SKSM_GATE_TIMEOUT_US {
+        if sksm_gate_closed(sgx_io)? {
+            return Ok(());
+        }
+        udelay(Delta::from_micros(1));
+    }
+    Err(ETIMEDOUT)
+}
+
 fn sksm_bind_arm_resume_one(
     sgx_io: &SgxIoMem<'_>,
     sksm: &SksmSpec,
@@ -358,9 +385,7 @@ fn sksm_bind_arm_resume_one(
     let selector =
         sksm.selector_base + (u64::from(event_grid) << sksm.selector_grid_shift);
 
-    if sgx_io.try_read(sgx::SKSM_GATE)?.value() != sgx::SKSM_GATE_CLOSED {
-        return Err(EBUSY);
-    }
+    sksm_wait_gate_closed(sgx_io)?;
 
     if !resume_only {
         let stage_nibble = match stage {

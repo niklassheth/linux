@@ -566,9 +566,17 @@ static int t6040_dp_enable(struct apple_atcphy *atcphy, enum atcphy_mode target_
 	if (ret)
 		return ret;
 	if (atcphy->fixed_dp) {
+		apple_tunable_apply(atcphy->regs.cio4_fabric, atcphy->tunables.cio4_fabric);
+		apple_tunable_apply(atcphy->regs.cio4_common, atcphy->tunables.cio4_common);
+		apple_tunable_apply(atcphy->regs.core, atcphy->tunables.cio4_analog);
 		ret = t6040_dp_apply(atcphy, t6040_dp_common, ARRAY_SIZE(t6040_dp_common));
-		if (!ret)
+		if (!ret) {
 			set32(atcphy->regs.cio4_power, BIT(4));
+			if (atcphy->hw->cio4_iso_reg == 0x2c) {
+				writel(0, atcphy->regs.cio4_power + 0x14);
+				writel(1, atcphy->regs.cio4_power + 0x18);
+			}
+		}
 	} else if (target_mode == APPLE_ATCPHY_MODE_DP) {
 		apple_tunable_apply(atcphy->regs.cio4_fabric, atcphy->tunables.cio4_fabric);
 		apple_tunable_apply(atcphy->regs.cio4_common, atcphy->tunables.cio4_common);

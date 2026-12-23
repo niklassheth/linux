@@ -117,42 +117,59 @@ pub(crate) fn tlbi_aside1os(asid: u16) {
     let _ = asid;
 }
 
+/// Largest number of 16 KiB pages to invalidate one by one instead of flushing
+/// the whole ASID.
+const TLBI_MAX_PAGES: u64 = 64;
+
 /// Broadcast outer-shareable VA+ASID TLB invalidation (`tlbi vae1os, x0`) over
 /// `[va, va + len)` in 16 KiB UAT page steps, falling back to ASID-scoped
 /// `tlbi aside1os` for large ranges. Never issues system-wide `tlbi vmalle1os`.
 #[inline]
 pub(crate) fn tlbi_va_range(asid: u16, va: u64, len: u64) {
+    tlbi_va_ranges(asid, &[(va, len)]);
+}
+
+/// [`tlbi_va_range`] for several `(va, len)` ranges behind a single pair of
+/// barriers, with the limit for falling back applied to their total size.
+pub(crate) fn tlbi_va_ranges(asid: u16, ranges: &[(u64, u64)]) {
+    let page = uat::PAGE_SIZE as u64;
+    let pages = ranges
+        .iter()
+        .fold(0u64, |sum, &(_, len)| sum.saturating_add(len / page));
+    if pages == 0 {
+        return;
+    }
+    if pages > TLBI_MAX_PAGES {
+        tlbi_aside1os(asid);
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     {
-        let page = uat::PAGE_SIZE as u64;
-        let pages = len / page;
-        if pages == 0 {
-            return;
-        }
-        if pages <= 64 {
-            let asid_bits = u64::from(asid) << 48;
+        let asid_bits = u64::from(asid) << 48;
+        dsb_sy();
+        for &(va, len) in ranges {
             let mut cur = va & !uat::PAGE_OFFSET_MASK;
-            let end = cur.saturating_add(pages * page);
-            // SAFETY: Architectural `TLBI VAE1OS, X0` (`op1=0, CRn=8, CRm=1, op2=1, Rt=0`).
-            unsafe {
-                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-                while cur < end {
-                    let arg = asid_bits | ((cur >> 12) & 0x0000_0fff_ffff_fffc);
+            let end = cur.saturating_add((len / page) * page);
+            while cur < end {
+                let arg = asid_bits | ((cur >> 12) & 0x0000_0fff_ffff_fffc);
+                // SAFETY: Architectural `TLBI VAE1OS, X0` (`op1=0, CRn=8, CRm=1, op2=1, Rt=0`).
+                unsafe {
                     core::arch::asm!(
                         ".inst 0xd5088120",
                         in("x0") arg,
                         options(nostack, preserves_flags)
                     );
-                    cur += page;
                 }
-                core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
+                cur += page;
             }
-        } else {
-            tlbi_aside1os(asid);
+        }
+        // SAFETY: Barriers have no effect on Rust memory invariants.
+        unsafe {
+            core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    let _ = (asid, va, len);
+    let _ = asid;
 }
 
 /// Clean CPU data cache to Point of Coherency (`dc cvac`) over `[ptr, ptr + len)`

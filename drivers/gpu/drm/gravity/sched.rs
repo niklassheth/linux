@@ -3791,6 +3791,11 @@ impl<'drm> GravityExecShared<'drm> {
         // Decrement `vm.in_flight_works` and drain deferred unmaps/TLBIs BEFORE
         // signaling `JobQueue`'s fence so immediate post-wait `VM_UNBIND`/`VM_BIND`
         // ioctls never race with an already-retired job's `VmWorkGuard`.
+        //
+        // This includes dropping the SG table pins of unmapped BOs. The GPU is not
+        // `dma-coherent`, so unmapping an SG table invalidates the CPU caches of
+        // the BO. If the fence signaled first, that could discard what userspace
+        // wrote to the BO after waiting for it.
         drop(_work_guard);
         if let Some(ref pools_arc) = render_pools {
             let vm = queue.vm();

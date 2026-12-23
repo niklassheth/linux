@@ -1359,12 +1359,64 @@ struct VmInner<'drm> {
     context_cleared: bool,
 }
 
+/// Fixed-size set of unmapped VA ranges to invalidate with one TLB flush.
+struct TlbRanges {
+    ranges: [(u64, u64); 8],
+    len: usize,
+    /// Flush the whole ASID, because `ranges` overflowed.
+    flush_asid: bool,
+}
+
+impl TlbRanges {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            ranges: [(0, 0); 8],
+            len: 0,
+            flush_asid: false,
+        }
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.len == 0 && !self.flush_asid
+    }
+
+    /// Add `[va, va + range)`, merging it with the previous range if adjacent.
+    #[inline]
+    fn record(&mut self, va: u64, range: u64) {
+        if range == 0 || self.flush_asid {
+            return;
+        }
+        if self.len > 0 {
+            let (prev_va, prev_len) = self.ranges[self.len - 1];
+            if prev_va.saturating_add(prev_len) == va {
+                self.ranges[self.len - 1].1 = prev_len.saturating_add(range);
+                return;
+            }
+        }
+        if self.len < self.ranges.len() {
+            self.ranges[self.len] = (va, range);
+            self.len += 1;
+        } else {
+            self.flush_asid = true;
+        }
+    }
+
+    /// Invalidate all recorded ranges in the TLB entries of `asid`.
+    fn flush(&self, asid: u16) {
+        if self.flush_asid {
+            crate::mem::tlbi_aside1os(asid);
+        } else {
+            crate::mem::tlbi_va_ranges(asid, &self.ranges[..self.len]);
+        }
+    }
+}
+
 /// Stack-resident batch of pending GPU UAT TLB invalidations accumulated across
 /// ops in a single `DRM_IOCTL_ASAHI_VM_BIND` call and flushed once on exit.
 pub(crate) struct VmTlbBatch {
-    ranges: [(u64, u64); 8],
-    len: usize,
-    flush_asid: bool,
+    tlb: TlbRanges,
     observed_asid: Option<u16>,
     retired_pins: KVec<Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>>,
     retired_bos: KVec<ARef<Bo>>,
@@ -1374,9 +1426,7 @@ impl VmTlbBatch {
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
-            ranges: [(0, 0); 8],
-            len: 0,
-            flush_asid: false,
+            tlb: TlbRanges::new(),
             observed_asid: None,
             retired_pins: KVec::new(),
             retired_bos: KVec::new(),
@@ -1403,26 +1453,11 @@ impl VmTlbBatch {
         }
         if let Some(a) = asid {
             if self.observed_asid.is_some_and(|prev| prev != a) {
-                self.flush_asid = true;
+                self.tlb.flush_asid = true;
             }
             self.observed_asid = Some(a);
         }
-        if self.flush_asid {
-            return;
-        }
-        if self.len > 0 {
-            let (prev_va, prev_len) = self.ranges[self.len - 1];
-            if prev_va.saturating_add(prev_len) == va {
-                self.ranges[self.len - 1].1 = prev_len.saturating_add(range);
-                return;
-            }
-        }
-        if self.len < self.ranges.len() {
-            self.ranges[self.len] = (va, range);
-            self.len += 1;
-        } else {
-            self.flush_asid = true;
-        }
+        self.tlb.record(va, range);
     }
 
     /// Issue one coalesced GPU TLB invalidation for all recorded VA ranges,
@@ -1430,19 +1465,12 @@ impl VmTlbBatch {
     /// only after GPU TLBs have been shot down.
     #[inline]
     pub(crate) fn flush(&mut self, vm: &Vm<'_>) {
-        if self.len != 0 || self.flush_asid {
+        if !self.tlb.is_empty() {
             let live_asid = vm.slots.lookup_vm_asid(vm.vm_id).or(self.observed_asid);
             if let Some(a) = live_asid {
-                if self.flush_asid {
-                    crate::mem::tlbi_aside1os(a);
-                } else {
-                    for &(va, range) in &self.ranges[..self.len] {
-                        crate::mem::tlbi_va_range(a, va, range);
-                    }
-                }
+                self.tlb.flush(a);
             }
-            self.len = 0;
-            self.flush_asid = false;
+            self.tlb = TlbRanges::new();
             self.observed_asid = None;
         }
         self.retired_pins.clear();
@@ -1675,52 +1703,68 @@ impl VmInner<'_> {
         Ok(())
     }
 
-    fn drain_deferred(&mut self, asid: Option<u16>, retired: &mut RetiredRefs) -> Result {
+    /// Unmap all deferred ranges that no work in flight can use any more, flush
+    /// the TLB once for all of them, and move their references into `retired` to
+    /// drop off-lock.
+    ///
+    /// `resident_asid` looks up the current ASID of this VM. It is called after
+    /// the PTEs are gone, so that a job which pins an ASID meanwhile either has
+    /// its ASID flushed here or never sees the old PTEs.
+    fn drain_deferred(
+        &mut self,
+        resident_asid: impl FnOnce() -> Option<u16>,
+        retired: &mut RetiredRefs,
+    ) -> Result {
         if self.deferred_unmaps.is_empty() {
             return Ok(());
         }
         let min_active = self.active_work_seqs.iter().copied().min();
-        let mut unmapped_any = false;
+        let mut tlb = TlbRanges::new();
+        // An entry that fails to unmap stays queued, and so keeps its pages. The
+        // flush below must still cover the ones before it.
+        let mut res = Ok(());
         if min_active.is_none() && retired.deferred.is_empty() {
             // Fast OOM-proof full drain: unmap every deferred entry in place,
             // then move the whole vector into `retired` with zero allocation.
             for item in self.deferred_unmaps.iter() {
-                let _ = self.pgtable.unmap_range(item.va, item.range)?;
-                if let Some(a) = asid {
-                    crate::mem::tlbi_va_range(a, item.va, item.range);
+                tlb.record(item.va, item.range);
+                if let Err(e) = self.pgtable.unmap_range(item.va, item.range) {
+                    res = Err(e);
+                    break;
                 }
-                unmapped_any = true;
             }
-            retired.deferred = core::mem::take(&mut self.deferred_unmaps);
+            if res.is_ok() {
+                retired.deferred = core::mem::take(&mut self.deferred_unmaps);
+            }
         } else {
             let mut idx = 0usize;
             while idx < self.deferred_unmaps.len() {
-                let can_drain = match min_active {
-                    None => true,
-                    Some(min_seq) => self.deferred_unmaps[idx].retire_after_seq < min_seq,
-                };
-                if can_drain {
-                    if retired.deferred.reserve(1, GFP_KERNEL).is_err() {
-                        // Leave remaining entries queued rather than dropping a
-                        // `PinnedSGTable` under `Vm::inner`.
-                        break;
-                    }
-                    if let Ok(item) = self.deferred_unmaps.remove(idx) {
-                        let res = self.pgtable.unmap_range(item.va, item.range);
-                        if let Some(a) = asid {
-                            crate::mem::tlbi_va_range(a, item.va, item.range);
-                        }
-                        unmapped_any = true;
-                        let _ = retired.deferred.push_within_capacity(item);
-                        let _ = res?;
-                    }
-                } else {
+                let item = &self.deferred_unmaps[idx];
+                if min_active.is_some_and(|min_seq| item.retire_after_seq >= min_seq) {
                     idx += 1;
+                    continue;
+                }
+                if retired.deferred.reserve(1, GFP_KERNEL).is_err() {
+                    // Leave remaining entries queued rather than dropping a
+                    // `PinnedSGTable` under `Vm::inner`.
+                    break;
+                }
+                tlb.record(item.va, item.range);
+                if let Err(e) = self.pgtable.unmap_range(item.va, item.range) {
+                    res = Err(e);
+                    break;
+                }
+                if let Ok(item) = self.deferred_unmaps.remove(idx) {
+                    let _ = retired.deferred.push_within_capacity(item);
                 }
             }
         }
-        if unmapped_any && asid.is_none() {
-            self.flush_without_asid();
+        let unmapped_any = !tlb.is_empty();
+        if unmapped_any {
+            match resident_asid() {
+                Some(asid) => tlb.flush(asid),
+                None => self.flush_without_asid(),
+            }
         }
         if unmapped_any && self.in_flight_works == 0 {
             if self.dmabuf_gen == 0 && !self.dmabuf_bos.is_empty() {
@@ -1732,7 +1776,7 @@ impl VmInner<'_> {
                 }
             }
         }
-        Ok(())
+        res
     }
 
     fn rebuild_dmabuf_bos(&mut self, cur_gen: u64, retired: &mut RetiredRefs) -> Result {
@@ -2304,7 +2348,6 @@ impl<'drm> Vm<'drm> {
         // so pages automatically unpin when the final VM mapping drops.
         let sgt_pin = Arc::new(bo.pin_sg_table(dev)?, GFP_KERNEL)?;
         let sgt = sgt_pin.as_sg_table(dev)?;
-        let asid = self.slots.lookup_vm_asid(self.vm_id);
 
         let wait_start = kernel::time::Instant::<kernel::time::Monotonic>::now();
         let mut retired = RetiredRefs::new();
@@ -2352,7 +2395,7 @@ impl<'drm> Vm<'drm> {
                     .any(|d| addr < d.va + d.range && end > d.va);
             if guard.in_flight_works == 0 || !overlaps_live_or_deferred {
                 if guard.in_flight_works == 0 {
-                    guard.drain_deferred(asid, &mut retired)?;
+                    guard.drain_deferred(|| self.slots.lookup_vm_asid(self.vm_id), &mut retired)?;
                 }
                 break guard;
             }
@@ -2462,7 +2505,7 @@ impl<'drm> Vm<'drm> {
                 self.uat_cfg.vm_end,
                 &mut retired,
             );
-            let _ = inner.drain_deferred(asid, &mut retired);
+            let _ = inner.drain_deferred(|| self.slots.lookup_vm_asid(self.vm_id), &mut retired);
         }
         drop(retired);
     }
@@ -2485,7 +2528,8 @@ impl<'drm> Vm<'drm> {
         {
             let mut inner = self.inner.lock();
             if inner.in_flight_works == 0 {
-                let _ = inner.drain_deferred(asid, &mut retired);
+                let _ =
+                    inner.drain_deferred(|| self.slots.lookup_vm_asid(self.vm_id), &mut retired);
             }
             let affects_dmabuf = inner.affects_dmabuf_cache(bo);
             let mut idx = 0usize;
@@ -3956,7 +4000,6 @@ impl<'drm> Vm<'drm> {
     /// Decrement `in_flight_works` after GPU retirement and drain any deferred
     /// unmaps whose epoch precedes every remaining in-flight work on this VM.
     pub(crate) fn end_work(&self, seq: u64) -> Result {
-        let asid = self.slots.lookup_vm_asid(self.vm_id);
         let mut retired = RetiredRefs::new();
         let res = {
             let mut inner = self.inner.lock();
@@ -3967,7 +4010,7 @@ impl<'drm> Vm<'drm> {
             if let Some(pos) = inner.active_work_seqs.iter().position(|&s| s == seq) {
                 let _ = inner.active_work_seqs.remove(pos);
             }
-            inner.drain_deferred(asid, &mut retired)
+            inner.drain_deferred(|| self.slots.lookup_vm_asid(self.vm_id), &mut retired)
         };
         drop(retired);
         res

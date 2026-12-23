@@ -41,6 +41,7 @@ struct apple_rtkit {
 	struct completion ap_pwr_ack_completion;
 	struct completion idle_notification_completion;
 	struct completion ioreport_ack_completion;
+	bool idle_sync_timeout_logged;
 	struct completion second_host_pwr_ack_completion;
 
 	int boot_result;

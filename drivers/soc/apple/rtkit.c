@@ -65,6 +65,8 @@ enum {
 
 #define APPLE_RTKIT_SYSLOG_TYPE GENMASK_ULL(59, 52)
 
+#define APPLE_RTKIT_IOREPORT_FLUSH 4
+
 #define APPLE_RTKIT_SYSTEM7_BUFFER_REPLY 5
 
 #define APPLE_RTKIT_SYSLOG_LOG 5
@@ -78,6 +80,9 @@ enum {
 #define APPLE_RTKIT_OSLOG_NOTIFY 2
 #define APPLE_RTKIT_OSLOG_SIZE GENMASK_ULL(55, 36)
 #define APPLE_RTKIT_OSLOG_IOVA GENMASK_ULL(35, 0)
+
+/* How long each APPLE_RTKIT_QUIRK_IDLE_SYNC step waits for the firmware. */
+#define APPLE_RTKIT_IDLE_SYNC_MS 200U
 
 #define APPLE_RTKIT_MIN_SUPPORTED_VERSION 11
 #define APPLE_RTKIT_MAX_SUPPORTED_VERSION 12
@@ -494,10 +499,11 @@ static void apple_rtkit_ioreport_rx(struct apple_rtkit *rtk, u64 msg)
 		apple_rtkit_common_rx_get_buffer(rtk, &rtk->ioreport_buffer,
 						 APPLE_RTKIT_EP_IOREPORT, msg);
 		break;
-	/* unknown, must be ACKed or the co-processor will hang */
-	case 0x4:
+	/* reply to the flush sent by apple_rtkit_idle_ap() */
+	case APPLE_RTKIT_IOREPORT_FLUSH:
 		complete(&rtk->ioreport_ack_completion);
 		break;
+	/* unknown, must be ACKed or the co-processor will hang */
 	case 0x8:
 	case 0xc:
 		apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_IOREPORT, msg,
@@ -785,10 +791,13 @@ static void apple_rtkit_second_host_rx_work(struct work_struct *work)
 			break;
 		}
 	} else {
+		u64 reply;
+
 		dev_dbg(rtk->dev,
 			"RTKit second-host: rx ep=0x%02x msg=%016llx\n", ep, msg);
-		if (ep == 0x30 && (msg >> 60) == 0x3)
-			apple_rtkit_second_host_send(rtk, ep, 0x2000000000000000ULL);
+		if (rtk->ops->second_host_message &&
+		    rtk->ops->second_host_message(rtk->cookie, ep, msg, &reply))
+			apple_rtkit_second_host_send(rtk, ep, reply);
 	}
 
 	kfree(rtk_work);
@@ -1304,18 +1313,33 @@ int apple_rtkit_poweroff(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_poweroff);
 
+/* Best effort: firmware that stays silent still accepts the power request. */
+static void apple_rtkit_idle_sync_wait(struct apple_rtkit *rtk,
+				       struct completion *c, const char *what)
+{
+	if (wait_for_completion_timeout(c, msecs_to_jiffies(APPLE_RTKIT_IDLE_SYNC_MS)))
+		return;
+	if (rtk->idle_sync_timeout_logged)
+		return;
+	rtk->idle_sync_timeout_logged = true;
+	dev_warn(rtk->dev, "RTKit: no %s within %u ms while going idle\n",
+		 what, APPLE_RTKIT_IDLE_SYNC_MS);
+}
+
 int apple_rtkit_idle_ap(struct apple_rtkit *rtk)
 {
 	int ret;
 
-	if (test_bit(APPLE_RTKIT_EP_IOREPORT, rtk->endpoints)) {
+	if (apple_rtkit_has_quirk(rtk, APPLE_RTKIT_QUIRK_IDLE_SYNC) &&
+	    test_bit(APPLE_RTKIT_EP_IOREPORT, rtk->endpoints)) {
 		reinit_completion(&rtk->ioreport_ack_completion);
 		ret = apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_IOREPORT,
-					       FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE, 0x4),
+					       FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE,
+							  APPLE_RTKIT_IOREPORT_FLUSH),
 					       NULL, false);
 		if (!ret)
-			wait_for_completion_timeout(&rtk->ioreport_ack_completion,
-						    msecs_to_jiffies(200));
+			apple_rtkit_idle_sync_wait(rtk, &rtk->ioreport_ack_completion,
+						   "ioreport flush reply");
 	}
 
 	ret = apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
@@ -1347,14 +1371,17 @@ EXPORT_SYMBOL_GPL(apple_rtkit_idle_ap);
 
 int apple_rtkit_idle_iop(struct apple_rtkit *rtk)
 {
+	bool sync = apple_rtkit_has_quirk(rtk, APPLE_RTKIT_QUIRK_IDLE_SYNC);
 	int ret;
 
-	reinit_completion(&rtk->idle_notification_completion);
+	if (sync)
+		reinit_completion(&rtk->idle_notification_completion);
 	ret = apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
 	if (ret)
 		return ret;
-	wait_for_completion_timeout(&rtk->idle_notification_completion,
-				    msecs_to_jiffies(200));
+	if (sync)
+		apple_rtkit_idle_sync_wait(rtk, &rtk->idle_notification_completion,
+					   "idle notification");
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_idle_iop);

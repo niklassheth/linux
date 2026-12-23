@@ -41,6 +41,10 @@ struct apple_rtkit_shmem {
  *     and wait for the buffer exchange before requesting AP power on.
  * @APPLE_RTKIT_QUIRK_OSLOG_NO_SIZE: Omit the size field from replies allocating
  *     an oslog buffer; the reply contains only the type and page address.
+ * @APPLE_RTKIT_QUIRK_IDLE_SYNC: Flush ioreport before AP idle, and wait for the
+ *     firmware's idle notification after IOP idle. Both waits are bounded and
+ *     best effort. The notification is consumed, so this does not combine with
+ *     apple_rtkit_suspend_retained().
  *
  * Clients select these at initialization. Zero preserves the default protocol.
  */
@@ -49,6 +53,7 @@ enum apple_rtkit_quirks {
 	APPLE_RTKIT_QUIRK_EARLY_CRASHLOG = 1U << 0,
 	APPLE_RTKIT_QUIRK_OSLOG_NO_SIZE = 1U << 1,
 	APPLE_RTKIT_QUIRK_OSLOG_ACK = 1U << 2,
+	APPLE_RTKIT_QUIRK_IDLE_SYNC = 1U << 3,
 };
 
 /*
@@ -64,6 +69,11 @@ enum apple_rtkit_quirks {
  *                 should return true if it handled the message. If it
  *                 returns false, the message will be passed on to the
  *                 worker thread.
+ * @second_host_message:
+ *                 Called for each non-management message on the optional
+ *                 "second-host" mailbox. Returns true after setting @reply to
+ *                 have it sent back on the same endpoint. Called from a worker
+ *                 thread. Messages are dropped if not specified.
  * @shmem_setup:   Setup shared memory buffer. If bfr.is_iomem is true the
  *                 buffer is managed by the co-processor and needs to be mapped.
  *                 Otherwise the buffer is managed by Linux and needs to be
@@ -78,6 +88,8 @@ struct apple_rtkit_ops {
 	void (*crashed)(void *cookie, const void *crashlog, size_t crashlog_size);
 	void (*recv_message)(void *cookie, u8 endpoint, u64 message);
 	bool (*recv_message_early)(void *cookie, u8 endpoint, u64 message);
+	bool (*second_host_message)(void *cookie, u8 endpoint, u64 message,
+				    u64 *reply);
 	int (*shmem_setup)(void *cookie, struct apple_rtkit_shmem *bfr);
 	void (*shmem_destroy)(void *cookie, struct apple_rtkit_shmem *bfr);
 };

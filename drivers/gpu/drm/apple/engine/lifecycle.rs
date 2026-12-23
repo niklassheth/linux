@@ -88,6 +88,8 @@ pub(crate) struct EnginePower {
     pub(crate) dev_rpm_held: bool,
     pub(crate) shared_pmgr_held: bool,
     pub(crate) dart_streams_disabled: bool,
+    /// The RTKit client, AFK rings and IOMFB memory have been freed for good.
+    pub(crate) torn_down: bool,
 }
 
 impl EnginePower {
@@ -109,6 +111,7 @@ impl EnginePower {
             dev_rpm_held: true,
             shared_pmgr_held,
             dart_streams_disabled: false,
+            torn_down: false,
         }
     }
 

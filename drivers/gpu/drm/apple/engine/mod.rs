@@ -477,6 +477,8 @@ impl DcpEngine {
     /// and AFK endpoints.
     fn mark_dead_locked(&self, pwr: &mut EnginePower, kind: FailKind) {
         let first = self.latch_dead(kind);
+        // Abort an in-flight call before `set_offline()` waits for it.
+        self.iomfb.mark_crashed();
         self.iomfb.set_offline();
         for (_, afk) in self.afk_eps.iter() {
             afk.mark_dead();
@@ -655,11 +657,7 @@ impl DcpEngine {
                 pwr.state
             );
             self.record_async_failure(FailKind::RtkitCrash);
-            // Only write coproc MMIO if FE/CPU are currently powered; if already
-            // parked/cold-off, ASC is already stopped.
-            if pwr.fe_pm_held && pwr.cpu_pm_held {
-                let _ = self.set_asc_cpu_run(false);
-            }
+            let _ = self.set_asc_cpu_run(&pwr, false);
             let _ = self.sync_dead(&mut pwr);
         }
         coordinator::notify_engine_crashed(self.id);
@@ -745,7 +743,7 @@ impl DcpEngine {
     /// RTKit/mbox shutdown, AFK/IOMFB DMA/PIODMA unmap), then drops all votes
     /// and domains cleanly. Prevents SErrors from accessing coproc/mailbox MMIO
     /// or unmapping DART pages while the fabric is power-gated.
-    fn with_teardown_power(&self, pwr: &mut EnginePower, f: impl FnOnce()) {
+    fn with_teardown_power(&self, pwr: &mut EnginePower, f: impl FnOnce(&EnginePower)) {
         let _ = self.power_fe(pwr, true);
         let _ = self.dev_rpm_power(pwr, true);
         let _ = self.power_cpu(pwr, true);
@@ -753,7 +751,7 @@ impl DcpEngine {
         let _ = self.shared_pmgr(pwr, true);
         let _ = self.dart_retained_streams(pwr, true);
 
-        f();
+        f(pwr);
 
         let _ = self.dart_retained_streams(pwr, false);
         let _ = self.shared_pmgr_write(pwr, false);
@@ -761,6 +759,37 @@ impl DcpEngine {
         let _ = self.power_cpu(pwr, false);
         let _ = self.dev_rpm_power(pwr, false);
         let _ = self.power_fe(pwr, false);
+    }
+
+    /// Final teardown of a dead or unbound engine: stops the ASC, destroys the
+    /// RTKit client and frees all firmware-visible memory, all inside the
+    /// teardown power bracket. Does nothing once that has completed and no
+    /// power is held, so an engine that crashed and was powered down earlier
+    /// is not powered up again on unbind.
+    fn teardown_locked(&self, pwr: &mut EnginePower) {
+        if pwr.torn_down && !pwr.any_power_held() {
+            return;
+        }
+        self.iomfb.mark_crashed();
+        self.iomfb.set_offline();
+        for (_, afk) in self.afk_eps.iter() {
+            afk.mark_dead();
+        }
+        self.with_teardown_power(pwr, |pwr| {
+            let _ = self.set_asc_cpu_run(pwr, false);
+            self.bridge.set_rtkit(ptr::null());
+            // Callbacks still queued are flushed by the client's destructor; they
+            // find the send side closed. Drop it outside the `rtkit` lock.
+            let rtk = self.rtkit.lock().take();
+            drop(rtk);
+
+            self.detach_dptx_phy();
+            for (_, afk) in self.afk_eps.iter() {
+                afk.free_ring();
+            }
+            self.iomfb.free_all_dma();
+        });
+        pwr.torn_down = true;
     }
 
     fn resume_retained_locked(&self, pwr: &mut EnginePower) -> Result<()> {
@@ -777,7 +806,7 @@ impl DcpEngine {
             rtk.as_mut().rearm_retained()?;
         }
 
-        self.set_asc_cpu_run(true)?;
+        self.set_asc_cpu_run(pwr, true)?;
 
         {
             let mut rtk_guard = self.rtkit.lock();
@@ -804,7 +833,7 @@ impl DcpEngine {
         self.shared_pmgr(pwr, true)?;
         self.dart_retained_streams(pwr, true)?;
 
-        self.set_asc_cpu_run(true)?;
+        self.set_asc_cpu_run(pwr, true)?;
 
         {
             let mut rtk_guard = self.rtkit.lock();
@@ -967,27 +996,7 @@ impl DcpEngine {
                 return Ok(());
             }
             EngineState::Dead(_) => {
-                if pwr.any_power_held() {
-                    // Tear down ASC, RTKit/mbox, and DMA under the teardown power
-                    // bracket so the dead engine drops all power domains cleanly
-                    // without raising an SError.
-                    self.with_teardown_power(pwr, || {
-                        self.iomfb.set_offline();
-                        for (_, afk) in self.afk_eps.iter() {
-                            afk.mark_dead();
-                        }
-                        let _ = self.set_asc_cpu_run(false);
-                        self.bridge.set_rtkit(ptr::null());
-                        let rtk = self.rtkit.lock().take();
-                        drop(rtk);
-
-                        self.detach_dptx_phy();
-                        for (_, afk) in self.afk_eps.iter() {
-                            afk.free_ring();
-                        }
-                        self.iomfb.free_all_dma();
-                    });
-                }
+                self.teardown_locked(pwr);
                 return Err(EIO);
             }
             EngineState::Running => {}
@@ -1029,7 +1038,7 @@ impl DcpEngine {
 
     fn power_down_cold_locked(&self, pwr: &mut EnginePower) -> Result<()> {
         self.iomfb.set_offline();
-        self.set_asc_cpu_run(false)?;
+        self.set_asc_cpu_run(pwr, false)?;
         self.dart_retained_streams(pwr, false)?;
         self.pmp_report(pwr, false)?;
         // The boot state may carry this engine's shared bits without Linux
@@ -1078,7 +1087,7 @@ impl DcpEngine {
             }
         }
 
-        self.set_asc_cpu_run(false)?;
+        self.set_asc_cpu_run(pwr, false)?;
         self.dart_retained_streams(pwr, false)?;
         self.pmp_report(pwr, false)?;
         self.shared_pmgr(pwr, false)?;
@@ -1094,42 +1103,11 @@ impl DcpEngine {
         let mut pwr = self.power_lock.lock();
         self.awaiting_iboot_handoff.store(false, Ordering::Release);
         let _ = self.sync_dead(&mut pwr);
-        match pwr.state {
-            EngineState::Running => {
-                if self.park_locked(&mut pwr, false).is_err() {
-                    let _ = self.power_down_cold_locked(&mut pwr);
-                }
-            }
-            EngineState::Parked | EngineState::ColdOff => {
-                if pwr.any_power_held() {
-                    let _ = self.power_down_cold_locked(&mut pwr);
-                }
-            }
-            EngineState::Unadopted { .. }
-            | EngineState::Dead(_)
-            | EngineState::Booting
-            | EngineState::Parking
-            | EngineState::Resuming => {
-                let _ = self.power_down_cold_locked(&mut pwr);
-            }
+        if pwr.state == EngineState::Running {
+            // A failed park leaves the engine `Dead`; the teardown below stops it.
+            let _ = self.park_locked(&mut pwr, false);
         }
-        self.iomfb.set_offline();
-        for (_, afk) in self.afk_eps.iter() {
-            afk.mark_dead();
-        }
-        self.bridge.set_rtkit(ptr::null());
-
-        self.with_teardown_power(&mut pwr, || {
-            // Callbacks still queued are flushed by the client's destructor; they
-            // find the send side closed. Drop it outside the `rtkit` lock.
-            let rtk = self.rtkit.lock().take();
-            drop(rtk);
-
-            for (_, afk) in self.afk_eps.iter() {
-                afk.free_ring();
-            }
-            self.iomfb.free_all_dma();
-        });
+        self.teardown_locked(&mut pwr);
     }
 
     /// Programs display mode & enables display power on this engine.
@@ -1297,7 +1275,15 @@ impl DcpEngine {
 
     /// Starts or stops the coprocessor CPU through `CPU_CONTROL`.
     /// Whole-word writes as captured: RUN alone to start, zero written twice to stop.
-    fn set_asc_cpu_run(&self, run: bool) -> Result<()> {
+    ///
+    /// `CPU_CONTROL` faults while the FE or CPU domain is off. A CPU without
+    /// power is already stopped, so stopping it is then a no-op.
+    fn set_asc_cpu_run(&self, pwr: &EnginePower, run: bool) -> Result<()> {
+        let powered = (self.pm.fe_dev.is_null() || pwr.fe_pm_held)
+            && (self.pm.cpu_dev.is_null() || pwr.cpu_pm_held);
+        if !powered {
+            return if run { Err(EIO) } else { Ok(()) };
+        }
         let guard = self.asc_mmio.try_access().ok_or(ENXIO)?;
         if run {
             guard.write32(ASC_CPU_CONTROL_RUN, ASC_CPU_CONTROL);

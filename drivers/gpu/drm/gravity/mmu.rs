@@ -58,6 +58,7 @@ use crate::{
     hw::{
         regs::uat,
         AsidRetire,
+        OperandPoolSpec,
         UatConfig,
         UpperRootPolicy, //
     },
@@ -80,7 +81,8 @@ use crate::{
         EventGridAllocator,
         OperandBankAllocator,
         PbSlotAllocator, //
-    }, //
+    },
+    transport::scheduled_compute::UnifiedOperandPages, //
 };
 
 /// Minimum userspace GPU VA exposed in `drm_asahi_params_global::vm_start` (`16 KiB`).
@@ -147,6 +149,9 @@ pub(crate) struct CachedRenderOperand {
 #[pin_data]
 pub(crate) struct MmuSlots {
     firmware: Arc<Mutex<KBox<FirmwareSession>>>,
+    /// Copy of the chip's operand pool parameters, readable without the
+    /// firmware lock.
+    operand_pool: OperandPoolSpec,
     #[pin]
     asids: Mutex<AsidAllocator>,
     #[pin]
@@ -200,6 +205,7 @@ impl MmuSlots {
         Arc::pin_init(
             try_pin_init!(Self {
                 firmware,
+                operand_pool: chip.operand_pool,
                 asids <- new_mutex!(asids),
                 grids <- new_mutex!(EventGridAllocator::new()),
                 pb_slots <- new_mutex!(PbSlotAllocator::new(layout::MAX_PB_SLOTS)),
@@ -1342,6 +1348,9 @@ struct VmInner<'drm> {
     operand_pool: Option<VmOperandPool>,
     /// `(asid, generation)` of the unified operand pool mapped into this VM.
     unified_operand_key: Option<(u16, u64)>,
+    /// Pages for this VM's next unified operand pool, allocated ahead of taking
+    /// the firmware lock. Always `None` while `unified_operand_key` is set.
+    spare_operand_pages: Option<UnifiedOperandPages>,
     render_pools: Option<Arc<Mutex<VmRenderPools>>>,
     /// PB slot owned by this VM when the chip ties PB slots to render grid pairs
     /// (`GridAllocSpec::pb_slot_per_render_pair`); freed when the VM drops.
@@ -1979,6 +1988,7 @@ impl<'drm> Vm<'drm> {
                     upper_aliased_ranges: KVec::new(),
                     operand_pool: None,
                     unified_operand_key: None,
+                    spare_operand_pages: None,
                     render_pools: None,
                     render_pb_slot: None,
                     compute_scratch: None,
@@ -2039,7 +2049,52 @@ impl<'drm> Vm<'drm> {
 
     /// Record which unified operand pool is mapped into this VM.
     pub(crate) fn set_unified_operand_key(&self, key: Option<(u16, u64)>) {
-        self.inner.lock().unified_operand_key = key;
+        let unused = {
+            let mut inner = self.inner.lock();
+            inner.unified_operand_key = key;
+            if key.is_some() {
+                inner.spare_operand_pages.take()
+            } else {
+                None
+            }
+        };
+        // Set only if two threads prepared the first job of this VM at once.
+        drop(unused);
+    }
+
+    /// Take the pages set aside by [`Self::prealloc_unified_operand`], if any.
+    pub(crate) fn take_spare_operand_pages(&self) -> Option<UnifiedOperandPages> {
+        self.inner.lock().spare_operand_pages.take()
+    }
+
+    /// Allocate the pages of a unified operand pool if this VM has none mapped.
+    ///
+    /// A pool is well over 100 MiB. Allocating and zeroing it takes long enough
+    /// to stall every other client if it is left until the firmware lock is held.
+    fn prealloc_unified_operand(&self) -> Result {
+        let OperandPoolSpec::DeviceSharedUnified {
+            pool_base_va,
+            state_size,
+            stage,
+            ..
+        } = self.slots.operand_pool
+        else {
+            return Ok(());
+        };
+        let has_pages = |inner: &VmInner<'_>| {
+            inner.unified_operand_key.is_some() || inner.spare_operand_pages.is_some()
+        };
+        if has_pages(&self.inner.lock()) {
+            return Ok(());
+        }
+        let pages = UnifiedOperandPages::alloc(pool_base_va, state_size, &stage)?;
+        // Declared after `pages`, so that these are freed off-lock if another
+        // thread was faster.
+        let mut inner = self.inner.lock();
+        if !has_pages(&inner) {
+            inner.spare_operand_pages = Some(pages);
+        }
+        Ok(())
     }
 
     /// Reserve an exact VA range `[va, va + size)` inside this VM's kernel window.
@@ -2166,11 +2221,14 @@ impl<'drm> Vm<'drm> {
         Ok(())
     }
 
-    /// Map fresh zeroed pages into every region the shrinker evicted.
+    /// Map fresh zeroed pages into every region the shrinker evicted, and set
+    /// aside the pages for a unified operand pool if the job will need one.
     ///
     /// Called at job creation with the job's work guard held, so the shrinker
-    /// leaves this VM alone until the job retires.
+    /// leaves this VM alone until the job retires. The caller must not hold the
+    /// firmware lock.
     pub(crate) fn repopulate_evicted(&self) -> Result {
+        self.prealloc_unified_operand()?;
         if !self.has_evicted.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -2849,17 +2907,7 @@ impl<'drm> Vm<'drm> {
         let asid = self.slots.lookup_vm_asid(self.vm_id);
         let mut inner = self.inner.lock();
         inner.kernel_regions.reserve(1, GFP_KERNEL)?;
-        let mut cur_va = va;
-        let page_u64 = uat::PAGE_SIZE as u64;
-        for &phys in phys_addrs.iter() {
-            if let Err(e) = inner.pgtable.map_range(cur_va, phys, page_u64, iommu_prot) {
-                if cur_va > va {
-                    let _ = inner.pgtable.unmap_range(va, cur_va - va);
-                }
-                return Err(e);
-            }
-            cur_va += page_u64;
-        }
+        map_page_list(&mut inner.pgtable, va, &phys_addrs, iommu_prot)?;
         if let Some(a) = asid {
             crate::mem::tlbi_va_range(a, va, size as u64);
         }
@@ -2937,22 +2985,7 @@ impl<'drm> Vm<'drm> {
         let asid = self.slots.lookup_vm_asid(self.vm_id);
         let mut inner = self.inner.lock();
         inner.aliased_render_ranges.reserve(1, GFP_KERNEL)?;
-        let mut cur_va = va;
-        for &phys in phys_pages {
-            if (phys & uat::PAGE_OFFSET_MASK) != 0 || (phys & !uat::PTE_ADDR_MASK) != 0 {
-                if cur_va > va {
-                    let _ = inner.pgtable.unmap_range(va, cur_va - va);
-                }
-                return Err(EINVAL);
-            }
-            if let Err(e) = inner.pgtable.map_range(cur_va, phys, page_u64, iommu_prot) {
-                if cur_va > va {
-                    let _ = inner.pgtable.unmap_range(va, cur_va - va);
-                }
-                return Err(e);
-            }
-            cur_va += page_u64;
-        }
+        map_page_list(&mut inner.pgtable, va, phys_pages, iommu_prot)?;
         if let Some(a) = asid {
             crate::mem::tlbi_va_range(a, va, total);
         }
@@ -4105,6 +4138,35 @@ impl PinnedDrop for Vm<'_> {
         }
         self.unmap_all();
     }
+}
+
+/// Map the 16 KiB pages `phys_pages` at consecutive addresses from `va`, with one
+/// page-table walk for each physically contiguous run. Maps nothing on error.
+fn map_page_list(
+    pgtable: &mut UatPageTable<'_>,
+    va: u64,
+    phys_pages: &[u64],
+    iommu_prot: u32,
+) -> Result {
+    let page = uat::PAGE_SIZE as u64;
+    let mut cur_va = va;
+    let mut rest = phys_pages;
+    while let Some(&first) = rest.first() {
+        let run = 1 + rest
+            .windows(2)
+            .take_while(|w| w[0].checked_add(page) == Some(w[1]))
+            .count();
+        let len = run as u64 * page;
+        if let Err(e) = pgtable.map_range(cur_va, first, len, iommu_prot) {
+            if cur_va > va {
+                let _ = pgtable.unmap_range(va, cur_va - va);
+            }
+            return Err(e);
+        }
+        cur_va += len;
+        rest = &rest[run..];
+    }
+    Ok(())
 }
 
 /// Locate the physical address of the single 16 KiB page at `bo_offset` inside `sgt`.

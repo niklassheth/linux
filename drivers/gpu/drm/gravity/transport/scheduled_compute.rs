@@ -71,6 +71,7 @@ use crate::{
     hw::{
         regs::uat,
         OperandPoolSpec,
+        OperandStageSpec,
         ComputeWrapperMode,
         ScheduledCompletionMode,
         ScheduledFraming,
@@ -82,6 +83,7 @@ use crate::{
         CachedFwPtr, //
     },
     mmu::{
+        KernelPage,
         MmuSlots,
         SharedComputeBacking,
         UnifiedOperandSlot,
@@ -1429,6 +1431,118 @@ pub(crate) struct DeviceSharedOperandHandles {
     pub(crate) num_buffers: u32,
 }
 
+/// Initialized pages of a unified operand pool, not yet bound to an ASID.
+///
+/// Their contents only depend on the chip, as every pool uses the same VAs.
+pub(crate) struct UnifiedOperandPages {
+    render_directory_va: u64,
+    render_table_va: u64,
+    compute_directory_va: u64,
+    compute_table_va: u64,
+    compute_state_va: u64,
+    /// `(va, physical pages, writable)`
+    spans: KVec<(u64, KVVec<u64>, bool)>,
+    /// Owns the memory behind `spans`.
+    pages: KVec<KVVec<KernelPage>>,
+}
+
+impl UnifiedOperandPages {
+    /// Allocate and fill the pages for a pool at `pool_base_va`: completely
+    /// disjoint render and compute banks, so that concurrent ASIDs never alias a
+    /// `GlobalBank`.
+    ///
+    /// Slow. Call it without the firmware lock if possible.
+    pub(crate) fn alloc(
+        pool_base_va: u64,
+        state_size: usize,
+        stage: &OperandStageSpec,
+    ) -> Result<Self> {
+        let dir_size = stage.directory_size as u64;
+        // Place the first operand buffer past the state region plus a 32 KiB guard
+        // (`+0x5_8000` for `0x4_0000` state on G17S; `+0x9_8000` for `0x8_0000` on G17C).
+        let state_offset = dir_size + 0x1_0000;
+        let first_buf_offset = state_offset + (state_size as u64) + 0x8000;
+        let bank_stride = (first_buf_offset
+            + u64::from(stage.alloc_buffers) * stage.buffer_stride
+            + 0x00ff_ffff)
+            & !0x00ff_ffff;
+        let table_offset = dir_size + 0x8000;
+        let compute_base_va = pool_base_va + bank_stride;
+
+        let mut this = Self {
+            render_directory_va: pool_base_va,
+            render_table_va: pool_base_va + table_offset,
+            compute_directory_va: compute_base_va,
+            compute_table_va: compute_base_va + table_offset,
+            compute_state_va: compute_base_va + state_offset,
+            spans: KVec::new(),
+            pages: KVec::new(),
+        };
+        this.add_bank(
+            stage,
+            this.render_directory_va,
+            this.render_table_va,
+            None,
+            pool_base_va + first_buf_offset,
+        )?;
+        this.add_bank(
+            stage,
+            this.compute_directory_va,
+            this.compute_table_va,
+            Some((this.compute_state_va, state_size)),
+            compute_base_va + first_buf_offset,
+        )?;
+        Ok(this)
+    }
+
+    fn add_bank(
+        &mut self,
+        stage: &OperandStageSpec,
+        dir_va: u64,
+        tbl_va: u64,
+        state: Option<(u64, usize)>,
+        first_buf_va: u64,
+    ) -> Result {
+        let page = uat::PAGE_SIZE;
+        let num_buffers = stage.alloc_buffers as usize;
+        let pages_per_buf = stage.buffer_size / 0x1000;
+        let dir_populated_bytes = (num_buffers * pages_per_buf * 8 + (page - 1)) & !(page - 1);
+
+        let mut dir_bytes = KVVec::new();
+        dir_bytes.extend_with(dir_populated_bytes, 0, GFP_KERNEL)?;
+        let mut tbl_bytes = KVVec::new();
+        tbl_bytes.extend_with(page, 0, GFP_KERNEL)?;
+        for i in 0..num_buffers {
+            let buf_va = first_buf_va + (i as u64) * stage.buffer_stride;
+            put_u64(&mut tbl_bytes, i * 8, buf_va | stage.table_flag);
+            for pg in 0..pages_per_buf {
+                let entry_off = (i * pages_per_buf + pg) * 8;
+                put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);
+            }
+        }
+
+        let pages = &mut self.pages;
+        let dir_phys = if stage.repeat_directory {
+            SharedComputeBacking::alloc_span_tiled(pages, stage.directory_size, &dir_bytes)?
+        } else {
+            SharedComputeBacking::alloc_span(pages, stage.directory_size, Some(&dir_bytes))?
+        };
+        self.spans.push((dir_va, dir_phys, true), GFP_KERNEL)?;
+        let tbl_phys = SharedComputeBacking::alloc_span(pages, page, Some(&tbl_bytes))?;
+        self.spans.push((tbl_va, tbl_phys, true), GFP_KERNEL)?;
+        if let Some((state_va, state_size)) = state {
+            let state_phys = SharedComputeBacking::alloc_span(pages, state_size, None)?;
+            self.spans.push((state_va, state_phys, true), GFP_KERNEL)?;
+        }
+        for i in 0..num_buffers {
+            let buf_va = first_buf_va + (i as u64) * stage.buffer_stride;
+            let buf_phys = SharedComputeBacking::alloc_span(pages, stage.buffer_size, None)?;
+            self.spans.push((buf_va, buf_phys, true), GFP_KERNEL)?;
+        }
+        Ok(())
+    }
+}
+
 /// Allocate the firmware pages of the unified operand pool of `asid`.
 fn alloc_unified_operand_slot(
     dev: &Device<Bound>,
@@ -1488,9 +1602,7 @@ pub(crate) fn ensure_device_shared_operand_backing(
     let page = uat::PAGE_SIZE;
     let num_buffers = stage.alloc_buffers;
     let buf_size = stage.buffer_size;
-    let buf_stride = stage.buffer_stride;
     let dir_size = stage.directory_size;
-    let table_size = page;
 
     let rn_bank_idx = u32::from(asid) * 2;
     let cp_bank_idx = rn_bank_idx + 1;
@@ -1506,72 +1618,20 @@ pub(crate) fn ensure_device_shared_operand_backing(
     };
     let slot = &mut operands[pos];
     if slot.backing.is_none() {
-        let pages_per_buf = buf_size / 0x1000;
-        let dir_populated_bytes =
-            ((num_buffers as usize) * pages_per_buf * 8 + (page - 1)) & !(page - 1);
-        // Place the first operand buffer past the state region plus a 32 KiB guard
-        // (`+0x5_8000` for `0x4_0000` state on G17S; `+0x9_8000` for `0x8_0000` on G17C).
-        let state_offset = (dir_size as u64) + 0x1_0000;
-        let first_buf_offset = state_offset + (state_size as u64) + 0x8000;
-        let bank_stride = (first_buf_offset
-            + (num_buffers as u64) * buf_stride
-            + 0x00ff_ffff)
-            & !0x00ff_ffff;
-
-        let mut pages_store = KVec::new();
-        let mut spans = KVec::new();
-
-        let alloc_bank = |base_va: u64,
-                          with_state: bool,
-                          pages_store: &mut KVec<KVVec<crate::mmu::KernelPage>>,
-                          spans: &mut KVec<(u64, KVVec<u64>, bool)>|
-         -> Result<(u64, u64, u64)> {
-            let dir_va = base_va;
-            let tbl_va = base_va + (dir_size as u64) + 0x8000;
-            let st_va = base_va + state_offset;
-            let first_buf = base_va + first_buf_offset;
-
-            let mut dir_bytes = KVVec::new();
-            dir_bytes.extend_with(dir_populated_bytes, 0, GFP_KERNEL)?;
-            let mut tbl_bytes = KVVec::new();
-            tbl_bytes.extend_with(page, 0, GFP_KERNEL)?;
-
-            for i in 0..(num_buffers as usize) {
-                let buf_va = first_buf + (i as u64) * buf_stride;
-                put_u64(&mut tbl_bytes, i * 8, buf_va | stage.table_flag);
-                for pg in 0..pages_per_buf {
-                    let entry_off = (i * pages_per_buf + pg) * 8;
-                    put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);
-                }
-            }
-
-            let dir_phys = if stage.repeat_directory {
-                SharedComputeBacking::alloc_span_tiled(pages_store, dir_size, &dir_bytes)?
-            } else {
-                SharedComputeBacking::alloc_span(pages_store, dir_size, Some(&dir_bytes))?
-            };
-            let tbl_phys =
-                SharedComputeBacking::alloc_span(pages_store, table_size, Some(&tbl_bytes))?;
-            spans.push((dir_va, dir_phys, true), GFP_KERNEL)?;
-            spans.push((tbl_va, tbl_phys, true), GFP_KERNEL)?;
-            if with_state {
-                let st_phys = SharedComputeBacking::alloc_span(pages_store, state_size, None)?;
-                spans.push((st_va, st_phys, true), GFP_KERNEL)?;
-            }
-            for i in 0..(num_buffers as usize) {
-                let buf_va = first_buf + (i as u64) * buf_stride;
-                let bphys = SharedComputeBacking::alloc_span(pages_store, buf_size, None)?;
-                spans.push((buf_va, bphys, true), GFP_KERNEL)?;
-            }
-            Ok((dir_va, tbl_va, if with_state { st_va } else { 0 }))
+        // Normally allocated before the firmware lock was taken, except if the VM
+        // lost its ASID between creating the job and starting it.
+        let UnifiedOperandPages {
+            render_directory_va: rn_dir_va,
+            render_table_va: rn_tbl_va,
+            compute_directory_va: cp_dir_va,
+            compute_table_va: cp_tbl_va,
+            compute_state_va: cp_state_va,
+            spans,
+            pages: pages_store,
+        } = match vm.take_spare_operand_pages() {
+            Some(pages) => pages,
+            None => UnifiedOperandPages::alloc(pool_base_va, state_size, &stage)?,
         };
-
-        // Allocate completely disjoint per-ASID operand pools for render (`asid * 2`)
-        // and compute (`asid * 2 + 1`) so concurrent ASIDs never alias a GlobalBank.
-        let (rn_dir_va, rn_tbl_va, _) =
-            alloc_bank(pool_base_va, false, &mut pages_store, &mut spans)?;
-        let (cp_dir_va, cp_tbl_va, cp_state_va) =
-            alloc_bank(pool_base_va + bank_stride, true, &mut pages_store, &mut spans)?;
 
         let cp_support_va = slot.compute_support_va;
         let cp_aux_va = slot.compute_aux_va;
@@ -1604,7 +1664,7 @@ pub(crate) fn ensure_device_shared_operand_backing(
         fw.write_fw_u32(rn_aux_va, 2)?;
 
         // Seed GlobalBank[rn_bank_idx] (render) and GlobalBank[cp_bank_idx] (compute).
-        let total_4k_pages = num_buffers * (pages_per_buf as u32);
+        let total_4k_pages = num_buffers * ((buf_size / 0x1000) as u32);
         let encode_global_bank = |dir_va: u64, tbl_va: u64| -> [u8; GLOBAL_BANK_SIZE] {
             let mut b = [0u8; GLOBAL_BANK_SIZE];
             crate::fw::put_u32(&mut b, 0x00, (dir_va >> 7) as u32);

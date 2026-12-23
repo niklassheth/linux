@@ -95,6 +95,8 @@ impl Drop for RuntimePmGuard {
 /// stored whole under the spinlock.
 struct SubmissionCounters {
     pending: u32,
+    /// The part of `pending` that belongs to quarantined jobs and never retires.
+    quarantined: u32,
     total: u32,
     pending_ptr: CachedFwPtr,
     total_ptr: CachedFwPtr,
@@ -108,6 +110,7 @@ pub(crate) struct JobPowerGuard {
     power: Arc<PowerController>,
     count: u32,
     after_idle: bool,
+    quarantined: bool,
     _pm: RuntimePmGuard,
 }
 
@@ -117,11 +120,27 @@ impl JobPowerGuard {
     pub(crate) fn after_idle(&self) -> bool {
         self.after_idle
     }
+
+    /// Stop counting the job as GPU activity because it will never retire.
+    ///
+    /// Firmware still sees its commands as pending, and the domain stays up.
+    pub(crate) fn into_quarantined(mut self) -> Self {
+        if !self.quarantined {
+            self.quarantined = true;
+            self.power.submissions.lock().quarantined += self.count;
+        }
+        self
+    }
 }
 
 impl Drop for JobPowerGuard {
     fn drop(&mut self) {
         let mut c = self.power.submissions.lock();
+        // Before `pending` drops, so that `idle_ms()` never sees neither.
+        self.power.touch();
+        if self.quarantined {
+            c.quarantined -= self.count;
+        }
         c.pending = c.pending.wrapping_sub(self.count);
         c.pending_ptr.write_u32_fast(c.pending);
     }
@@ -225,7 +244,8 @@ pub(crate) struct PowerController {
     rpm_enabled: AtomicBool,
     boosted_fast: AtomicBool,
     boost_pending: AtomicBool,
-    last_submit_ns: AtomicU64,
+    /// When a command was last submitted or retired.
+    last_active_ns: AtomicU64,
     burst_start_ns: AtomicU64,
     submit_count: AtomicU32,
     #[pin]
@@ -248,9 +268,21 @@ enum PowerStep {
 
 impl PowerController {
     #[inline]
-    fn idle_ms_since_submit(&self) -> i64 {
+    fn touch(&self) {
+        self.last_active_ns
+            .store(crate::mem::gpu_timestamp_ns(), Ordering::Relaxed);
+    }
+
+    /// Time since the GPU last had work, `0` while a job is pending.
+    fn idle_ms(&self) -> i64 {
+        {
+            let c = self.submissions.lock();
+            if c.pending != c.quarantined {
+                return 0;
+            }
+        }
         let now_ns = crate::mem::gpu_timestamp_ns();
-        let last_ns = self.last_submit_ns.load(Ordering::Relaxed);
+        let last_ns = self.last_active_ns.load(Ordering::Relaxed);
         (now_ns.saturating_sub(last_ns) / 1_000_000) as i64
     }
 
@@ -259,7 +291,7 @@ impl PowerController {
         if st.stopped {
             return None;
         }
-        let idle_ms = self.idle_ms_since_submit();
+        let idle_ms = self.idle_ms();
         if self.boost_pending.swap(false, Ordering::AcqRel)
             && !st.boosted
             && idle_ms < IDLE_RELEASE_MS
@@ -332,7 +364,7 @@ impl PowerController {
         if !self.boost_pending.swap(false, Ordering::AcqRel) {
             return PowerStep::Continue;
         }
-        if self.idle_ms_since_submit() >= IDLE_RELEASE_MS {
+        if self.idle_ms() >= IDLE_RELEASE_MS {
             return PowerStep::Continue;
         }
         let Some(need_hwdata) = self.activate_boost_pmp(prof) else {
@@ -377,7 +409,7 @@ impl PowerController {
         if st.stopped || !st.boosted {
             return PowerStep::Done;
         }
-        let idle_ms = self.idle_ms_since_submit();
+        let idle_ms = self.idle_ms();
         if idle_ms >= IDLE_RELEASE_MS {
             return PowerStep::Continue;
         }
@@ -412,7 +444,7 @@ impl PowerController {
         if st.stopped || !st.boosted {
             return None;
         }
-        let idle_ms = self.idle_ms_since_submit();
+        let idle_ms = self.idle_ms();
         if idle_ms < IDLE_RELEASE_MS {
             return Some((IDLE_RELEASE_MS - idle_ms).clamp(1, i64::from(PMP_KEEPALIVE_MS)) as u32);
         }
@@ -465,6 +497,7 @@ impl PowerController {
             let spec = chip.boot_profile.submission_counters;
             SubmissionCounters {
                 pending: 0,
+                quarantined: 0,
                 total: 0,
                 pending_ptr: fw.cache_fw_u32(spec.map_or(0, |s| s.pending_va)),
                 total_ptr: fw.cache_fw_u32(spec.map_or(0, |s| s.total_va)),
@@ -481,7 +514,7 @@ impl PowerController {
                 rpm_enabled: AtomicBool::new(false),
                 boosted_fast: AtomicBool::new(false),
                 boost_pending: AtomicBool::new(false),
-                last_submit_ns: AtomicU64::new(0),
+                last_active_ns: AtomicU64::new(0),
                 burst_start_ns: AtomicU64::new(0),
                 submit_count: AtomicU32::new(0),
                 state <- new_mutex!(PowerState {
@@ -605,6 +638,7 @@ impl PowerController {
             power: self.clone(),
             count,
             after_idle,
+            quarantined: false,
             _pm: pm,
         })
     }
@@ -636,7 +670,7 @@ impl PowerController {
             return;
         }
         let now_ns = crate::mem::gpu_timestamp_ns();
-        self.last_submit_ns.store(now_ns, Ordering::Relaxed);
+        self.last_active_ns.store(now_ns, Ordering::Relaxed);
         if self.boosted_fast.load(Ordering::Acquire) {
             return;
         }

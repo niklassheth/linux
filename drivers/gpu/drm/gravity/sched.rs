@@ -3580,7 +3580,7 @@ impl<'drm> GravityExecShared<'drm> {
                 let q = QuarantinedJob {
                     _asid: job.asid,
                     _work_guard: job._work_guard,
-                    _power_guard: job.power_guard,
+                    _power_guard: job.power_guard.into_quarantined(),
                     _queue: job.queue,
                 };
                 if let Err(e) = to_quarantine.push_within_capacity(q) {
@@ -4021,7 +4021,7 @@ impl<'drm> GravityExecShared<'drm> {
             let q = QuarantinedJob {
                 _asid: job.asid,
                 _work_guard: job._work_guard,
-                _power_guard: job.power_guard,
+                _power_guard: job.power_guard.into_quarantined(),
                 _queue: job.queue,
             };
             if let Err(err) = to_quarantine.push_within_capacity(q) {

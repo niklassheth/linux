@@ -3516,6 +3516,7 @@ impl<'drm> GravityExecShared<'drm> {
             let dev = self.pdev.as_ref();
                     {
             let mut lp = self.slots.lane_pool().lock();
+            lp.begin_kick_pass();
             if lp.rt_in_flight == 0 {
                 let any_rt_waiting = st.active.iter().any(|j| {
                     j.remaining_cmds.last().is_some_and(|c| {

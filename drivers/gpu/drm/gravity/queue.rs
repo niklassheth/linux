@@ -222,6 +222,17 @@ impl RenderLaneState {
     }
 }
 
+/// Commands of one stage and address space that must not overlap work in flight.
+struct AsidWaiter {
+    asid: u16,
+    /// [`Stage::Compute`], or [`Stage::Tiling`] for a whole render.
+    stage: Stage,
+    /// Pass in which such a command was last tried.
+    last_try: u64,
+    /// No longer waiting, but keeps its place until the next pass.
+    admitted: bool,
+}
+
 /// Device-wide sticky-LRU pool of hardware Scheduled compute & render lanes.
 ///
 /// Decouples userspace [`Queue`] lifetime from finite hardware event grids
@@ -236,8 +247,10 @@ pub(crate) struct ScheduledLanePool {
     pub(crate) rt_in_flight: usize,
     pub(crate) rt_draining: bool,
     pub(crate) rt_yield_once: bool,
-    /// Hold new submissions until the in-flight commands drain.
-    asid_draining: bool,
+    /// Address spaces held up by [`Self::asid_must_wait`], oldest first.
+    asid_waiters: KVec<AsidWaiter>,
+    /// Number of passes started by [`Self::begin_kick_pass`].
+    kick_pass: u64,
     clock: u64,
     /// Number of times the GPU has been idle for at least [`IDLE_WRITEBACK`].
     idle_periods: u64,
@@ -258,7 +271,8 @@ impl ScheduledLanePool {
             rt_in_flight: 0,
             rt_draining: false,
             rt_yield_once: false,
-            asid_draining: false,
+            asid_waiters: KVec::new(),
+            kick_pass: 0,
             clock: 0,
             idle_periods: 0,
             idle_since: None,
@@ -419,39 +433,84 @@ impl ScheduledLanePool {
         Ok((idx, &mut self.compute[idx]))
     }
 
+    /// Start another pass over the jobs that have commands left to kick.
+    ///
+    /// Ends the turns of address spaces admitted since the last pass, and forgets
+    /// waiters which were not tried again during it, such as those of killed queues.
+    pub(crate) fn begin_kick_pass(&mut self) {
+        self.kick_pass += 1;
+        let oldest = self.kick_pass - 1;
+        self.asid_waiters
+            .retain(|w| !w.admitted && w.last_try >= oldest);
+    }
+
     /// Gate admission before publishing a queue entry. A GPU grid wait orders
     /// execution but still exposes the new ASID to the firmware scheduler.
     ///
-    /// Once a foreign ASID is waiting, stop refilling the blocking lanes so
-    /// they can drain even under a continuous stream of submissions.
+    /// A command has to wait while work it must not overlap is in flight, or while
+    /// an older waiter is held up which it must not overlap. The latter lets the
+    /// blocking work drain even under a continuous stream of submissions, without
+    /// holding up anything that does not prolong the wait: work of the waiter's own
+    /// address space, and renders if the waiter is a render as well.
+    ///
+    /// Once admitted, an address space keeps its place until the next pass, so that
+    /// it can kick as much as fits in its lanes and not just one command per drain.
     pub(crate) fn asid_must_wait(
         &mut self,
         prof: &crate::hw::ScheduledProfile,
         asid: u16,
         stage: Stage,
     ) -> bool {
-        if prof.asid_barrier == AsidBarrier::None {
+        let barrier = prof.asid_barrier;
+        if barrier == AsidBarrier::None {
             return false;
         }
-        if self.total_compute_in_flight == 0 && self.total_render_in_flight == 0 {
-            self.asid_draining = false;
-            return false;
-        }
-        if self.asid_draining {
-            return true;
-        }
-        let check_render = prof.asid_barrier == AsidBarrier::All || stage == Stage::Compute;
-        let foreign_compute = self
-            .compute
-            .iter()
-            .any(|l| l.in_flight != 0 && l.bound_asid != asid);
-        let foreign_render = check_render
+        let blocked = (barrier.separates(stage, Stage::Compute)
             && self
-                .render
+                .compute
                 .iter()
-                .any(|l| l.in_flight != 0 && l.work_asid != asid);
-        self.asid_draining = foreign_compute || foreign_render;
-        self.asid_draining
+                .any(|l| l.in_flight != 0 && l.bound_asid != asid))
+            || (barrier.separates(stage, Stage::Tiling)
+                && self
+                    .render
+                    .iter()
+                    .any(|l| l.in_flight != 0 && l.work_asid != asid));
+
+        // Waiters are in order of age. Those behind our own place don't matter.
+        let mut behind = false;
+        for w in self.asid_waiters.iter() {
+            if w.asid == asid {
+                if w.admitted || w.stage == stage {
+                    break;
+                }
+            } else if !w.admitted && barrier.separates(stage, w.stage) {
+                behind = true;
+                break;
+            }
+        }
+
+        let wait = blocked || behind;
+        let pass = self.kick_pass;
+        if let Some(w) = self
+            .asid_waiters
+            .iter_mut()
+            .find(|w| w.asid == asid && w.stage == stage)
+        {
+            w.last_try = pass;
+            w.admitted |= !wait;
+        } else if wait {
+            // Without memory, wait without a place in line until the next try.
+            let _ = self.asid_waiters.push(
+                AsidWaiter {
+                    asid,
+                    stage,
+                    last_try: pass,
+                    admitted: false,
+                },
+                GFP_NOWAIT,
+            );
+        }
+        wait
     }
 
     /// Acquire or reuse a hardware render lane for `queue_id`.

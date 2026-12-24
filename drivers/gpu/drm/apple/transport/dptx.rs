@@ -391,8 +391,7 @@ impl DptxService {
         if ch == 0 {
             return Err(ENODEV);
         }
-        let hcmd = [0u8; 16];
-        let _ = ep.send_service_call_padded(ch, 8, cmd::HPD_IRQ, &hcmd, 16, 16, 16)?;
+        let _ = ep.send_service_call_padded(ch, 8, cmd::HPD_IRQ, &[], 16, 0, 16)?;
         Ok(())
     }
 }

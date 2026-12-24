@@ -1142,18 +1142,31 @@ impl TvbPool {
 
     /// Acquire a free compact TVB scene index in `0..max_slots` (up to 128),
     /// returning `EAGAIN` if every scene slot is currently occupied in flight.
-    pub(crate) fn acquire_scene_slot(&mut self, max_slots: usize) -> Result<usize> {
+    ///
+    /// Scenes whose indices are equal modulo `cycle_period` share a cycle address
+    /// (`0` if none do), so an index is only free if none of those is in flight.
+    pub(crate) fn acquire_scene_slot(
+        &mut self,
+        max_slots: usize,
+        cycle_period: usize,
+    ) -> Result<usize> {
         let limit = max_slots.min(128);
         if limit == 0 {
             return Err(EINVAL);
         }
+        let in_use = u128::from(self.scene_in_use[0]) | u128::from(self.scene_in_use[1]) << 64;
         let start = (self.next_ordinal as usize) % limit;
         for off in 0..limit {
             let cand = (start + off) % limit;
-            let word = cand / 64;
-            let bit = 1u64 << (cand % 64);
-            if (self.scene_in_use[word] & bit) == 0 {
-                self.scene_in_use[word] |= bit;
+            let busy = if cycle_period != 0 {
+                (cand % cycle_period..limit)
+                    .step_by(cycle_period)
+                    .any(|i| in_use & (1 << i) != 0)
+            } else {
+                in_use & (1 << cand) != 0
+            };
+            if !busy {
+                self.scene_in_use[cand / 64] |= 1u64 << (cand % 64);
                 return Ok(cand);
             }
         }

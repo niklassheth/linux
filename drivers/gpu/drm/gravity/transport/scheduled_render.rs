@@ -576,7 +576,11 @@ pub(crate) fn stage_and_kick_render(
     };
     let scratch = input.pools.acquire_scratch(input.vm, &geom)?;
     let mut input = input;
-    let scene_idx = match input.pools.tvb_mut()?.acquire_scene_slot(tvb_spec.scene_table_slots) {
+    let scene_idx = match input
+        .pools
+        .tvb_mut()?
+        .acquire_scene_slot(tvb_spec.scene_table_slots, tvb_spec.scene_cycle_period)
+    {
         Ok(idx) => idx,
         Err(e) => {
             input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);

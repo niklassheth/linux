@@ -1631,7 +1631,7 @@ pub(crate) fn stage_and_kick_microseq_render(
     let geom = RenderGeometry::from_cmd(input.cmd, false, 9).map_err(|_| EINVAL)?;
     let scratch = input.pools.scratch.acquire(input.vm, &geom)?;
     let tracked_scene_idx = if input.pools.tvb()?.scenes_va != 0 {
-        match input.pools.tvb_mut()?.acquire_scene_slot(80) {
+        match input.pools.tvb_mut()?.acquire_scene_slot(80, 0) {
             Ok(idx) => Some(idx),
             Err(e) => {
                 input

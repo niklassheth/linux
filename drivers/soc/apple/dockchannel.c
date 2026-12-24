@@ -347,10 +347,19 @@ static const struct irq_chip dockchannel_irqchip = {
 	.irq_set_wake = dockchannel_irq_set_wake,
 };
 
+/*
+ * dockchannel_irq_set_wake() takes the parent's descriptor lock while holding
+ * the child's, so the children need lock classes of their own.
+ */
+static struct lock_class_key dockchannel_irq_lock_class;
+static struct lock_class_key dockchannel_irq_request_class;
+
 static int dockchannel_irq_domain_map(struct irq_domain *d, unsigned int virq,
 				      irq_hw_number_t hw)
 {
 	irq_set_chip_data(virq, d->host_data);
+	irq_set_lockdep_class(virq, &dockchannel_irq_lock_class,
+			      &dockchannel_irq_request_class);
 	irq_set_chip_and_handler(virq, &dockchannel_irqchip, handle_level_irq);
 
 	return 0;

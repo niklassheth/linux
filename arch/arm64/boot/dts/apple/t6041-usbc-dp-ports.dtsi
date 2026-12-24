@@ -270,6 +270,9 @@
 		phandle = <&dcpext1>;
 		status = "disabled";
 
+		#address-cells = <2>;
+		#size-cells = <2>;
+
 		dispext1_piodma: piodma {
 			iommus = <&dispext1_dart 16>;
 			phandle = <&dispext1_piodma>;
@@ -345,6 +348,9 @@
 		phandle = <&dcpext2>;
 		status = "disabled";
 
+		#address-cells = <2>;
+		#size-cells = <2>;
+
 		dispext2_piodma: piodma {
 			iommus = <&dispext2_dart 16>;
 			phandle = <&dispext2_piodma>;
@@ -419,6 +425,9 @@
 		clocks = <&clkref>;
 		phandle = <&dcpext3>;
 		status = "disabled";
+
+		#address-cells = <2>;
+		#size-cells = <2>;
 
 		dispext3_piodma: piodma {
 			iommus = <&dispext3_dart 16>;

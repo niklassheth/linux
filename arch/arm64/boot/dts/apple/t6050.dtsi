@@ -1466,6 +1466,9 @@
 			phy-names = "dp";
 			status = "disabled";
 
+			#address-cells = <2>;
+			#size-cells = <2>;
+
 			disp0_piodma: piodma {
 				phandle = <&disp0_piodma>;
 				iommus = <&disp0_dart 16>;
@@ -1548,6 +1551,9 @@
 			apple,bw-scratch = <&dcp_bw 0 4 0x2c000>;
 			clocks = <&clk_dispext0>;
 			status = "disabled";
+
+			#address-cells = <2>;
+			#size-cells = <2>;
 
 			dispext0_piodma: piodma {
 				phandle = <&dispext0_piodma>;
@@ -1639,6 +1645,9 @@
 			clocks = <&clk_dispext1>;
 			status = "disabled";
 
+			#address-cells = <2>;
+			#size-cells = <2>;
+
 			dispext1_piodma: piodma {
 				phandle = <&dispext1_piodma>;
 				iommus = <&dispext1_dart 16>;
@@ -1729,6 +1738,9 @@
 			clocks = <&clk_dispext2>;
 			status = "disabled";
 
+			#address-cells = <2>;
+			#size-cells = <2>;
+
 			dispext2_piodma: piodma {
 				phandle = <&dispext2_piodma>;
 				iommus = <&dispext2_dart 16>;
@@ -1818,6 +1830,9 @@
 			apple,bw-scratch = <&dcp_bw 0 4 0x38000>;
 			clocks = <&clk_dispext3>;
 			status = "disabled";
+
+			#address-cells = <2>;
+			#size-cells = <2>;
 
 			dispext3_piodma: piodma {
 				phandle = <&dispext3_piodma>;

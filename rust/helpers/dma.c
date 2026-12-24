@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
 
 __rust_helper void *rust_helper_dma_alloc_attrs(struct device *dev, size_t size,
@@ -53,4 +54,9 @@ __rust_helper void rust_helper_dma_set_max_seg_size(struct device *dev,
 __rust_helper unsigned int rust_helper_dma_get_max_seg_size(struct device *dev)
 {
 	return dma_get_max_seg_size(dev);
+}
+
+__rust_helper bool rust_helper_dev_is_dma_coherent(struct device *dev)
+{
+	return dev_is_dma_coherent(dev);
 }

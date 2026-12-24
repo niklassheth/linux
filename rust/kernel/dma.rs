@@ -129,6 +129,19 @@ pub trait Device<'a>: AsRef<device::Device<Core<'a>>> {
     }
 }
 
+impl<Ctx: device::DeviceContext> device::Device<Ctx> {
+    /// Returns `true` if DMA by this device is coherent with the CPU caches.
+    ///
+    /// Mapping and unmapping memory for such a device needs no cache maintenance, so
+    /// unmapping doesn't discard what the CPU wrote to the memory meanwhile.
+    ///
+    /// This only has a meaningful value once the device is being probed.
+    pub fn is_dma_coherent(&self) -> bool {
+        // SAFETY: By the type invariant of `device::Device`, `self.as_raw()` is valid.
+        unsafe { bindings::dev_is_dma_coherent(self.as_raw()) }
+    }
+}
+
 /// A DMA mask that holds a bitmask with the lowest `n` bits set.
 ///
 /// Use [`DmaMask::new`] or [`DmaMask::try_new`] to construct a value. Values

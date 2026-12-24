@@ -536,6 +536,30 @@ impl TimestampRetireQueue {
         )
         .map_err(Into::into)
     }
+
+    /// Grow the queue so that it can hold `total` entries without allocating.
+    ///
+    /// The new storage is allocated before taking the spinlock. Only the holder
+    /// of the [`FirmwareSession`] mutex may change the capacity; concurrent
+    /// [`TimestampAlias::drop`] calls only push within it.
+    fn reserve_total(&self, total: usize) -> Result {
+        let cap = self.entries.lock().capacity();
+        if cap >= total {
+            return Ok(());
+        }
+
+        let mut grown = KVec::with_capacity(total.max(cap.saturating_mul(2)), GFP_KERNEL)?;
+        let mut q = self.entries.lock();
+        for item in q.drain_all() {
+            // Cannot fail: `grown` is larger than the old capacity.
+            let _ = grown.push_within_capacity(item);
+        }
+        core::mem::swap(&mut *q, &mut grown);
+        // Free the old storage without the lock.
+        drop(q);
+        drop(grown);
+        Ok(())
+    }
 }
 
 /// Live mapping of a userspace timestamp BO into the firmware timestamp
@@ -849,7 +873,11 @@ impl FirmwareSession {
             }
             let cap = q.capacity();
             let mut empty = KVec::new();
-            let _ = empty.reserve(cap, GFP_NOWAIT);
+            // Keep the entries for the next call rather than lose the capacity
+            // that `TimestampAlias::drop` relies on.
+            if empty.reserve(cap, GFP_NOWAIT).is_err() {
+                return;
+            }
             core::mem::replace(&mut *q, empty)
         };
         let mut unmapped_any = false;
@@ -898,14 +926,8 @@ impl FirmwareSession {
 
         // Pre-reserve a retirement slot BEFORE mapping so `TimestampAlias::drop`
         // can never fail under OOM.
-        {
-            let mut q = self.ts_retire_queue.entries.lock();
-            let needed = self.ts_aperture.allocated.len().saturating_add(1);
-            if q.capacity() < needed {
-                let extra = needed - q.len();
-                q.reserve(extra, GFP_KERNEL)?;
-            }
-        }
+        self.ts_retire_queue
+            .reserve_total(self.ts_aperture.allocated.len().saturating_add(1))?;
 
         let fw_base_va = match self.ts_aperture.alloc(map_len_u64) {
             Ok(va) => va,

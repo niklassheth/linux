@@ -14,6 +14,7 @@
 
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/pwm.h>
 #include <linux/io.h>
 #include <linux/clk.h>
@@ -33,6 +34,7 @@
 struct apple_pwm {
 	void __iomem *base;
 	u64 clkrate;
+	bool enabled;
 };
 
 static inline struct apple_pwm *to_apple_pwm(struct pwm_chip *chip)
@@ -43,19 +45,31 @@ static inline struct apple_pwm *to_apple_pwm(struct pwm_chip *chip)
 static int apple_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 			   const struct pwm_state *state)
 {
+	struct device *dev = pwmchip_parent(chip);
 	struct apple_pwm *fpwm;
+	u64 on_cycles = 0;
+	int ret;
 
 	if (state->polarity == PWM_POLARITY_INVERSED)
 		return -EINVAL;
 
 	fpwm = to_apple_pwm(chip);
 	if (state->enabled) {
-		u64 on_cycles, off_cycles;
-
 		on_cycles = mul_u64_u64_div_u64(fpwm->clkrate,
 						state->duty_cycle, NSEC_PER_SEC);
 		if (on_cycles > 0xFFFFFFFF)
 			on_cycles = 0xFFFFFFFF;
+	}
+
+	if (state->enabled && on_cycles > 0) {
+		u64 off_cycles;
+
+		if (!fpwm->enabled) {
+			ret = pm_runtime_resume_and_get(dev);
+			if (ret < 0)
+				return ret;
+			fpwm->enabled = true;
+		}
 
 		off_cycles = mul_u64_u64_div_u64(fpwm->clkrate,
 						 state->period, NSEC_PER_SEC) - on_cycles;
@@ -66,8 +80,10 @@ static int apple_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 		writel(off_cycles, fpwm->base + APPLE_PWM_OFF_CYCLES);
 		writel(APPLE_PWM_CTRL_ENABLE | APPLE_PWM_CTRL_OUTPUT_ENABLE | APPLE_PWM_CTRL_UPDATE,
 		       fpwm->base + APPLE_PWM_CTRL);
-	} else {
+	} else if (fpwm->enabled) {
 		writel(0, fpwm->base + APPLE_PWM_CTRL);
+		fpwm->enabled = false;
+		pm_runtime_put(dev);
 	}
 	return 0;
 }
@@ -75,14 +91,22 @@ static int apple_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 static int apple_pwm_get_state(struct pwm_chip *chip, struct pwm_device *pwm,
 			   struct pwm_state *state)
 {
+	struct device *dev = pwmchip_parent(chip);
 	struct apple_pwm *fpwm;
 	u32 on_cycles, off_cycles, ctrl;
+	int ret;
 
 	fpwm = to_apple_pwm(chip);
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
 
 	ctrl = readl(fpwm->base + APPLE_PWM_CTRL);
 	on_cycles = readl(fpwm->base + APPLE_PWM_ON_CYCLES);
 	off_cycles = readl(fpwm->base + APPLE_PWM_OFF_CYCLES);
+
+	pm_runtime_put(dev);
 
 	state->enabled = (ctrl & APPLE_PWM_CTRL_ENABLE) && (ctrl & APPLE_PWM_CTRL_OUTPUT_ENABLE);
 	state->polarity = PWM_POLARITY_NORMAL;
@@ -99,11 +123,23 @@ static const struct pwm_ops apple_pwm_ops = {
 	.get_state = apple_pwm_get_state,
 };
 
+static void apple_pwm_rpm_put_enabled(void *data)
+{
+	struct pwm_chip *chip = data;
+	struct apple_pwm *fpwm = to_apple_pwm(chip);
+
+	if (fpwm->enabled) {
+		fpwm->enabled = false;
+		pm_runtime_put_noidle(pwmchip_parent(chip));
+	}
+}
+
 static int apple_pwm_probe(struct platform_device *pdev)
 {
 	struct pwm_chip *chip;
 	struct apple_pwm *fpwm;
 	struct clk *clk;
+	u32 ctrl;
 	int ret;
 
 	chip = devm_pwmchip_alloc(&pdev->dev, 1, sizeof(*fpwm));
@@ -130,11 +166,36 @@ static int apple_pwm_probe(struct platform_device *pdev)
 	if (fpwm->clkrate > NSEC_PER_SEC)
 		return dev_err_probe(&pdev->dev, -EINVAL, "pwm clock out of range");
 
+	ctrl = readl(fpwm->base + APPLE_PWM_CTRL);
+	fpwm->enabled = (ctrl & APPLE_PWM_CTRL_ENABLE) &&
+			(ctrl & APPLE_PWM_CTRL_OUTPUT_ENABLE) &&
+			readl(fpwm->base + APPLE_PWM_ON_CYCLES) > 0;
+	if (!fpwm->enabled && ctrl)
+		writel(0, fpwm->base + APPLE_PWM_CTRL);
+
+	pm_runtime_set_active(&pdev->dev);
+	if (fpwm->enabled)
+		pm_runtime_get_noresume(&pdev->dev);
+
+	ret = devm_pm_runtime_enable(&pdev->dev);
+	if (ret < 0) {
+		if (fpwm->enabled)
+			pm_runtime_put_noidle(&pdev->dev);
+		return dev_err_probe(&pdev->dev, ret, "unable to enable runtime PM");
+	}
+
+	ret = devm_add_action_or_reset(&pdev->dev, apple_pwm_rpm_put_enabled, chip);
+	if (ret < 0)
+		return ret;
+
 	chip->ops = &apple_pwm_ops;
 
 	ret = devm_pwmchip_add(&pdev->dev, chip);
 	if (ret < 0)
 		return dev_err_probe(&pdev->dev, ret, "unable to add pwm chip");
+
+	if (!fpwm->enabled)
+		pm_runtime_idle(&pdev->dev);
 
 	return 0;
 }

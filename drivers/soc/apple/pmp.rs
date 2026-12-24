@@ -10,6 +10,7 @@ use core::mem;
 use kernel::{
     device::{
         self,
+        Bound,
         Core, //
     },
     dma::{
@@ -224,8 +225,9 @@ impl PmpData {
         rtk.as_mut().wake()?;
         rtk.start_endpoint(PMP_ENDPOINT)
     }
-    fn patch_bootargs(&self, patches: &[(u32, u32)]) -> Result<()> {
-        let pmp = self.pmp_mmio.try_access().ok_or(ENODEV)?;
+    fn patch_bootargs(&self, dev: &device::Device<Bound>, patches: &[(u32, u32)]) -> Result<()> {
+        // `try_access()` would hold the RCU read lock across the allocation below.
+        let pmp = self.pmp_mmio.access(dev)?;
         let io = pmp.as_view().relaxed();
         let offset = io.try_read32(BOOTARGS_OFFSET)? as usize;
         let size = io.try_read32(BOOTARGS_SIZE)? as usize;
@@ -644,6 +646,7 @@ impl platform::Driver for PmpDriver {
         let bdid = node.property_read(c"apple,board-id").required_by(&dev)?;
         match node.property_read(c"apple,dram-capacity").optional() {
             Some(dcap) => data.patch_bootargs(
+                pdev.as_ref(),
                 &[
                     (from_fourcc(b"BDID"), bdid),
                     (from_fourcc(b"DCAP"), dcap),
@@ -651,18 +654,22 @@ impl platform::Driver for PmpDriver {
                 ],
             )?,
             None => data.patch_bootargs(
+                pdev.as_ref(),
                 &[(from_fourcc(b"BDID"), bdid), (from_fourcc(b"DVID"), dvid)],
             )?,
         };
         if cfg.pmc_bootstrap {
             // Scalar controls observed at T8142 CPU start. PMCM units remain
             // unqualified; preserve the independently tested bootstrap value.
-            data.patch_bootargs(&[
-                (from_fourcc(b"PMC_"), 1),
-                (from_fourcc(b"PMCV"), 1),
-                (from_fourcc(b"PMCB"), 1),
-                (from_fourcc(b"PMCM"), 1_000_000),
-            ])?;
+            data.patch_bootargs(
+                pdev.as_ref(),
+                &[
+                    (from_fourcc(b"PMC_"), 1),
+                    (from_fourcc(b"PMCV"), 1),
+                    (from_fourcc(b"PMCB"), 1),
+                    (from_fourcc(b"PMCM"), 1_000_000),
+                ],
+            )?;
         }
         if let Some((base, channels)) = cfg.mem_enable {
             // Apply memory-performance enable prefix before starting PMP.

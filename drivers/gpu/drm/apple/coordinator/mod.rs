@@ -39,7 +39,7 @@ use crate::config::PlaneCaps;
 use crate::engine::{lifecycle::FailKind, DcpEngine};
 use crate::kms;
 use crate::port::{
-    edp::EdpPanelPort, hdmi::FixedHdmiPort, typec_dp::TypecDpPort, OutputPort, PortId, PortKind,
+    edp::EdpPanelPort, hdmi::FixedHdmiPort, typec_dp::TypecDpPort, OutputPort, PortId,
 };
 use crate::shim::{self, KmsPortInfo, KmsTopology, MAX_CRTCS, MAX_PORTS};
 use crate::transport::dptx::DptxPhyOps;
@@ -47,24 +47,6 @@ use crate::xbar::{DisplayXbar, EngineId, XbarEdge};
 
 static NEXT_ENGINE_ID: AtomicU32 = AtomicU32::new(0);
 static NEXT_PORT_ID: AtomicU32 = AtomicU32::new(0);
-
-/// Reserves a deterministic DT `apple,dcp-index` [`EngineId`] (`0=dcp, 1=dcpext0, 2=dcpext1`).
-pub(crate) fn reserve_engine_id(idx: u32) -> EngineId {
-    let next = idx.saturating_add(1);
-    let mut cur = NEXT_ENGINE_ID.load(Ordering::Relaxed);
-    while cur < next {
-        match NEXT_ENGINE_ID.compare_exchange_weak(
-            cur,
-            next,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => break,
-            Err(actual) => cur = actual,
-        }
-    }
-    EngineId(idx)
-}
 
 /// Allocates the next monotonic [`EngineId`] (maps 1:1 to DRM CRTC index).
 pub(crate) fn alloc_engine_id() -> EngineId {
@@ -116,19 +98,19 @@ struct RegisteredPort {
     port: Arc<dyn OutputPort>,
     phy: Option<Arc<dyn DptxPhyOps>>,
     lock: Arc<PortLock>,
-    /// Optional explicit DT routing edges: `(engine_of_phandle, ufp_mux_index)`.
-    targets: KVec<(u32, u32)>,
+    /// `of_graph` routing edges: `(engine_of_node_ptr, ufp_mux_index)`.
+    targets: KVec<(usize, u32)>,
     /// Last active Type-C DP max lane count reported to the routed engine.
     active_max_lanes: u32,
 }
 
 fn edge_for(engine: &DcpEngine, rp: &RegisteredPort) -> Option<XbarEdge> {
-    let eng_phandle = engine.of_phandle();
-    if eng_phandle == 0 {
+    let eng_np = engine.of_node_raw() as usize;
+    if eng_np == 0 {
         return None;
     }
-    for &(target_phandle, mux_idx) in rp.targets.iter() {
-        if target_phandle == eng_phandle {
+    for &(target_np, mux_idx) in rp.targets.iter() {
+        if target_np == eng_np {
             return Some(XbarEdge {
                 engine: engine.id,
                 port: rp.port.id(),
@@ -486,7 +468,7 @@ pub(crate) fn unregister_engine(id: EngineId) {
 pub(crate) fn register_port(
     port: Arc<dyn OutputPort>,
     phy: Option<Arc<dyn DptxPhyOps>>,
-    targets: KVec<(u32, u32)>,
+    targets: KVec<(usize, u32)>,
 ) -> Result<()> {
     let Some(f) = fabric() else {
         return Err(ENODEV);
@@ -1908,118 +1890,8 @@ fn retire_idle_engines(f: &DisplayFabric) {
 }
 
 // =========================================================================
-// Layer-2 Platform Driver (`DisplayPortDriver`) for HDMI / Type-C DP / eDP
-// =========================================================================
-
-kernel::of_device_table!(
-    DISPLAY_PORT_OF_TABLE,
-    <DisplayPortDriver as platform::Driver>::IdInfo,
-    [
-        (of::DeviceId::new(c_str!("apple,display-port-hdmi")), (PortKind::FixedHdmi, false)),
-        (of::DeviceId::new(c_str!("apple,display-port-typec")), (PortKind::TypecDp, false)),
-        (of::DeviceId::new(c_str!("apple,display-port-edp")), (PortKind::EdpPanel, false)),
-        (of::DeviceId::new(c_str!("apple,display-port-oled")), (PortKind::EdpPanel, true)),
-    ]
-);
-
-/// Reads explicit 3-layer DT engine targets `(engine_of_phandle, mux_index)`
-/// from `apple,display-routes = <&engine ufp_mux_id>, ...;`.
-fn parse_port_targets(pdev: &platform::Device<Core<'_>>) -> Result<KVec<(u32, u32)>> {
-    let mut targets = KVec::new();
-    let Some(np) = pdev.as_ref().of_node() else {
-        return Ok(targets);
-    };
-    let Ok(cells) = np.get_property::<KVec<u32>>(c"apple,display-routes") else {
-        return Ok(targets);
-    };
-    let mut i = 0usize;
-    while i + 1 < cells.len() && targets.len() < 8 {
-        let phandle = cells[i];
-        let mux_idx = cells[i + 1];
-        if phandle != 0 {
-            targets.push((phandle, mux_idx), GFP_KERNEL)?;
-        }
-        i += 2;
-    }
-    Ok(targets)
-}
-
-/// Platform driver probing decoupled Layer-2 physical output port DT nodes.
-pub(crate) struct DisplayPortDriver {
-    port_id: PortId,
-}
-
-unsafe impl Send for DisplayPortDriver {}
-
-impl platform::Driver for DisplayPortDriver {
-    type IdInfo = (PortKind, bool);
-    type Data<'bound> = DisplayPortDriver;
-
-    const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&DISPLAY_PORT_OF_TABLE);
-
-    fn probe<'bound>(
-        pdev: &'bound platform::Device<Core<'_>>,
-        info: Option<&'bound Self::IdInfo>,
-    ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
-        let (kind, is_oled) = *info.ok_or(ENODEV)?;
-        let dev_raw = pdev.as_ref().as_raw().cast::<c_void>();
-        let port_id = alloc_port_id();
-
-        let (primary_prop, fallback_prop) = if kind == PortKind::TypecDp {
-            (c"apple,atc-index", c"apple,dptx-phy")
-        } else {
-            (c"apple,dptx-phy", c"apple,atc-index")
-        };
-        let dptx_atc = pdev
-            .as_ref()
-            .of_node()
-            .and_then(|np| {
-                np.get_property::<u32>(primary_prop)
-                    .ok()
-                    .or_else(|| np.get_property::<u32>(fallback_prop).ok())
-            })
-            .map(|v| v as u8)
-            .unwrap_or(port_id.0 as u8);
-
-        let targets = parse_port_targets(pdev)?;
-
-        let (port, phy): (Arc<dyn OutputPort>, Option<Arc<dyn DptxPhyOps>>) = match kind {
-            PortKind::FixedHdmi => {
-                let p = FixedHdmiPort::from_device(port_id, dev_raw, (0, dptx_atc))?;
-                let phy: Arc<dyn DptxPhyOps> = p.clone();
-                (p, Some(phy))
-            }
-            PortKind::TypecDp => {
-                let p = TypecDpPort::from_device(port_id, dev_raw, (0, dptx_atc))?;
-                let phy: Arc<dyn DptxPhyOps> = p.clone();
-                (p, Some(phy))
-            }
-            PortKind::EdpPanel => {
-                (EdpPanelPort::from_device(port_id, pdev, targets.as_slice(), is_oled)?, None)
-            }
-        };
-
-        pr_info!(
-            "appledrm: probed Layer-2 port {} ({}, kind={:?}, atc={}, targets={})\n",
-            port_id.0,
-            port.name(),
-            kind,
-            dptx_atc,
-            targets.len()
-        );
-        register_port(port, phy, targets)?;
-        Ok(DisplayPortDriver { port_id })
-    }
-}
-
-impl Drop for DisplayPortDriver {
-    fn drop(&mut self) {
-        unregister_port(self.port_id);
-    }
-}
-
-// =========================================================================
 // Layer-3 Top-level DRM Subsystem Driver (`apple,display-subsystem`)
+// Discovers physical output ports and routes directly from `of_graph`.
 // =========================================================================
 
 kernel::of_device_table!(
@@ -2030,13 +1902,17 @@ kernel::of_device_table!(
         (of::DeviceId::new(c_str!("apple,t8132-display-subsystem")), ()),
         (of::DeviceId::new(c_str!("apple,t6040-display-subsystem")), ()),
         (of::DeviceId::new(c_str!("apple,t6041-display-subsystem")), ()),
+        (of::DeviceId::new(c_str!("apple,t8140-display-subsystem")), ()),
         (of::DeviceId::new(c_str!("apple,t8142-display-subsystem")), ()),
         (of::DeviceId::new(c_str!("apple,t6050-display-subsystem")), ()),
     ]
 );
 
-/// Top-level DRM card driver binding the [`DisplayFabric`] to DRM KMS.
-pub(crate) struct DisplayFabricDriver;
+/// Top-level DRM card driver binding the [`DisplayFabric`] to DRM KMS and
+/// owning the `of_graph`-discovered Layer-2 physical output ports.
+pub(crate) struct DisplayFabricDriver {
+    owned_ports: KVec<PortId>,
+}
 
 unsafe impl Send for DisplayFabricDriver {}
 
@@ -2087,27 +1963,122 @@ impl platform::Driver for DisplayFabricDriver {
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let eng_table = <crate::engine::DcpEngineDriver as platform::Driver>::OF_ID_TABLE
             .map_or(core::ptr::null(), |t| t.as_ptr());
-        let port_table = <DisplayPortDriver as platform::Driver>::OF_ID_TABLE
-            .map_or(core::ptr::null(), |t| t.as_ptr());
-        // SAFETY: `OF_ID_TABLE` pointers are static, sentinel-terminated `of_device_id` tables.
-        let (expected_engines, expected_ports) = unsafe {
-            (
-                shim::appledrm_subsys_count_available_of(eng_table),
-                shim::appledrm_subsys_count_available_of(port_table),
-            )
-        };
+        // SAFETY: `OF_ID_TABLE` pointer is a static, sentinel-terminated `of_device_id` table.
+        let expected_engines = unsafe { shim::appledrm_subsys_count_available_of(eng_table) };
+
+        let mut engine_nps: [*mut c_void; MAX_CRTCS] = [core::ptr::null_mut(); MAX_CRTCS];
+        let mut num_engines = 0usize;
         if let Some(f) = fabric() {
             let st = f.state.lock();
-            if (st.engines.len() as u32) < expected_engines
-                || (st.ports.len() as u32) < expected_ports
-            {
+            if (st.engines.len() as u32) < expected_engines {
                 return Err(EPROBE_DEFER);
             }
+            // Snapshot engines in deterministic order: primary panel engine first,
+            // then external engines by ascending MMIO base address.
+            let mut ordered: KVec<(u8, u64, *mut c_void)> = KVec::new();
+            for e in st.engines.iter() {
+                let rank = if e.cfg.boot_retire_rank > 0 { 0u8 } else { 1u8 };
+                let _ = ordered.push((rank, e.mmio_base(), e.of_node_raw()), GFP_KERNEL);
+            }
+            ordered
+                .as_mut_slice()
+                .sort_unstable_by_key(|&(rank, base, _)| (rank, base));
+            for &(_, _, np) in ordered.iter() {
+                if !np.is_null() && num_engines < MAX_CRTCS {
+                    engine_nps[num_engines] = np;
+                    num_engines += 1;
+                }
+            }
         }
+
         let dev_raw = pdev.as_ref().as_raw().cast::<c_void>();
         // SAFETY: initializes display-subsystem runtime PM in suspended state so
         // apple-dart does not pin retired display DARTs active on driver bind.
         let _ = unsafe { shim::appledrm_subsys_mapping_context_init(dev_raw) };
+
+        let mut of_ports = [shim::OfPort::default(); MAX_PORTS];
+        // SAFETY: `engine_nps[..num_engines]` holds valid OF device_node pointers.
+        let nr_of_ports = unsafe {
+            shim::appledrm_subsys_discover_ports(
+                engine_nps.as_ptr(),
+                num_engines as u32,
+                of_ports.as_mut_ptr(),
+                MAX_PORTS as u32,
+            )
+        } as usize;
+
+        let mut owned_ports = KVec::new();
+        for of_port in of_ports.iter().take(nr_of_ports) {
+            let port_id = alloc_port_id();
+            let mut targets = KVec::new();
+            for r in of_port
+                .routes
+                .iter()
+                .take((of_port.num_routes as usize).min(shim::MAX_OF_ROUTES))
+            {
+                if !r.engine_np.is_null() {
+                    if let Err(e) = targets.push((r.engine_np as usize, r.ufp_index), GFP_KERNEL) {
+                        for &pid in owned_ports.iter() {
+                            unregister_port(pid);
+                        }
+                        return Err(e.into());
+                    }
+                }
+            }
+
+            let res: Result<(Arc<dyn OutputPort>, Option<Arc<dyn DptxPhyOps>>)> = match of_port.kind
+            {
+                shim::OF_PORT_FIXED_HDMI => {
+                    FixedHdmiPort::from_of_port(port_id, dev_raw, of_port).map(|p| {
+                        let phy: Arc<dyn DptxPhyOps> = p.clone();
+                        (p as Arc<dyn OutputPort>, Some(phy))
+                    })
+                }
+                shim::OF_PORT_TYPEC_DP => {
+                    TypecDpPort::from_of_port(port_id, dev_raw, of_port).map(|p| {
+                        let phy: Arc<dyn DptxPhyOps> = p.clone();
+                        (p as Arc<dyn OutputPort>, Some(phy))
+                    })
+                }
+                shim::OF_PORT_EDP_PANEL => {
+                    EdpPanelPort::from_of_port(port_id, dev_raw, of_port)
+                        .map(|p| (p as Arc<dyn OutputPort>, None))
+                }
+                _ => continue,
+            };
+
+            let (port, phy) = match res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    for &pid in owned_ports.iter() {
+                        unregister_port(pid);
+                    }
+                    return Err(e);
+                }
+            };
+
+            pr_info!(
+                "appledrm: discovered of_graph port {} ({}, kind={:?}, atc={}, routes={})\n",
+                port_id.0,
+                port.name(),
+                port.kind(),
+                of_port.dptx_atc,
+                targets.len()
+            );
+            if let Err(e) = register_port(port, phy, targets) {
+                for &pid in owned_ports.iter() {
+                    unregister_port(pid);
+                }
+                return Err(e);
+            }
+            if let Err(e) = owned_ports.push(port_id, GFP_KERNEL) {
+                unregister_port(port_id);
+                for &pid in owned_ports.iter() {
+                    unregister_port(pid);
+                }
+                return Err(e.into());
+            }
+        }
 
         let max_active = pdev
             .as_ref()
@@ -2123,7 +2094,7 @@ impl platform::Driver for DisplayFabricDriver {
             }
         }
         try_bind_kms();
-        Ok(DisplayFabricDriver)
+        Ok(DisplayFabricDriver { owned_ports })
     }
 }
 
@@ -2145,6 +2116,9 @@ impl Drop for DisplayFabricDriver {
                 unsafe { shim::appledrm_kms_unregister(kms_handle) };
             }
             revoke_all_leases(&f);
+        }
+        for &pid in self.owned_ports.iter() {
+            unregister_port(pid);
         }
     }
 }

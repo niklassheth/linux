@@ -49,42 +49,33 @@ unsafe extern "C" fn typec_mux_callback(ctx: *mut c_void, hpd: bool, irq: bool, 
 }
 
 impl TypecDpPort {
-    /// Constructs a USB-C DP port from a probed platform `struct device *`.
-    pub(crate) fn from_device(
+    /// Constructs a USB-C DP port from an `of_graph`-discovered descriptor.
+    pub(crate) fn from_of_port(
         id: PortId,
         dev_raw: *mut c_void,
-        dptx_target: (u8, u8),
+        of_port: &shim::OfPort,
     ) -> Result<Arc<Self>> {
+        let dptx_target = (0u8, of_port.dptx_atc);
         let mut phy = core::ptr::null_mut();
-        // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
-        let mut ret = unsafe {
-            shim::appledrm_subsys_phy_get_required(dev_raw, c"dp-phy".as_char_ptr(), &mut phy)
+        // SAFETY: `dev_raw` and `of_port.phy_owner_np` are valid during probe.
+        let ret = unsafe {
+            shim::appledrm_subsys_of_phy_get(
+                dev_raw,
+                of_port.phy_owner_np,
+                c"dp".as_char_ptr(),
+                false,
+                &mut phy,
+            )
         };
-        if ret == -19 || ret == -2 {
-            // SAFETY: fallback to generic name if DT uses `phy-names = "dp"`.
-            ret = unsafe {
-                shim::appledrm_subsys_phy_get_required(dev_raw, c"dp".as_char_ptr(), &mut phy)
-            };
-        }
         if ret < 0 {
             return Err(Error::from_errno(ret));
         }
 
         let mut xbar_mux = core::ptr::null_mut();
-        // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
-        let mut mret = unsafe {
-            shim::appledrm_subsys_mux_get_required(dev_raw, c"dp-xbar".as_char_ptr(), &mut xbar_mux)
+        // SAFETY: `dev_raw` and `of_port.xbar_np` are valid during probe.
+        let mret = unsafe {
+            shim::appledrm_subsys_of_mux_get(dev_raw, of_port.xbar_np, &mut xbar_mux)
         };
-        if mret == -19 || mret == -2 {
-            // SAFETY: fallback to generic name if DT uses `mux-control-names = "dpxbar"`.
-            mret = unsafe {
-                shim::appledrm_subsys_mux_get_required(
-                    dev_raw,
-                    c"dpxbar".as_char_ptr(),
-                    &mut xbar_mux,
-                )
-            };
-        }
         if mret < 0 {
             return Err(Error::from_errno(mret));
         }
@@ -92,7 +83,12 @@ impl TypecDpPort {
         let id_ctx = id.0 as usize as *mut c_void;
         // SAFETY: callback routes via `PortId` lookup; unregistered in `revoke()`/`Drop`.
         let tc = unsafe {
-            shim::appledrm_subsys_typec_mux_register(dev_raw, typec_mux_callback, id_ctx)
+            shim::appledrm_subsys_of_typec_mux_register(
+                dev_raw,
+                of_port.xbar_np,
+                typec_mux_callback,
+                id_ctx,
+            )
         };
         if tc.is_null() {
             return Err(ENODEV);

@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/apple,display-crossbar.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Silicon Display Crossbar Multiplexer
+
+maintainers:
+  - Niklas Sheth <hi@niklassheth.com>
+
+description: |
+  Per-ATC N:1 DisplayPort crossbar routing any external DCP engine stream
+  (upstream-facing port / UFP index) to an ATC PHY DisplayPort input.
+
+properties:
+  compatible:
+    oneOf:
+      - enum:
+          - apple,t8103-display-crossbar
+          - apple,t8112-display-crossbar
+          - apple,t6000-display-crossbar
+          - apple,t6020-display-crossbar
+          - apple,t8142-display-crossbar
+      - items:
+          - enum:
+              - apple,t8132-display-crossbar
+              - apple,t6040-display-crossbar
+              - apple,t6041-display-crossbar
+              - apple,t8140-display-crossbar
+          - const: apple,t6020-display-crossbar
+      - items:
+          - const: apple,t6050-display-crossbar
+          - const: apple,t8142-display-crossbar
+
+  reg:
+    maxItems: 1
+
+  "#mux-control-cells":
+    const: 1
+
+  power-domains:
+    maxItems: 1
+
+  phys:
+    maxItems: 1
+    description: ATC DisplayPort PHY driven by this crossbar.
+
+  phy-names:
+    const: dp
+
+  mode-switch:
+    type: boolean
+    description: Present when connected to a usb-c-connector for DP Alt-Mode HPD.
+
+  ports:
+    $ref: /schemas/graph.yaml#/properties/ports
+    properties:
+      port@0:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: |
+          Crossbar inputs from external DCP engines; each endpoint@<ufp> reg
+          specifies the hardware UFP mux selector index.
+      port@1:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: Crossbar output to the paired ATC PHY DP input (port@2).
+      port@2:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: Optional USB-C Alt-Mode SBU/HPD link to usb-c-connector port@2.
+    required:
+      - port@0
+      - port@1
+
+required:
+  - compatible
+  - reg
+  - "#mux-control-cells"
+  - power-domains
+  - ports
+
+additionalProperties: false

@@ -409,10 +409,13 @@ pub(crate) struct DcpEngine {
     pub(crate) id: EngineId,
     /// Declarative per-SoC / per-engine hardware configuration.
     pub(crate) cfg: &'static ChipConfig,
-    /// DT phandle of this engine node (`0` if absent), used for `apple,display-routes`.
-    of_phandle: u32,
+    /// Coprocessor MMIO base address (`reg` 0) for deterministic ordering.
+    mmio_base: u64,
     /// Bound `struct device *` for DMA/OF/PM shims.
     dev_raw: *mut c_void,
+    /// Dynamically registered `/dev/apple-dcp-bics` chardev (probed from firmware).
+    #[pin]
+    bics: Mutex<Option<bics::BicsDevice>>,
     /// Power domain & PMP report handles.
     pm: PmHandles,
     /// Single authoritative engine power/lifecycle state and domain hold flags.
@@ -454,18 +457,23 @@ unsafe impl Send for DcpEngine {}
 unsafe impl Sync for DcpEngine {}
 
 impl DcpEngine {
-    /// Returns the DT `phandle` identity for this engine (`0` if absent).
-    pub(crate) fn of_phandle(&self) -> u32 {
-        self.of_phandle
+    /// Returns the coprocessor MMIO base address (`reg` 0) for deterministic ordering.
+    pub(crate) fn mmio_base(&self) -> u64 {
+        self.mmio_base
+    }
+
+    /// Returns the opaque DT `struct device_node *` identity for this engine.
+    pub(crate) fn of_node_raw(&self) -> *mut c_void {
+        if self.dev_raw.is_null() {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: `self.dev_raw` is a valid bound `struct device *` for the lifetime of `DcpEngine`.
+        unsafe { shim::appledrm_subsys_dev_of_node(self.dev_raw) }
     }
 
     /// Returns the opaque DT `struct device_node *` identity for this engine.
     pub(crate) fn of_node(&self) -> *const c_void {
-        if self.dev_raw.is_null() {
-            return core::ptr::null();
-        }
-        // SAFETY: `self.dev_raw` is a valid bound `struct device *` for the lifetime of `DcpEngine`.
-        unsafe { (*self.dev_raw.cast::<kernel::bindings::device>()).of_node.cast::<c_void>() }
+        self.of_node_raw().cast_const()
     }
 
     /// Returns whether this engine is usable for crossbar routing (not `Dead`).
@@ -970,6 +978,30 @@ impl DcpEngine {
         self.iomfb.set_online();
         self.iomfb.start_shmem()?;
         self.iomfb.run_startup()?;
+        if self.cfg.num_dptx_ports == 0 && self.cfg.iomfb_abi.table().bics.is_some() {
+            let mut bics_guard = self.bics.lock();
+            if bics_guard.is_none() && self.iomfb.probe_bics_support() {
+                match bics::BicsDevice::register(self.iomfb.clone()) {
+                    Ok(dev) => *bics_guard = Some(dev),
+                    Err(e) => pr_warn!(
+                        "appledrm: engine {} failed to register /dev/apple-dcp-bics: {:?}\n",
+                        self.id.0,
+                        e
+                    ),
+                }
+            }
+        }
+        if self.cfg.has_protected_host {
+            // SAFETY: `self.dev_raw` is a valid bound platform `struct device *`.
+            let ret = unsafe { shim::appledrm_neo_display_transport_init(self.dev_raw) };
+            if ret < 0 && ret != -16 {
+                pr_warn!(
+                    "appledrm: engine {} protected-host transport init err: {}\n",
+                    self.id.0,
+                    ret
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1174,6 +1206,8 @@ impl DcpEngine {
     /// sent, the coprocessor is parked or stopped cleanly, all votes/domains
     /// are dropped, and the RTKit client is destroyed.
     pub(crate) fn shutdown(self: &Arc<Self>) {
+        // Deregister /dev/apple-dcp-bics before taking the engine down.
+        let _ = self.bics.lock().take();
         let mut pwr = self.power_lock.lock();
         self.awaiting_iboot_handoff.store(false, Ordering::Release);
         let _ = self.sync_dead(&mut pwr);
@@ -1396,6 +1430,8 @@ kernel::of_device_table!(
         (of::DeviceId::new(c_str!("apple,t6040-dcpext")), &ChipConfig::T6040_EXT),
         (of::DeviceId::new(c_str!("apple,t6041-dcp")), &ChipConfig::T6041_PANEL),
         (of::DeviceId::new(c_str!("apple,t6041-dcpext")), &ChipConfig::T6041_EXT),
+        (of::DeviceId::new(c_str!("apple,t8140-dcp")), &ChipConfig::T8140_PANEL),
+        (of::DeviceId::new(c_str!("apple,t8140-dcpext")), &ChipConfig::T8140_EXT),
         (of::DeviceId::new(c_str!("apple,t8142-dcp")), &ChipConfig::T8142_PANEL),
         (of::DeviceId::new(c_str!("apple,t8142-dcpext")), &ChipConfig::T8142_EXT),
         (of::DeviceId::new(c_str!("apple,t6050-dcp")), &ChipConfig::T6050_PANEL),
@@ -1405,7 +1441,6 @@ kernel::of_device_table!(
 
 /// Platform driver registering each probed DCP / DCPEXT coprocessor with [`DisplayFabric`].
 pub(crate) struct DcpEngineDriver {
-    bics: Option<bics::BicsDevice>,
     engine: Arc<DcpEngine>,
 }
 
@@ -1427,10 +1462,10 @@ impl platform::Driver for DcpEngineDriver {
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<42>())? };
 
         let dev_raw = pdev.as_ref().as_raw().cast::<c_void>();
-        // Whether the panel is OLED is a property of the board. Take it from the
-        // port's DT node, since the port may probe after its engine.
+        // Whether the panel is OLED is a property of the board's `panel` node
+        // linked via `of_graph` `port@0`.
         // SAFETY: `dev_raw` is valid for probe.
-        let cfg = if unsafe { shim::appledrm_subsys_of_routes_oled_panel(dev_raw) } {
+        let cfg = if unsafe { shim::appledrm_subsys_of_engine_has_oled_panel(dev_raw) } {
             chip_cfg.oled_variant.unwrap_or_else(|| {
                 pr_warn!("appledrm: {} has no OLED panel support\n", chip_cfg.name);
                 chip_cfg
@@ -1438,6 +1473,17 @@ impl platform::Driver for DcpEngineDriver {
         } else {
             chip_cfg
         };
+        if cfg.has_retained_power_sequencer {
+            // SAFETY: `dev_raw` is valid for probe.
+            let seq_ret = unsafe { shim::appledrm_neo_pmgr_order_init(dev_raw) };
+            if seq_ret < 0 && seq_ret != -19 {
+                pr_warn!(
+                    "appledrm: {} retained power sequencer init err: {}\n",
+                    cfg.name,
+                    seq_ret
+                );
+            }
+        }
         // SAFETY: `dev_raw` is valid for probe.
         let piodma_raw = unsafe { shim::appledrm_subsys_get_piodma_dev(dev_raw) };
 
@@ -1507,9 +1553,33 @@ impl platform::Driver for DcpEngineDriver {
                 disp_regs[bw_idx] = Some(bw_range);
             }
         }
+        let mut db_res_start = 0u64;
+        let mut db_res_size = 0u64;
+        let mut db_disp_idx = 0u32;
+        // SAFETY: reads optional `apple,bw-doorbell` DT phandle (2-cell `<addr_idx disp_idx>`).
+        if unsafe {
+            shim::appledrm_subsys_of_get_bw_doorbell(
+                dev_raw,
+                &mut db_res_start,
+                &mut db_res_size,
+                &mut db_disp_idx,
+            )
+        } == 0
+            && db_res_size > 0
+            && (db_disp_idx as usize) < disp_regs.len()
+        {
+            disp_regs[db_disp_idx as usize] = Some(PhysRange {
+                start: db_res_start,
+                end: db_res_start.saturating_add(db_res_size - 1),
+            });
+        }
 
         // Map `coproc` (reg 0) to inspect whether iBoot left ASC running and
         // to control `ASC_CPU_CONTROL` during cold-boot / retirement.
+        let mmio_base = pdev
+            .resource_by_index(0)
+            .map(|r| r.start() as u64)
+            .unwrap_or(0);
         let asc_req = pdev.io_request_by_index(0).ok_or_else(|| {
             pr_err!("appledrm: {} has no usable coproc register block\n", cfg.name);
             ENXIO
@@ -1519,19 +1589,7 @@ impl platform::Driver for DcpEngineDriver {
             .try_access()
             .is_some_and(|g| (g.read32(ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN) != 0);
 
-        let dev_of_node = pdev.as_ref().of_node();
-        let of_phandle = dev_of_node
-            .as_ref()
-            .and_then(|np| np.get_property::<u32>(c"phandle").ok())
-            .unwrap_or(0);
-        let engine_id = if let Some(dt_dcp_index) = dev_of_node
-            .as_ref()
-            .and_then(|np| np.get_property::<u32>(c"apple,dcp-index").ok())
-        {
-            coordinator::reserve_engine_id(dt_dcp_index)
-        } else {
-            coordinator::alloc_engine_id()
-        };
+        let engine_id = coordinator::alloc_engine_id();
         let bridge = Arc::pin_init(
             pin_init!(EngineTransportBridge {
                 engine_id,
@@ -1549,7 +1607,11 @@ impl platform::Driver for DcpEngineDriver {
         let iboot_ep = Arc::new(IbootEndpointHandler::new(), GFP_KERNEL)?;
         let dpavserv = Arc::new(DpavServHandler::new(), GFP_KERNEL)?;
         let dptx = if cfg.num_dptx_ports > 0 {
-            Some(DptxService::new(engine_id.0, cfg.hpd_reply_always_one)?)
+            Some(DptxService::new(
+                engine_id.0,
+                cfg.hpd_reply_always_one,
+                cfg.dptx_release_group,
+            )?)
         } else {
             None
         };
@@ -1684,8 +1746,9 @@ impl platform::Driver for DcpEngineDriver {
             try_pin_init!(DcpEngine {
                 id: engine_id,
                 cfg,
-                of_phandle,
+                mmio_base,
                 dev_raw,
+                bics <- kernel::new_mutex!(None, "dcp_bics"),
                 pm,
                 power_lock <- kernel::new_mutex!(initial_power, "dcp_pwr"),
                 dead: AtomicU8::new(0),
@@ -1729,29 +1792,12 @@ impl platform::Driver for DcpEngineDriver {
             engine.shutdown();
             return Err(e);
         }
-        let bics = if cfg.has_bics {
-            match bics::BicsDevice::register(engine.iomfb.clone()) {
-                Ok(dev) => Some(dev),
-                Err(e) => {
-                    pr_warn!(
-                        "appledrm: engine {} failed to register /dev/apple-dcp-bics: {:?}\n",
-                        engine.id.0,
-                        e
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        Ok(DcpEngineDriver { bics, engine })
+        Ok(DcpEngineDriver { engine })
     }
 }
 
 impl Drop for DcpEngineDriver {
     fn drop(&mut self) {
-        // Deregister /dev/apple-dcp-bics before taking the engine down.
-        let _ = self.bics.take();
         // Out of the fabric first, so nothing routes to the engine any more;
         // then stop it before its devm resources (MMIO, PM domains) go away.
         coordinator::unregister_engine(self.engine.id);

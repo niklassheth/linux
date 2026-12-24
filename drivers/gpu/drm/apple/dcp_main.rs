@@ -30,7 +30,7 @@ mod xbar;
 
 use kernel::{c_str, driver, platform, prelude::*};
 
-use crate::coordinator::{DisplayFabricDriver, DisplayPortDriver};
+use crate::coordinator::DisplayFabricDriver;
 use crate::engine::DcpEngineDriver;
 
 /// RAII guard for the global [`coordinator`] fabric singleton.
@@ -73,19 +73,17 @@ impl Drop for AudioRegistration {
     }
 }
 
-/// Top-level `appledrm` kernel module registering the Layer-1 engine, Layer-2
-/// output port, and Layer-3 display-subsystem platform drivers.
+/// Top-level `appledrm` kernel module registering the Layer-1 engine and
+/// Layer-3 display-subsystem (`of_graph` port/fabric coordinator) drivers.
 ///
 /// Field declaration order defines teardown (drop) order:
-/// 1. `fabric_drv`, `port_drv`, `engine_drv` unbind all platform devices first.
+/// 1. `fabric_drv`, `engine_drv` unbind all platform devices first.
 /// 2. `audio_reg` unregisters the audio platform driver.
 /// 3. `fabric_reg` tears down the global fabric singleton and cancels delayed work.
 #[pin_data]
 pub struct AppleDrmModule {
     #[pin]
     fabric_drv: driver::Registration<platform::Adapter<DisplayFabricDriver>>,
-    #[pin]
-    port_drv: driver::Registration<platform::Adapter<DisplayPortDriver>>,
     #[pin]
     engine_drv: driver::Registration<platform::Adapter<DcpEngineDriver>>,
     #[cfg(CONFIG_DRM_APPLE_AUDIO)]
@@ -117,7 +115,6 @@ impl kernel::InPlaceModule for AppleDrmModule {
                 }
                 driver::Registration::new(c_str!("apple-display-subsystem"), module)
             },
-            port_drv <- driver::Registration::new(c_str!("apple-display-port"), module),
             engine_drv <- driver::Registration::new(c_str!("apple-dcp-engine"), module),
             #[cfg(CONFIG_DRM_APPLE_AUDIO)]
             _audio_reg: audio_res?,

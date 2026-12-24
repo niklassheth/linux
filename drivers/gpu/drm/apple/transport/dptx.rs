@@ -134,6 +134,8 @@ pub(crate) struct DptxService {
     engine_idx: u32,
     /// Whether `set_hpd` replies `1` regardless of state (T8132 quirk).
     hpd_reply_always_one: bool,
+    /// EPIC service group used for `RELEASE_DISPLAY` (`0` on M4/M5, `8` on T8140).
+    release_group: u16,
     /// Currently attached physical port PHY and its crossbar UFP selector.
     #[pin]
     attached_phy: Mutex<Option<AttachedPhy>>,
@@ -147,7 +149,11 @@ pub(crate) struct DptxService {
 
 impl DptxService {
     /// Creates a new DPTX service handler.
-    pub(crate) fn new(engine_idx: u32, hpd_reply_always_one: bool) -> Result<Arc<Self>> {
+    pub(crate) fn new(
+        engine_idx: u32,
+        hpd_reply_always_one: bool,
+        release_group: u16,
+    ) -> Result<Arc<Self>> {
         let inner = DptxState {
             port0_ch: 0,
             port1_ch: 0,
@@ -163,6 +169,7 @@ impl DptxService {
             try_pin_init!(Self {
                 engine_idx,
                 hpd_reply_always_one,
+                release_group,
                 attached_phy <- kernel::new_mutex!(None, "dcp_dptx_phy"),
                 inner <- kernel::new_mutex!(inner, "dcp_dptx_state"),
                 waitq <- kernel::new_condvar!("dcp_dptx_wq"),
@@ -309,7 +316,15 @@ impl DptxService {
         if managed {
             if let Err(e) = self.set_hpd(ep, true) {
                 // Unwind display ownership so the next attach can retry cleanly.
-                let _ = ep.send_service_call_padded(ch, 0, cmd::RELEASE_DISPLAY, &[], 16, 0, 16);
+                let _ = ep.send_service_call_padded(
+                    ch,
+                    self.release_group,
+                    cmd::RELEASE_DISPLAY,
+                    &[],
+                    16,
+                    0,
+                    16,
+                );
                 let mut st = self.inner.lock();
                 st.connected = false;
                 st.link_state = LinkState::Failed { epoch };
@@ -358,7 +373,15 @@ impl DptxService {
         };
         self.waitq.notify_all();
         let _ = self.set_hpd(ep, false);
-        let _ = ep.send_service_call_padded(ch, 0, cmd::RELEASE_DISPLAY, &[], 16, 0, 16);
+        let _ = ep.send_service_call_padded(
+            ch,
+            self.release_group,
+            cmd::RELEASE_DISPLAY,
+            &[],
+            16,
+            0,
+            16,
+        );
         Ok(())
     }
 

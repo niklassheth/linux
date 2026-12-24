@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/apple,display-subsystem.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Silicon Display Subsystem Scanout IOMMU Context
+
+maintainers:
+  - Niklas Sheth <hi@niklassheth.com>
+
+description: |
+  Minimal scanout IOMMU group anchoring the shared GEM DMA address space
+  across all active display front-end DARTs (stream 0) and optional
+  bootloader reserved-memory handoff. All output ports and routing topology
+  are discovered from the hardware OF graph.
+
+properties:
+  compatible:
+    oneOf:
+      - const: apple,display-subsystem
+      - items:
+          - enum:
+              - apple,t8132-display-subsystem
+              - apple,t6040-display-subsystem
+              - apple,t6041-display-subsystem
+              - apple,t8140-display-subsystem
+              - apple,t8142-display-subsystem
+              - apple,t6050-display-subsystem
+          - const: apple,display-subsystem
+
+  iommus:
+    minItems: 1
+    maxItems: 8
+    description: Display front-end DART stream-0 IOMMU specifiers.
+
+  dma-noncoherent: true
+
+  memory-region:
+    maxItems: 2
+
+  memory-region-names:
+    maxItems: 2
+
+  apple,max-active-displays:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Optional hardware cap on simultaneous active displays.
+
+required:
+  - compatible
+  - iommus
+
+additionalProperties: false

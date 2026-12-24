@@ -199,6 +199,61 @@ pub(crate) struct BicsOps {
         unsafe extern "C" fn(ctx: *mut c_void, serial: *const u8, len: usize) -> c_int,
 }
 
+pub(crate) const MAX_OF_ROUTES: usize = 8;
+
+/// Mirror of `enum appledrm_of_port_kind`.
+pub(crate) const OF_PORT_EDP_PANEL: u32 = 0;
+pub(crate) const OF_PORT_FIXED_HDMI: u32 = 1;
+pub(crate) const OF_PORT_TYPEC_DP: u32 = 2;
+
+/// Mirror of `struct appledrm_of_route`.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct OfRoute {
+    pub(crate) engine_np: *mut c_void,
+    pub(crate) ufp_index: u32,
+}
+
+impl Default for OfRoute {
+    fn default() -> Self {
+        Self {
+            engine_np: core::ptr::null_mut(),
+            ufp_index: 0,
+        }
+    }
+}
+
+/// Mirror of `struct appledrm_of_port`.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct OfPort {
+    pub(crate) kind: u32,
+    pub(crate) dptx_atc: u8,
+    pub(crate) standalone_dptx_phy: bool,
+    pub(crate) is_oled_hint: bool,
+    pub(crate) phy_owner_np: *mut c_void,
+    pub(crate) xbar_np: *mut c_void,
+    pub(crate) sink_np: *mut c_void,
+    pub(crate) num_routes: u32,
+    pub(crate) routes: [OfRoute; MAX_OF_ROUTES],
+}
+
+impl Default for OfPort {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            dptx_atc: 0,
+            standalone_dptx_phy: false,
+            is_oled_hint: false,
+            phy_owner_np: core::ptr::null_mut(),
+            xbar_np: core::ptr::null_mut(),
+            sink_np: core::ptr::null_mut(),
+            num_routes: 0,
+            routes: [OfRoute::default(); MAX_OF_ROUTES],
+        }
+    }
+}
+
 extern "C" {
     pub(crate) fn appledrm_subsys_dma_alloc(dev: *mut c_void, size: usize, dva_out: *mut u64) -> *mut u8;
     pub(crate) fn appledrm_subsys_dma_free(dev: *mut c_void, size: usize, cpu_ptr: *mut u8, dva: u64);
@@ -248,12 +303,19 @@ extern "C" {
     pub(crate) fn appledrm_subsys_count_available_of(
         matches: *const kernel::bindings::of_device_id,
     ) -> u32;
-    pub(crate) fn appledrm_subsys_of_alias_read_u32(
-        alias: *const c_char,
+    pub(crate) fn appledrm_subsys_dev_of_node(dev: *mut c_void) -> *mut c_void;
+    pub(crate) fn appledrm_subsys_of_engine_has_oled_panel(dev: *mut c_void) -> bool;
+    pub(crate) fn appledrm_subsys_discover_ports(
+        engine_nps: *const *mut c_void,
+        num_engines: u32,
+        out: *mut OfPort,
+        max_ports: u32,
+    ) -> u32;
+    pub(crate) fn appledrm_subsys_of_read_u32(
+        np: *mut c_void,
         prop: *const c_char,
         out: *mut u32,
     ) -> c_int;
-    pub(crate) fn appledrm_subsys_of_routes_oled_panel(dev: *mut c_void) -> bool;
     pub(crate) fn appledrm_subsys_of_read_prop(
         dev: *mut c_void,
         name: *const c_char,
@@ -267,20 +329,23 @@ extern "C" {
         disp_idx_out: *mut u32,
         offset_out: *mut u32,
     ) -> c_int;
+    pub(crate) fn appledrm_subsys_of_get_bw_doorbell(
+        dev: *mut c_void,
+        res_start_out: *mut u64,
+        res_size_out: *mut u64,
+        disp_idx_out: *mut u32,
+    ) -> c_int;
     pub(crate) fn appledrm_subsys_cntvct() -> u64;
     pub(crate) fn appledrm_subsys_fw_clock_snapshot(
         ktime_ns_out: *mut u64,
         fw_ticks_out: *mut u64,
     );
 
-    pub(crate) fn appledrm_subsys_phy_get_optional(
+    pub(crate) fn appledrm_subsys_of_phy_get(
         dev: *mut c_void,
+        np: *mut c_void,
         name: *const c_char,
-        out: *mut *mut c_void,
-    ) -> c_int;
-    pub(crate) fn appledrm_subsys_phy_get_required(
-        dev: *mut c_void,
-        name: *const c_char,
+        optional: bool,
         out: *mut *mut c_void,
     ) -> c_int;
     pub(crate) fn appledrm_subsys_phy_power(phy: *mut c_void, on: bool) -> c_int;
@@ -298,25 +363,27 @@ extern "C" {
         max_lanes: *mut u32,
     ) -> c_int;
 
-    pub(crate) fn appledrm_subsys_mux_get_optional(
+    pub(crate) fn appledrm_subsys_of_mux_get(
         dev: *mut c_void,
-        name: *const c_char,
-        out: *mut *mut c_void,
-    ) -> c_int;
-    pub(crate) fn appledrm_subsys_mux_get_required(
-        dev: *mut c_void,
-        name: *const c_char,
+        xbar_np: *mut c_void,
         out: *mut *mut c_void,
     ) -> c_int;
     pub(crate) fn appledrm_subsys_mux_select(mux: *mut c_void, state: u32) -> c_int;
     pub(crate) fn appledrm_subsys_mux_deselect(mux: *mut c_void);
 
-    pub(crate) fn appledrm_subsys_gpio_get_optional(
+    pub(crate) fn appledrm_subsys_of_gpio_get_optional(
         dev: *mut c_void,
+        np: *mut c_void,
         con_id: *const c_char,
         output: bool,
         init_high: bool,
         out: *mut *mut c_void,
+    ) -> c_int;
+    pub(crate) fn appledrm_subsys_of_regulator_enable_optional(
+        dev: *mut c_void,
+        np: *mut c_void,
+        supply: *const c_char,
+        enabled_out: *mut bool,
     ) -> c_int;
     pub(crate) fn appledrm_subsys_gpio_get_val(desc: *mut c_void) -> c_int;
     pub(crate) fn appledrm_subsys_gpio_set_val(desc: *mut c_void, high: bool);
@@ -328,8 +395,9 @@ extern "C" {
         initial_delay_ms: u32,
     ) -> c_int;
 
-    pub(crate) fn appledrm_subsys_typec_mux_register(
+    pub(crate) fn appledrm_subsys_of_typec_mux_register(
         dev: *mut c_void,
+        fwnode_np: *mut c_void,
         cb: TypecCallback,
         ctx: *mut c_void,
     ) -> *mut c_void;
@@ -396,4 +464,36 @@ extern "C" {
 
     pub(crate) fn appledrm_bics_register(ctx: *mut c_void, ops: *const BicsOps) -> *mut c_void;
     pub(crate) fn appledrm_bics_unregister(bdev: *mut c_void);
+
+    pub(crate) fn appledrm_neo_pmgr_order_init(dcp_dev: *mut c_void) -> c_int;
+    pub(crate) fn appledrm_neo_display_transport_init(dcp_dev: *mut c_void) -> c_int;
+}
+
+/// FFI helper for `shim/neo_display_host.c` encoding protected second-host
+/// queue-publish words via `kernel::soc::apple::second_host`.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn appledrm_rs_second_host_encode_queue(
+    is_rx: bool,
+    dva: u64,
+    vm_base: u64,
+    word_out: *mut u64,
+) -> c_int {
+    use kernel::soc::apple::second_host::{ProtectedMessage, QueuePublishKind};
+
+    if word_out.is_null() {
+        return -22;
+    }
+    let kind = if is_rx {
+        QueuePublishKind::Rx
+    } else {
+        QueuePublishKind::Tx
+    };
+    match ProtectedMessage::encode_queue_publish(kind, dva, vm_base) {
+        Ok(word) => {
+            // SAFETY: `word_out` is non-null and valid for a `u64` write.
+            unsafe { *word_out = word };
+            0
+        }
+        Err(e) => e.to_errno(),
+    }
 }

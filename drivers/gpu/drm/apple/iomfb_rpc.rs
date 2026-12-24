@@ -202,6 +202,12 @@ impl RpcQuirks {
         preserve_out_tags: &[],
     };
 
+    /// A18 Pro / MacBook Neo (`t8140`) 26.6.2 quirks.
+    pub(crate) const T8140: Self = Self {
+        ack_uses_saved_output_ptr: true,
+        preserve_out_tags: &[575],
+    };
+
     /// Returns `true` if `tag` must keep its incoming output bytes untouched.
     pub(crate) fn preserves_output(&self, tag: u16) -> bool {
         self.preserve_out_tags.contains(&tag)

@@ -19,10 +19,12 @@
 #include <linux/ktime.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mutex.h>
+#include <linux/mux/apple-display-crossbar.h>
 #include <linux/mux/consumer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
+#include <linux/of_graph.h>
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/phy/phy-dp.h>
@@ -30,6 +32,7 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -716,46 +719,213 @@ u32 appledrm_subsys_count_available_of(const struct of_device_id *matches)
 	return count;
 }
 
-int appledrm_subsys_of_alias_read_u32(const char *alias, const char *prop, u32 *out)
+struct device_node *appledrm_subsys_dev_of_node(struct device *dev)
 {
-	struct device_node *np;
-	int ret;
-
-	if (!alias || !prop || !out)
-		return -EINVAL;
-
-	np = of_find_node_by_path(alias);
-	if (!np)
-		return -ENOENT;
-	ret = of_property_read_u32(np, prop, out);
-	of_node_put(np);
-	return ret;
+	return dev ? dev->of_node : NULL;
 }
 
-/* Whether an enabled OLED panel port lists the engine @dev in its routes. */
-bool appledrm_subsys_of_routes_oled_panel(struct device *dev)
+/* Whether the panel linked to engine @dev's video-out port@0 is marked OLED. */
+bool appledrm_subsys_of_engine_has_oled_panel(struct device *dev)
 {
-	struct device_node *port;
+	struct device_node *ep, *remote;
+	bool is_oled = false;
 
 	if (!dev || !dev->of_node)
 		return false;
 
-	for_each_compatible_node(port, NULL, "apple,display-port-oled") {
-		struct of_phandle_args args;
-		int i;
+	ep = of_graph_get_endpoint_by_regs(dev->of_node, 0, -1);
+	if (!ep)
+		return false;
 
-		if (!of_device_is_available(port))
+	remote = of_graph_get_remote_port_parent(ep);
+	of_node_put(ep);
+	if (remote) {
+		if (of_device_is_available(remote))
+			is_oled = of_property_read_bool(remote, "apple,oled-panel");
+		of_node_put(remote);
+	}
+	return is_oled;
+}
+
+static int appledrm_add_route(struct appledrm_of_port *p,
+			      struct device_node *engine_np, u32 ufp_index)
+{
+	u32 i;
+
+	for (i = 0; i < p->num_routes; i++) {
+		if (p->routes[i].engine_np == engine_np)
+			return 0;
+	}
+	if (p->num_routes >= APPLEDRM_MAX_OF_ROUTES)
+		return -ENOSPC;
+	p->routes[p->num_routes].engine_np = engine_np;
+	p->routes[p->num_routes].ufp_index = ufp_index;
+	p->num_routes++;
+	return 0;
+}
+
+u32 appledrm_subsys_discover_ports(struct device_node *const *engine_nps,
+				   u32 num_engines,
+				   struct appledrm_of_port *out,
+				   u32 max_ports)
+{
+	u32 count = 0;
+	u32 ei;
+
+	if (!engine_nps || !out || !max_ports)
+		return 0;
+
+	for (ei = 0; ei < num_engines; ei++) {
+		struct device_node *eng_np = engine_nps[ei];
+		struct device_node *ep = NULL;
+
+		if (!eng_np || !of_device_is_available(eng_np))
 			continue;
-		for (i = 0; !of_parse_phandle_with_fixed_args(port, "apple,display-routes",
-							      1, i, &args); i++) {
-			of_node_put(args.np);
-			if (args.np == dev->of_node) {
-				of_node_put(port);
-				return true;
+
+		for_each_endpoint_of_node(eng_np, ep) {
+			struct of_endpoint ep_info = {};
+			struct of_endpoint rem_ep_info = {};
+			struct device_node *rem_ep, *rem_np;
+
+			if (of_graph_parse_endpoint(ep, &ep_info) != 0)
+				continue;
+			/* port@0 is video out; port@1 is DP audio. */
+			if (ep_info.port != 0)
+				continue;
+
+			rem_ep = of_graph_get_remote_endpoint(ep);
+			if (!rem_ep)
+				continue;
+			of_graph_parse_endpoint(rem_ep, &rem_ep_info);
+			of_node_put(rem_ep);
+
+			rem_np = of_graph_get_remote_port_parent(ep);
+			if (!rem_np || !of_device_is_available(rem_np)) {
+				of_node_put(rem_np);
+				continue;
+			}
+
+			if (of_property_present(rem_np, "#mux-control-cells")) {
+				/* Crossbar path: engine -> xbar -> atcphy -> sink */
+				struct device_node *xbar_out_ep, *phy_np, *phy_out_ep, *sink_np;
+				u32 ufp_idx = rem_ep_info.id;
+				u32 pi;
+				bool found = false;
+
+				for (pi = 0; pi < count; pi++) {
+					if (out[pi].xbar_np == rem_np) {
+						appledrm_add_route(&out[pi], eng_np, ufp_idx);
+						found = true;
+						break;
+					}
+				}
+				if (found) {
+					of_node_put(rem_np);
+					continue;
+				}
+				if (count >= max_ports) {
+					of_node_put(rem_np);
+					continue;
+				}
+
+				xbar_out_ep = of_graph_get_endpoint_by_regs(rem_np, 1, -1);
+				if (!xbar_out_ep) {
+					of_node_put(rem_np);
+					continue;
+				}
+				phy_np = of_graph_get_remote_port_parent(xbar_out_ep);
+				of_node_put(xbar_out_ep);
+				if (!phy_np || !of_device_is_available(phy_np)) {
+					of_node_put(phy_np);
+					of_node_put(rem_np);
+					continue;
+				}
+
+				phy_out_ep = of_graph_get_endpoint_by_regs(phy_np, 0, -1);
+				if (!phy_out_ep) {
+					of_node_put(phy_np);
+					of_node_put(rem_np);
+					continue;
+				}
+				sink_np = of_graph_get_remote_port_parent(phy_out_ep);
+				of_node_put(phy_out_ep);
+				of_node_put(phy_np);
+				if (!sink_np || !of_device_is_available(sink_np)) {
+					of_node_put(sink_np);
+					of_node_put(rem_np);
+					continue;
+				}
+
+				u32 kind;
+				if (of_device_is_compatible(sink_np, "usb-c-connector")) {
+					kind = APPLEDRM_PORT_TYPEC_DP;
+				} else if (of_device_is_compatible(sink_np, "hdmi-connector")) {
+					kind = APPLEDRM_PORT_FIXED_HDMI;
+				} else {
+					of_node_put(sink_np);
+					of_node_put(rem_np);
+					continue;
+				}
+
+				struct appledrm_of_port *p = &out[count++];
+
+				memset(p, 0, sizeof(*p));
+				p->kind = kind;
+				p->dptx_atc = (u8)ep_info.id;
+				p->standalone_dptx_phy = false;
+				p->phy_owner_np = rem_np;
+				p->xbar_np = rem_np;
+				p->sink_np = sink_np;
+				appledrm_add_route(p, eng_np, ufp_idx);
+				of_node_put(sink_np);
+				of_node_put(rem_np);
+			} else if (of_device_is_compatible(rem_np, "hdmi-connector")) {
+				/* Direct engine -> dptxphy -> hdmi-connector */
+				if (count < max_ports) {
+					struct appledrm_of_port *p = &out[count++];
+
+					memset(p, 0, sizeof(*p));
+					p->kind = APPLEDRM_PORT_FIXED_HDMI;
+					p->dptx_atc = ep_info.id ? (u8)ep_info.id : 4;
+					p->standalone_dptx_phy = true;
+					p->phy_owner_np = eng_np;
+					p->xbar_np = NULL;
+					p->sink_np = rem_np;
+					appledrm_add_route(p, eng_np, 0);
+				}
+				of_node_put(rem_np);
+			} else if (of_device_is_compatible(rem_np, "apple,panel") ||
+				   of_node_name_eq(rem_np, "panel")) {
+				/* Direct engine -> (dptxphy) -> internal panel */
+				if (count < max_ports) {
+					struct appledrm_of_port *p = &out[count++];
+
+					memset(p, 0, sizeof(*p));
+					p->kind = APPLEDRM_PORT_EDP_PANEL;
+					p->dptx_atc = 4;
+					p->standalone_dptx_phy = true;
+					p->is_oled_hint =
+						of_property_read_bool(rem_np, "apple,oled-panel");
+					p->phy_owner_np = eng_np;
+					p->xbar_np = NULL;
+					p->sink_np = rem_np;
+					appledrm_add_route(p, eng_np, 0);
+				}
+				of_node_put(rem_np);
+			} else {
+				of_node_put(rem_np);
 			}
 		}
 	}
-	return false;
+
+	return count;
+}
+
+int appledrm_subsys_of_read_u32(struct device_node *np, const char *prop, u32 *out)
+{
+	if (!np || !prop || !out)
+		return -EINVAL;
+	return of_property_read_u32(np, prop, out);
 }
 
 int appledrm_subsys_of_read_prop(struct device *dev, const char *name,
@@ -822,6 +992,34 @@ int appledrm_subsys_of_get_bw_scratch(struct device *dev, u64 *res_start_out, u6
 	return -ENOENT;
 }
 
+int appledrm_subsys_of_get_bw_doorbell(struct device *dev, u64 *res_start_out, u64 *res_size_out,
+				       u32 *disp_idx_out)
+{
+	struct of_phandle_args args;
+	struct resource res;
+	int ret;
+
+	if (!dev || !dev->of_node || !res_start_out || !res_size_out || !disp_idx_out)
+		return -EINVAL;
+
+	ret = of_parse_phandle_with_args(dev->of_node, "apple,bw-doorbell",
+					 "#apple,bw-doorbell-cells", 0, &args);
+	if (ret == 0 && args.args_count == 2) {
+		ret = of_address_to_resource(args.np, args.args[0], &res);
+		of_node_put(args.np);
+		if (ret)
+			return ret;
+		*res_start_out = (u64)res.start;
+		*res_size_out = (u64)resource_size(&res);
+		*disp_idx_out = args.args[1];
+		return 0;
+	}
+	if (ret == 0)
+		of_node_put(args.np);
+
+	return -ENOENT;
+}
+
 /*
  * DCP firmware uses Apple's 24 MHz timebase register (S3_4_C15_C10_6),
  * independent of CNTFRQ_EL0 / CNTVOFF_EL2 (CNTVCT_EL0 runs at 1 GHz on M4+).
@@ -852,48 +1050,55 @@ void appledrm_subsys_fw_clock_snapshot(u64 *ktime_ns_out, u64 *fw_ticks_out)
 		*fw_ticks_out = ticks;
 }
 
-int appledrm_subsys_phy_get_optional(struct device *dev, const char *name, struct phy **out)
+int appledrm_subsys_of_phy_get(struct device *dev, struct device_node *np,
+			       const char *name, bool optional, struct phy **out)
 {
 	struct phy *phy;
 
-	if (dev->of_node && of_property_present(dev->of_node, "phys")) {
-		int idx = 0;
+	if (!dev || !np || !out)
+		return -EINVAL;
 
-		if (name) {
-			idx = of_property_match_string(dev->of_node, "phy-names", name);
-			if (idx < 0) {
+	if (!of_property_present(np, "phys")) {
+		*out = NULL;
+		return optional ? 0 : -ENODEV;
+	}
+
+	int idx = 0;
+	if (name) {
+		idx = of_property_match_string(np, "phy-names", name);
+		if (idx < 0) {
+			if (!of_property_present(np, "phy-names")) {
+				name = NULL;
+				idx = 0;
+			} else {
 				*out = NULL;
-				return 0;
-			}
-		}
-
-		struct of_phandle_args args;
-
-		if (of_parse_phandle_with_args(dev->of_node, "phys", "#phy-cells",
-					       idx, &args) == 0) {
-			bool avail = of_device_is_available(args.np);
-
-			of_node_put(args.np);
-			if (!avail) {
-				*out = NULL;
-				return 0;
+				return optional ? 0 : -ENODEV;
 			}
 		}
 	}
 
-	phy = devm_phy_optional_get(dev, name);
-	if (IS_ERR(phy))
-		return PTR_ERR(phy);
-	*out = phy;
-	return 0;
-}
+	struct of_phandle_args args;
 
-int appledrm_subsys_phy_get_required(struct device *dev, const char *name, struct phy **out)
-{
-	struct phy *phy = devm_phy_get(dev, name);
+	if (of_parse_phandle_with_args(np, "phys", "#phy-cells", idx, &args) == 0) {
+		bool avail = of_device_is_available(args.np);
 
-	if (IS_ERR(phy))
-		return PTR_ERR(phy);
+		of_node_put(args.np);
+		if (!avail) {
+			*out = NULL;
+			return optional ? 0 : -ENODEV;
+		}
+	}
+
+	phy = devm_of_phy_get(dev, np, name);
+	if (IS_ERR(phy)) {
+		int err = PTR_ERR(phy);
+
+		if (optional && (err == -ENODEV || err == -ENOENT)) {
+			*out = NULL;
+			return 0;
+		}
+		return err;
+	}
 	*out = phy;
 	return 0;
 }
@@ -957,38 +1162,28 @@ int appledrm_subsys_phy_dp_caps(struct phy *phy, u32 *max_rate_mbps, u32 *max_la
 	return 0;
 }
 
-int appledrm_subsys_mux_get_optional(struct device *dev, const char *name,
-				     struct mux_control **out)
+static void appledrm_mux_put_action(void *data)
 {
-	struct mux_control *mux;
-
-	if (!dev->of_node || !of_property_present(dev->of_node, "mux-controls") ||
-	    (name && of_property_match_string(dev->of_node, "mux-control-names", name) < 0)) {
-		*out = NULL;
-		return 0;
-	}
-
-	mux = devm_mux_control_get(dev, name);
-	if (IS_ERR(mux)) {
-		int err = PTR_ERR(mux);
-
-		if (err == -ENOENT || err == -ENODEV) {
-			*out = NULL;
-			return 0;
-		}
-		return err;
-	}
-	*out = mux;
-	return 0;
+	mux_control_put(data);
 }
 
-int appledrm_subsys_mux_get_required(struct device *dev, const char *name,
-				     struct mux_control **out)
+int appledrm_subsys_of_mux_get(struct device *dev, struct device_node *xbar_np,
+			       struct mux_control **out)
 {
-	struct mux_control *mux = devm_mux_control_get(dev, name);
+	struct mux_control *mux;
+	int ret;
 
+	if (!dev || !xbar_np || !out)
+		return -EINVAL;
+
+	mux = apple_dpxbar_get_mux_control(xbar_np, 0);
 	if (IS_ERR(mux))
 		return PTR_ERR(mux);
+
+	ret = devm_add_action_or_reset(dev, appledrm_mux_put_action, mux);
+	if (ret)
+		return ret;
+
 	*out = mux;
 	return 0;
 }
@@ -1006,15 +1201,80 @@ void appledrm_subsys_mux_deselect(struct mux_control *mux)
 		mux_control_deselect(mux);
 }
 
-int appledrm_subsys_gpio_get_optional(struct device *dev, const char *con_id, bool output,
-				      bool init_high, struct gpio_desc **out)
+int appledrm_subsys_of_gpio_get_optional(struct device *dev, struct device_node *np,
+					 const char *con_id, bool output,
+					 bool init_high, struct gpio_desc **out)
 {
 	enum gpiod_flags flags = output ? (init_high ? GPIOD_OUT_HIGH : GPIOD_OUT_LOW) : GPIOD_IN;
-	struct gpio_desc *desc = devm_gpiod_get_optional(dev, con_id, flags);
+	struct gpio_desc *desc;
 
-	if (IS_ERR(desc))
-		return PTR_ERR(desc);
+	if (!dev || !np || !out)
+		return -EINVAL;
+
+	desc = devm_fwnode_gpiod_get_index(dev, of_fwnode_handle(np), con_id, 0,
+					   flags, con_id);
+	if (IS_ERR(desc)) {
+		int err = PTR_ERR(desc);
+
+		if (err == -ENOENT || err == -ENOSYS) {
+			*out = NULL;
+			return 0;
+		}
+		return err;
+	}
 	*out = desc;
+	return 0;
+}
+
+static void appledrm_reg_disable_put_action(void *data)
+{
+	struct regulator *reg = data;
+
+	regulator_disable(reg);
+	regulator_put(reg);
+}
+
+int appledrm_subsys_of_regulator_enable_optional(struct device *dev, struct device_node *np,
+						 const char *supply, bool *enabled_out)
+{
+	char prop_name[48];
+	struct platform_device *pdev;
+	struct regulator *reg;
+	int ret;
+
+	if (!dev || !np || !supply || !enabled_out)
+		return -EINVAL;
+
+	*enabled_out = false;
+	snprintf(prop_name, sizeof(prop_name), "%s-supply", supply);
+	if (!of_property_present(np, prop_name))
+		return 0;
+
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return -EPROBE_DEFER;
+
+	reg = regulator_get_optional(&pdev->dev, supply);
+	put_device(&pdev->dev);
+	if (IS_ERR(reg)) {
+		int err = PTR_ERR(reg);
+
+		if (err == -ENODEV)
+			return 0;
+		return err;
+	}
+
+	ret = regulator_enable(reg);
+	if (ret) {
+		regulator_put(reg);
+		return ret;
+	}
+
+	ret = devm_add_action_or_reset(dev, appledrm_reg_disable_put_action, reg);
+	if (ret)
+		return ret;
+
+	*enabled_out = true;
 	return 0;
 }
 
@@ -1208,15 +1468,16 @@ static int appledrm_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_st
 	return 0;
 }
 
-struct typec_mux_dev *appledrm_subsys_typec_mux_register(struct device *dev,
-							 appledrm_typec_cb_t cb,
-							 void *ctx)
+struct typec_mux_dev *appledrm_subsys_of_typec_mux_register(struct device *dev,
+							    struct device_node *fwnode_np,
+							    appledrm_typec_cb_t cb,
+							    void *ctx)
 {
 	struct typec_mux_desc desc = {};
 	struct appledrm_typec_ctx *tc;
 	struct typec_mux_dev *mux;
 
-	if (!dev || !cb)
+	if (!dev || !fwnode_np || !cb)
 		return NULL;
 
 	tc = devm_kzalloc(dev, sizeof(*tc), GFP_KERNEL);
@@ -1228,7 +1489,7 @@ struct typec_mux_dev *appledrm_subsys_typec_mux_register(struct device *dev,
 	INIT_WORK(&tc->work, appledrm_typec_work_fn);
 
 	desc.drvdata = tc;
-	desc.fwnode = dev_fwnode(dev);
+	desc.fwnode = of_fwnode_handle(fwnode_np);
 	desc.set = appledrm_typec_mux_set;
 
 	mux = typec_mux_register(dev, &desc);

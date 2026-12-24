@@ -7,9 +7,6 @@ use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use kernel::{
-    device::Core,
-    of,
-    platform,
     prelude::*,
     sync::{Arc, Mutex},
 };
@@ -73,48 +70,55 @@ unsafe extern "C" fn bl_flush_cb(ctx: *mut c_void) -> c_int {
 
 impl EdpPanelPort {
     /// Parses DT geometry, notch height, max brightness, and optional `dptxphy`
-    /// for an internal eDP / mini-LED / OLED panel port.
-    pub(crate) fn from_device(
+    /// for an internal eDP / mini-LED / OLED panel port discovered from `of_graph`.
+    pub(crate) fn from_of_port(
         id: PortId,
-        pdev: &platform::Device<Core<'_>>,
-        targets: &[(u32, u32)],
-        is_oled: bool,
+        dev_raw: *mut c_void,
+        of_port: &shim::OfPort,
     ) -> Result<Arc<Self>> {
-        let dev_raw = pdev.as_ref().as_raw().cast::<c_void>();
         let mut width_mm = 0u32;
         let mut height_mm = 0u32;
         let mut adj_height_mm = 0u32;
         let mut max_nits = 500u32;
         let mut notch_height = 0u32;
+        let is_oled = of_port.is_oled_hint;
 
-        if let Some(np) = pdev.as_ref().of_node() {
-            width_mm = np.get_property::<u32>(c"width-mm").unwrap_or(0);
-            height_mm = np.get_property::<u32>(c"height-mm").unwrap_or(0);
-            adj_height_mm = np.get_property::<u32>(c"adj-height-mm").unwrap_or(0);
-            max_nits = np.get_property::<u32>(c"apple,max-brightness").unwrap_or(500);
-
-            if let Ok(nh) = np.get_property::<u32>(c"apple,notch-height") {
-                notch_height = nh;
-            } else {
-                let mut found = false;
-                for &(eng_phandle, _) in targets.iter() {
-                    if let Some(eng_np) = of::find_node_by_phandle(eng_phandle) {
-                        if let Ok(nh) = eng_np.get_property::<u32>(c"apple,notch-height") {
-                            notch_height = nh;
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-                if !found {
-                    // SAFETY: reads optional `apple,notch-height` from `/aliases/dcp`.
-                    let _ = unsafe {
-                        shim::appledrm_subsys_of_alias_read_u32(
-                            c"dcp".as_char_ptr(),
-                            c"apple,notch-height".as_char_ptr(),
-                            &mut notch_height,
-                        )
-                    };
+        if !of_port.sink_np.is_null() {
+            // SAFETY: `of_port.sink_np` is a valid OF device_node pointer.
+            unsafe {
+                let _ = shim::appledrm_subsys_of_read_u32(
+                    of_port.sink_np,
+                    c"width-mm".as_char_ptr(),
+                    &mut width_mm,
+                );
+                let _ = shim::appledrm_subsys_of_read_u32(
+                    of_port.sink_np,
+                    c"height-mm".as_char_ptr(),
+                    &mut height_mm,
+                );
+                let _ = shim::appledrm_subsys_of_read_u32(
+                    of_port.sink_np,
+                    c"adj-height-mm".as_char_ptr(),
+                    &mut adj_height_mm,
+                );
+                let _ = shim::appledrm_subsys_of_read_u32(
+                    of_port.sink_np,
+                    c"apple,max-brightness".as_char_ptr(),
+                    &mut max_nits,
+                );
+                if shim::appledrm_subsys_of_read_u32(
+                    of_port.sink_np,
+                    c"apple,notch-height".as_char_ptr(),
+                    &mut notch_height,
+                ) != 0
+                    && of_port.num_routes > 0
+                    && !of_port.routes[0].engine_np.is_null()
+                {
+                    let _ = shim::appledrm_subsys_of_read_u32(
+                        of_port.routes[0].engine_np,
+                        c"apple,notch-height".as_char_ptr(),
+                        &mut notch_height,
+                    );
                 }
             }
         }
@@ -126,36 +130,30 @@ impl EdpPanelPort {
         };
 
         let mut phy: *mut c_void = core::ptr::null_mut();
-        if !dev_raw.is_null() {
-            // SAFETY: optional `dptx` or `dp-phy` handle owned by devm on `dev_raw`.
+        if !dev_raw.is_null() && !of_port.phy_owner_np.is_null() {
+            // SAFETY: optional `dp` PHY owned by devm on `dev_raw`.
             let ret = unsafe {
-                shim::appledrm_subsys_phy_get_optional(dev_raw, c"dptx".as_char_ptr(), &mut phy)
+                shim::appledrm_subsys_of_phy_get(
+                    dev_raw,
+                    of_port.phy_owner_np,
+                    c"dp".as_char_ptr(),
+                    true,
+                    &mut phy,
+                )
             };
             if ret < 0 {
                 return Err(Error::from_errno(ret));
             }
-            if phy.is_null() {
-                // SAFETY: optional `dp-phy` fallback handle owned by devm on `dev_raw`.
-                let ret = unsafe {
-                    shim::appledrm_subsys_phy_get_optional(
-                        dev_raw,
-                        c"dp-phy".as_char_ptr(),
-                        &mut phy,
-                    )
-                };
-                if ret < 0 {
-                    return Err(Error::from_errno(ret));
-                }
-            }
         }
 
         pr_info!(
-            "appledrm: eDP panel port {}: size={}x{}mm notch={}px max_nits={} phy={}\n",
+            "appledrm: eDP panel port {}: size={}x{}mm notch={}px max_nits={} oled={} phy={}\n",
             id.0,
             width_mm,
             eff_height_mm,
             notch_height,
             max_nits,
+            is_oled,
             !phy.is_null()
         );
 

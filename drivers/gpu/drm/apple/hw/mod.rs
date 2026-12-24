@@ -7,6 +7,7 @@
 //! supported. All wire structs live in `wire_common`, `m4`, and `m5` with
 //! compile-time `size_of!` and `offset_of!` layout assertions.
 
+pub(crate) mod a18_pro;
 pub(crate) mod m4;
 pub(crate) mod m5;
 pub(crate) mod wire_common;
@@ -90,6 +91,30 @@ impl IomfbAbiTable {
         bics: None,
     };
 
+    /// A18 Pro / MacBook Neo (`t8140`, macOS 26.6.2) wire method table.
+    pub(crate) const V26_6T8140: Self = Self {
+        pad_byte: 0xaa,
+        compact_alloc_resp: false,
+        late_init_signal: b"A000",
+        setup_video_limits: b"A029",
+        update_notify_clients: b"A035",
+        set_create_dfb: b"A385",
+        start_signal: b"A401",
+        first_client_open: b"A457",
+        swap_start: b"A406",
+        swap_submit: b"A407",
+        set_display_device: Some(b"A411"),
+        set_digital_out_mode: b"A413",
+        set_matrix: b"A423",
+        create_default_fb: b"A446",
+        set_display_refresh_properties: b"A465",
+        flush_supports_power: b"A468",
+        abort_swaps: Some(b"A469"),
+        set_power_state: b"A473",
+        retained_dcp_power: b"A500",
+        bics: None,
+    };
+
     /// M5 / M5 Pro (macOS 27.3.0) wire method table.
     pub(crate) const V27_3M5: Self = Self {
         pad_byte: 0x00,
@@ -151,6 +176,7 @@ impl IomfbAbi {
     pub(crate) const fn table(self) -> &'static IomfbAbiTable {
         match self {
             Self::V26_6M4 => &IomfbAbiTable::V26_6M4,
+            Self::V26_6T8140 => &IomfbAbiTable::V26_6T8140,
             Self::V27_3M5 => &IomfbAbiTable::V27_3M5,
         }
     }

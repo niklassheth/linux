@@ -13,9 +13,11 @@
 #include <linux/io.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mux/apple-display-crossbar.h>
 #include <linux/mux/driver.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 
@@ -107,6 +109,7 @@ static const char *apple_dpxbar_names[MUX_MAX] = { "dpphy", "dpin0", "dpin1" };
 struct apple_dpxbar_hw {
 	unsigned int n_ufp;
 	u32 tunable;
+	bool has_tunable;
 	const struct mux_control_ops *ops;
 };
 
@@ -115,7 +118,6 @@ struct apple_dpxbar {
 	struct mux_chip *mux_chip;
 	void __iomem *regs;
 	const struct apple_dpxbar_hw *hw;
-	bool is_t6020;
 	int selected_dispext[MUX_MAX];
 	spinlock_t lock;
 };
@@ -574,7 +576,7 @@ static int apple_dpxbar_runtime_resume(struct device *dev)
 {
 	struct apple_dpxbar *dpxbar = dev_get_drvdata(dev);
 
-	if (!dpxbar->is_t6020 && !of_device_is_compatible(dev->of_node, "apple,t8142-display-crossbar")) {
+	if (dpxbar->hw->has_tunable) {
 		readl(dpxbar->regs + UNK_TUNABLE);
 		writel(dpxbar->hw->tunable, dpxbar->regs + UNK_TUNABLE);
 		readl(dpxbar->regs + UNK_TUNABLE);
@@ -645,13 +647,11 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 	dpxbar->dev = dev;
 	dpxbar->mux_chip = mux_chip;
 	dpxbar->hw = hw;
-	dpxbar->is_t6020 = of_device_is_compatible(dev->of_node, "apple,t6020-display-crossbar");
 	dpxbar->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dpxbar->regs))
 		return PTR_ERR(dpxbar->regs);
 
-	if (!dpxbar->is_t6020 &&
-	    !of_device_is_compatible(dev->of_node, "apple,t8142-display-crossbar")) {
+	if (hw->has_tunable) {
 		readl(dpxbar->regs + UNK_TUNABLE);
 		writel(hw->tunable, dpxbar->regs + UNK_TUNABLE);
 		readl(dpxbar->regs + UNK_TUNABLE);
@@ -680,30 +680,67 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t8103 = {
 	.n_ufp = 2,
 	.tunable = 0,
+	.has_tunable = true,
 	.ops = &apple_dpxbar_ops,
 };
 
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t8112 = {
 	.n_ufp = 4,
 	.tunable = 4278196325,
+	.has_tunable = true,
 	.ops = &apple_dpxbar_ops,
 };
 
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t6000 = {
 	.n_ufp = 9,
 	.tunable = 5,
+	.has_tunable = true,
 	.ops = &apple_dpxbar_ops,
 };
 
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t6020 = {
 	.n_ufp = 9,
+	.has_tunable = false,
 	.ops = &apple_dpxbar_t602x_ops,
 };
 
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t8142 = {
 	.n_ufp = 9,
+	.has_tunable = false,
 	.ops = &apple_dpxbar_t8142_ops,
 };
+
+struct mux_control *apple_dpxbar_get_mux_control(struct device_node *np,
+						 unsigned int idx)
+{
+	struct platform_device *pdev;
+	struct apple_dpxbar *dpxbar;
+	struct mux_chip *mux_chip;
+
+	if (!np || idx >= MUX_MAX)
+		return ERR_PTR(-EINVAL);
+
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	dpxbar = platform_get_drvdata(pdev);
+	if (!dpxbar || !dpxbar->mux_chip) {
+		put_device(&pdev->dev);
+		return ERR_PTR(-EPROBE_DEFER);
+	}
+
+	mux_chip = dpxbar->mux_chip;
+	if (idx >= mux_chip->controllers) {
+		put_device(&pdev->dev);
+		return ERR_PTR(-EINVAL);
+	}
+
+	get_device(&mux_chip->dev);
+	put_device(&pdev->dev);
+	return &mux_chip->mux[idx];
+}
+EXPORT_SYMBOL_GPL(apple_dpxbar_get_mux_control);
 
 static const struct of_device_id apple_dpxbar_ids[] = {
 	{

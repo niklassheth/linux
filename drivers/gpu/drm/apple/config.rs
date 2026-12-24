@@ -14,6 +14,8 @@ use crate::iomfb_rpc::RpcQuirks;
 pub(crate) enum IomfbAbi {
     /// M4 / M4 Pro / M4 Max (macOS 26.6.2, `0x1bd8`-byte SwapSubmitReq).
     V26_6M4,
+    /// A18 Pro / MacBook Neo (`t8140`, macOS 26.6.2, `0xe9c`-byte SwapSubmitReq).
+    V26_6T8140,
     /// M5 / M5 Pro (macOS 27.3.0, `0x1e80`-byte SwapSubmitReq, FirstClientOpen before start).
     V27_3M5,
 }
@@ -23,10 +25,8 @@ pub(crate) enum IomfbAbi {
 pub(crate) enum BacklightModel {
     /// M4 IEEE-754 binary64 nits encoded in `SwapRecord::bl_nits`.
     Binary64Nits,
-    /// M5 linear nits + limit/scale/inverse-scale; swaps must include active planes.
+    /// M5 / OLED / A18 Pro linear nits + limit/scale/inverse-scale; swaps must include active planes.
     LinearNitsWithPlanes,
-    /// M5 Pro PROLED XDR OLED panel (`K114s`): linear nits + initial `0x10001` limit handshake.
-    OledPanel,
 }
 
 /// Policy applied when a CRTC blanks (DPMS off / disable).
@@ -120,8 +120,14 @@ pub(crate) struct ChipConfig {
     pub(crate) iomfb_abi: IomfbAbi,
     /// RTKit application endpoint carrying `dcpdptx-port-epic` (`0x2a` or `0x2c`).
     pub(crate) dptx_endpoint: u8,
-    /// Number of DPTX logical ports exposed by this engine (`0` for internal panel, `2` for external).
+    /// Number of DPTX logical ports exposed by this engine (`0` for internal panel, `1` or `2` for external).
     pub(crate) num_dptx_ports: u8,
+    /// EPIC service group used for `RELEASE_DISPLAY` (`0` on M4/M5, `8` on T8140).
+    pub(crate) dptx_release_group: u16,
+    /// Engine requires the retained CPU-domain sideband power sequencer (`apple,t8140-dcp-power-sequencer`).
+    pub(crate) has_retained_power_sequencer: bool,
+    /// Engine requires the protected second-host display transport (`apple,t8140-dcp-protected-host`).
+    pub(crate) has_protected_host: bool,
     /// Firmware replies `1` for both HPD states on `set_hpd`.
     pub(crate) hpd_reply_always_one: bool,
     /// Compact AFK TX ring must drain between multi-fragment packets.
@@ -150,14 +156,11 @@ pub(crate) struct ChipConfig {
     /// alongside 60 / 48 Hz) whose fractional `precise_sync_rate` is unsupported
     /// by the panel's APT/PTUC mode table.
     pub(crate) skip_fractional_refresh_modes: bool,
-    /// Panel supports OLED burn-in compensation / BICS (`A491`..`A500`) and
-    /// exposes `/dev/apple-dcp-bics`.
-    pub(crate) has_bics: bool,
     /// Order in which unrouted engines are retired after boot: lower ranks
     /// first, engine index within a rank. The primary engine goes last.
     pub(crate) boot_retire_rank: u8,
-    /// Configuration to use instead when the engine drives an OLED panel, i.e.
-    /// an `apple,display-port-oled` port routes to it. `None` if unsupported.
+    /// Configuration to use instead when the engine drives an OLED panel
+    /// (`apple,oled-panel` on the linked `panel` node). `None` if unsupported.
     pub(crate) oled_variant: Option<&'static ChipConfig>,
 }
 
@@ -168,6 +171,9 @@ impl ChipConfig {
         iomfb_abi: IomfbAbi::V26_6M4,
         dptx_endpoint: 0x2a,
         num_dptx_ports: 2,
+        dptx_release_group: 0,
+        has_retained_power_sequencer: false,
+        has_protected_host: false,
         hpd_reply_always_one: true,
         drain_compact_fragments: true,
         rpc_quirks: RpcQuirks::STANDARD,
@@ -181,7 +187,6 @@ impl ChipConfig {
         blank_policy: BlankPolicy::PowerOffAndPark,
         power_on_policy: PowerOnPolicy::STANDARD,
         skip_fractional_refresh_modes: false,
-        has_bics: false,
         boot_retire_rank: 0,
         oled_variant: None,
     };
@@ -199,6 +204,9 @@ impl ChipConfig {
         iomfb_abi: IomfbAbi::V26_6M4,
         dptx_endpoint: 0x2a,
         num_dptx_ports: 2,
+        dptx_release_group: 0,
+        has_retained_power_sequencer: false,
+        has_protected_host: false,
         hpd_reply_always_one: false,
         drain_compact_fragments: false,
         rpc_quirks: RpcQuirks::STANDARD,
@@ -212,7 +220,6 @@ impl ChipConfig {
         blank_policy: BlankPolicy::PowerOffAndPark,
         power_on_policy: PowerOnPolicy::STANDARD,
         skip_fractional_refresh_modes: false,
-        has_bics: false,
         boot_retire_rank: 0,
         oled_variant: None,
     };
@@ -242,12 +249,53 @@ impl ChipConfig {
         ..Self::T6040_PANEL
     };
 
+    /// A18 Pro / MacBook Neo (`t8140`) external display engine (`dcpext0`, 1 DPTX port on `0x2c`).
+    pub(crate) const T8140_EXT: Self = Self {
+        name: "t8140-ext",
+        iomfb_abi: IomfbAbi::V26_6T8140,
+        dptx_endpoint: 0x2c,
+        num_dptx_ports: 1,
+        dptx_release_group: 8,
+        has_retained_power_sequencer: false,
+        has_protected_host: false,
+        hpd_reply_always_one: false,
+        drain_compact_fragments: false,
+        rpc_quirks: RpcQuirks::T8140,
+        backlight_model: BacklightModel::LinearNitsWithPlanes,
+        audio_cmds: Some(AUDIO_CMDS_V13_5),
+        plane_caps: PlaneCaps::M4_FULL,
+        supports_ctm: true,
+        first_client_before_start: false,
+        quiesce_device_before_retained_sleep: true,
+        abort_swaps_on_blank: true,
+        blank_policy: BlankPolicy::PowerOffAndPark,
+        power_on_policy: PowerOnPolicy::STANDARD,
+        skip_fractional_refresh_modes: false,
+        boot_retire_rank: 0,
+        oled_variant: None,
+    };
+
+    /// A18 Pro / MacBook Neo (`t8140`) internal panel display engine.
+    pub(crate) const T8140_PANEL: Self = Self {
+        boot_retire_rank: 1,
+        name: "t8140-panel",
+        num_dptx_ports: 0,
+        dptx_release_group: 0,
+        has_retained_power_sequencer: true,
+        has_protected_host: true,
+        audio_cmds: None,
+        ..Self::T8140_EXT
+    };
+
     /// M5 (`t8142`) external display engine (27.3.0 ABI).
     pub(crate) const T8142_EXT: Self = Self {
         name: "t8142-ext",
         iomfb_abi: IomfbAbi::V27_3M5,
         dptx_endpoint: 0x2a,
         num_dptx_ports: 2,
+        dptx_release_group: 0,
+        has_retained_power_sequencer: false,
+        has_protected_host: false,
         hpd_reply_always_one: false,
         drain_compact_fragments: false,
         rpc_quirks: RpcQuirks::STANDARD,
@@ -261,7 +309,6 @@ impl ChipConfig {
         blank_policy: BlankPolicy::PowerOffAndPark,
         power_on_policy: PowerOnPolicy::STANDARD,
         skip_fractional_refresh_modes: false,
-        has_bics: false,
         boot_retire_rank: 0,
         oled_variant: None,
     };
@@ -294,11 +341,10 @@ impl ChipConfig {
     /// M5 Pro (`t6050`) internal panel engine driving a PROLED XDR OLED panel (`K114s`).
     pub(crate) const T6050_OLED: Self = Self {
         name: "t6050-oled",
-        backlight_model: BacklightModel::OledPanel,
+        backlight_model: BacklightModel::LinearNitsWithPlanes,
         blank_policy: BlankPolicy::PowerOffLink,
         power_on_policy: PowerOnPolicy::OOB_RESTORE_MODE,
         skip_fractional_refresh_modes: true,
-        has_bics: true,
         ..Self::T8142_PANEL
     };
 }

@@ -52,58 +52,37 @@ pub(crate) struct FixedHdmiPort {
 }
 
 impl FixedHdmiPort {
-    /// Constructs a fixed HDMI port from a probed platform `struct device *`.
-    pub(crate) fn from_device(
+    /// Constructs a fixed HDMI port from an `of_graph`-discovered descriptor.
+    pub(crate) fn from_of_port(
         id: PortId,
         dev_raw: *mut c_void,
-        dptx_target: (u8, u8),
+        of_port: &shim::OfPort,
     ) -> Result<Arc<Self>> {
-        let mut dptx_phy: *mut c_void = core::ptr::null_mut();
-        // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
-        let ret = unsafe {
-            shim::appledrm_subsys_phy_get_optional(dev_raw, c"dptx".as_char_ptr(), &mut dptx_phy)
-        };
-        if ret < 0 {
-            return Err(Error::from_errno(ret));
-        }
-        let (phy, standalone_dptx_phy) = if !dptx_phy.is_null() {
-            (dptx_phy, true)
-        } else {
-            let mut dp_phy: *mut c_void = core::ptr::null_mut();
-            // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
+        let dptx_target = (0u8, of_port.dptx_atc);
+        let standalone_dptx_phy = of_port.standalone_dptx_phy;
+
+        let mut phy: *mut c_void = core::ptr::null_mut();
+        if !of_port.phy_owner_np.is_null() {
+            // SAFETY: `dev_raw` and `of_port.phy_owner_np` are valid during probe.
             let ret = unsafe {
-                shim::appledrm_subsys_phy_get_optional(
+                shim::appledrm_subsys_of_phy_get(
                     dev_raw,
-                    c"dp-phy".as_char_ptr(),
-                    &mut dp_phy,
+                    of_port.phy_owner_np,
+                    c"dp".as_char_ptr(),
+                    true,
+                    &mut phy,
                 )
             };
             if ret < 0 {
                 return Err(Error::from_errno(ret));
             }
-            (dp_phy, false)
-        };
+        }
 
         let mut xbar_mux: *mut c_void = core::ptr::null_mut();
-        // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
-        let ret = unsafe {
-            shim::appledrm_subsys_mux_get_optional(
-                dev_raw,
-                c"dp-xbar".as_char_ptr(),
-                &mut xbar_mux,
-            )
-        };
-        if ret < 0 {
-            return Err(Error::from_errno(ret));
-        }
-        if xbar_mux.is_null() {
-            // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
+        if !of_port.xbar_np.is_null() {
+            // SAFETY: `dev_raw` and `of_port.xbar_np` are valid during probe.
             let ret = unsafe {
-                shim::appledrm_subsys_mux_get_optional(
-                    dev_raw,
-                    c"dpxbar".as_char_ptr(),
-                    &mut xbar_mux,
-                )
+                shim::appledrm_subsys_of_mux_get(dev_raw, of_port.xbar_np, &mut xbar_mux)
             };
             if ret < 0 {
                 return Err(Error::from_errno(ret));
@@ -113,23 +92,48 @@ impl FixedHdmiPort {
         let mut hpd_gpio: *mut c_void = core::ptr::null_mut();
         let mut pwren_gpio: *mut c_void = core::ptr::null_mut();
         let mut dp2hdmi_gpio: *mut c_void = core::ptr::null_mut();
-        // SAFETY: `dev_raw` is a valid platform `struct device *` during probe.
-        for (name, output, init_high, slot) in [
-            (c"hpd", false, false, &mut hpd_gpio),
-            (c"pwren", true, true, &mut pwren_gpio),
-            (c"dp2hdmi-pwren", true, true, &mut dp2hdmi_gpio),
-        ] {
-            let ret = unsafe {
-                shim::appledrm_subsys_gpio_get_optional(
-                    dev_raw,
-                    name.as_char_ptr(),
-                    output,
-                    init_high,
-                    slot,
-                )
-            };
-            if ret < 0 {
-                return Err(Error::from_errno(ret));
+        let mut hdmi_pwr_reg = false;
+        let mut dp2hdmi_pwr_reg = false;
+
+        if !of_port.sink_np.is_null() {
+            // SAFETY: `dev_raw` and `of_port.sink_np` are valid during probe.
+            for (name, output, init_high, slot) in [
+                (c"hpd", false, false, &mut hpd_gpio),
+                (c"pwren", true, true, &mut pwren_gpio),
+                (c"dp2hdmi-pwren", true, true, &mut dp2hdmi_gpio),
+            ] {
+                let ret = unsafe {
+                    shim::appledrm_subsys_of_gpio_get_optional(
+                        dev_raw,
+                        of_port.sink_np,
+                        name.as_char_ptr(),
+                        output,
+                        init_high,
+                        slot,
+                    )
+                };
+                if ret < 0 {
+                    return Err(Error::from_errno(ret));
+                }
+            }
+
+            // Enable standard `regulator-fixed` HDMI / DP-to-HDMI power supplies if present.
+            for (supply, flag) in [
+                (c"hdmi-pwr", &mut hdmi_pwr_reg),
+                (c"dp2hdmi-pwr", &mut dp2hdmi_pwr_reg),
+            ] {
+                // SAFETY: `dev_raw` and `of_port.sink_np` are valid during probe.
+                let ret = unsafe {
+                    shim::appledrm_subsys_of_regulator_enable_optional(
+                        dev_raw,
+                        of_port.sink_np,
+                        supply.as_char_ptr(),
+                        flag,
+                    )
+                };
+                if ret < 0 {
+                    return Err(Error::from_errno(ret));
+                }
             }
         }
 
@@ -140,11 +144,12 @@ impl FixedHdmiPort {
             -1
         };
 
-        let initial_delay_ms = if !pwren_gpio.is_null() || !dp2hdmi_gpio.is_null() {
-            1000
-        } else {
-            0
-        };
+        let initial_delay_ms =
+            if !pwren_gpio.is_null() || !dp2hdmi_gpio.is_null() || hdmi_pwr_reg || dp2hdmi_pwr_reg {
+                1000
+            } else {
+                0
+            };
 
         if !hpd_gpio.is_null() {
             let ctx = id.0 as usize as *mut c_void;
@@ -169,13 +174,14 @@ impl FixedHdmiPort {
         }
 
         pr_info!(
-            "appledrm: HDMI port {} resources: phy={} hpd={}({}) pwren={} dp2hdmi={} target={:?}\n",
+            "appledrm: HDMI port {} resources: phy={} xbar={} hpd={}({}) pwr={} dp2hdmi={} target={:?}\n",
             id.0,
             !phy.is_null(),
+            !xbar_mux.is_null(),
             !hpd_gpio.is_null(),
             hpd_initial,
-            !pwren_gpio.is_null(),
-            !dp2hdmi_gpio.is_null(),
+            !pwren_gpio.is_null() || hdmi_pwr_reg,
+            !dp2hdmi_gpio.is_null() || dp2hdmi_pwr_reg,
             dptx_target
         );
 

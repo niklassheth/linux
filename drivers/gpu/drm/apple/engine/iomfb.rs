@@ -28,6 +28,7 @@ use crate::engine::os_parser::{
     parse_color_elements, parse_display_attributes, parse_timing_elements, ParsedColorMode,
     ParsedDisplayAttrs, ParsedTimingMode,
 };
+use crate::hw::a18_pro;
 use crate::hw::m4;
 use crate::hw::m5;
 use crate::hw::wire_common::{
@@ -282,6 +283,7 @@ struct CbHost<'a> {
 /// atomic page flips never `kmalloc`/`kfree` on the hot path.
 enum SwapScratch {
     M4(KBox<m4::wire::SwapSubmitReq>),
+    T8140(KBox<a18_pro::wire::SwapSubmitReq>),
     M5(KBox<m5::wire::SwapSubmitReq>),
 }
 
@@ -296,6 +298,15 @@ impl SwapScratch {
                     u.assume_init()
                 };
                 Ok(Self::M4(b))
+            }
+            IomfbAbi::V26_6T8140 => {
+                let mut u = KBox::<a18_pro::wire::SwapSubmitReq>::new_uninit(GFP_KERNEL)?;
+                // SAFETY: all fields in `a18_pro::wire::SwapSubmitReq` are zero-safe wire primitives.
+                let b = unsafe {
+                    core::ptr::write_bytes(u.as_mut_ptr(), 0, 1);
+                    u.assume_init()
+                };
+                Ok(Self::T8140(b))
             }
             IomfbAbi::V27_3M5 => {
                 let mut u = KBox::<m5::wire::SwapSubmitReq>::new_uninit(GFP_KERNEL)?;
@@ -332,7 +343,7 @@ impl SwapScratch {
                         surf: &mut req.surf,
                         surf_iova: &mut req.surf_iova,
                         surf_null: &mut req.surf_null,
-                        surf2_null: &mut req.surf2_null,
+                        surf2_null: Some(&mut req.surf2_null),
                         unk_u32_ptr_null: &mut req.unk_u32_ptr_null,
                         unk_u32_out_null: &mut req.unk_u32_out_null,
                         clear: &mut req.clear,
@@ -371,6 +382,54 @@ impl SwapScratch {
                     )
                 }
             }
+            Self::T8140(req_box) => {
+                let req = &mut **req_box;
+                // SAFETY: all fields in `a18_pro::wire::SwapSubmitReq` are zero-safe wire primitives.
+                unsafe { core::ptr::write_bytes(req as *mut a18_pro::wire::SwapSubmitReq, 0, 1) };
+                populate_swap_common(
+                    SwapCommonFields {
+                        surf: &mut req.surf,
+                        surf_iova: &mut req.surf_iova,
+                        surf_null: &mut req.surf_null,
+                        surf2_null: None,
+                        unk_u32_ptr_null: &mut req.unk_u32_ptr_null,
+                        unk_u32_out_null: &mut req.unk_u32_out_null,
+                        clear: &mut req.clear,
+                        swap_id: &mut req.swap.swap_id,
+                        has_completion: &mut req.swap.has_completion,
+                        bg_color: &mut req.swap.bg_color,
+                        surf_ids: &mut req.swap.surf_ids,
+                        src_rect: &mut req.swap.src_rect,
+                        dst_rect: &mut req.swap.dst_rect,
+                        ts1: &mut req.swap.ts1,
+                        ts2: &mut req.swap.ts2,
+                        ts64_unk: &mut req.swap.ts64_unk,
+                        ts3: &mut req.swap.ts3,
+                        flags1: &mut req.swap.flags1,
+                        flags2: &mut req.swap.flags2,
+                        swap_enabled: &mut req.swap.swap_enabled,
+                        swap_completed: &mut req.swap.swap_completed,
+                        presents_surface: &mut req.swap.presents_surface,
+                    },
+                    sub,
+                    swap_id,
+                    disabled_mask,
+                    first_swap,
+                    timing,
+                );
+                if let Some(milli_nits) = sub.brightness_milli_nits {
+                    if backlight_model == BacklightModel::LinearNitsWithPlanes {
+                        req.swap.set_brightness(milli_nits, sub.max_milli_nits);
+                    }
+                }
+                // SAFETY: `a18_pro::wire::SwapSubmitReq: WireWrite` is fully initialized.
+                unsafe {
+                    core::slice::from_raw_parts(
+                        (req as *const a18_pro::wire::SwapSubmitReq).cast::<u8>(),
+                        core::mem::size_of::<a18_pro::wire::SwapSubmitReq>(),
+                    )
+                }
+            }
             Self::M5(req_box) => {
                 let req = &mut **req_box;
                 // SAFETY: all fields in `m5::wire::SwapSubmitReq` are zero-safe wire primitives.
@@ -380,7 +439,7 @@ impl SwapScratch {
                         surf: &mut req.surf,
                         surf_iova: &mut req.surf_iova,
                         surf_null: &mut req.surf_null,
-                        surf2_null: &mut req.surf2_null,
+                        surf2_null: Some(&mut req.surf2_null),
                         unk_u32_ptr_null: &mut req.unk_u32_ptr_null,
                         unk_u32_out_null: &mut req.unk_u32_out_null,
                         clear: &mut req.clear,
@@ -408,7 +467,7 @@ impl SwapScratch {
                 );
                 if let Some(milli_nits) = sub.brightness_milli_nits {
                     match backlight_model {
-                        BacklightModel::LinearNitsWithPlanes | BacklightModel::OledPanel => {
+                        BacklightModel::LinearNitsWithPlanes => {
                             req.swap.set_brightness(
                                 milli_nits,
                                 sub.max_milli_nits,
@@ -436,7 +495,7 @@ struct SwapCommonFields<'a> {
     surf: &'a mut [SurfaceModern; SWAP_SURFACES],
     surf_iova: &'a mut [Le64; SWAP_SURFACES],
     surf_null: &'a mut [u8; SWAP_SURFACES],
-    surf2_null: &'a mut [u8; 6],
+    surf2_null: Option<&'a mut [u8; 6]>,
     unk_u32_ptr_null: &'a mut u8,
     unk_u32_out_null: &'a mut u8,
     clear: &'a mut Le32,
@@ -472,7 +531,9 @@ fn populate_swap_common(
 
     *out.swap_id = Le32::new(swap_id);
     *out.has_completion = 1;
-    *out.surf2_null = [1; 6];
+    if let Some(s2) = out.surf2_null {
+        *s2 = [1; 6];
+    }
     *out.unk_u32_ptr_null = 1;
     *out.unk_u32_out_null = 1;
 
@@ -579,6 +640,8 @@ pub(crate) struct IomfbCore {
     bics_dma: Mutex<BicsDma>,
     /// Asks the holder of `bics_dma` to abandon a transfer it is polling.
     bics_abort: AtomicBool,
+    /// Dynamically confirmed by probing IOMFB firmware (`A498`) at startup.
+    bics_supported: AtomicBool,
     #[pin]
     ack_wq: CondVar,
     /// Dedicated work item executing deferred nested-RPC callbacks (e.g.
@@ -697,6 +760,7 @@ impl IomfbCore {
                     "dcp_bics_dma"
                 ),
                 bics_abort: AtomicBool::new(false),
+                bics_supported: AtomicBool::new(false),
                 ack_wq <- kernel::new_condvar!("dcp_iomfb_wq"),
                 deferred_work <- new_work!("dcp_iomfb_deferred"),
                 alloc_work <- new_work!("dcp_iomfb_alloc"),
@@ -1107,7 +1171,7 @@ impl IomfbCore {
                     notify_wq: false,
                 };
                 let table = match self.cfg.iomfb_abi {
-                    IomfbAbi::V26_6M4 => CbHost::CB_M4_V26_6,
+                    IomfbAbi::V26_6M4 | IomfbAbi::V26_6T8140 => CbHost::CB_M4_V26_6,
                     IomfbAbi::V27_3M5 => CbHost::CB_M5_V27_3,
                 };
                 let res = dispatch_rx_callback(
@@ -1790,12 +1854,39 @@ impl IomfbCore {
 
     // =====================================================================
     // Data-driven BICS IOMFB RPCs (`A491`, `A492`, `A494`, `A495`, `A497`,
-    // `A498`, `A500`) — active only when `ChipConfig::has_bics` & ABI table
-    // provide BICS tags.
+    // `A498`, `A500`) — active only when dynamically confirmed by firmware.
     // =====================================================================
 
+    /// Probes IOMFB firmware at startup to determine whether this panel
+    /// supports OLED burn-in compensation (BICS) by querying the BICS history
+    /// block (`14`) DMA size via `A498`.
+    pub(crate) fn probe_bics_support(&self) -> bool {
+        if self.bics_supported.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(tags) = self.cfg.iomfb_abi.table().bics else {
+            return false;
+        };
+        if self.cfg.num_dptx_ports > 0 {
+            return false;
+        }
+        let mut req = [0u8; 0x10];
+        req[0..8].copy_from_slice(&1u64.to_le_bytes());
+        req[8..12].copy_from_slice(&14u32.to_le_bytes());
+        req[12..16].copy_from_slice(&[0, 0xaa, 0xaa, 0xaa]);
+        let txn = self.txn.lock();
+        let supported = matches!(
+            self.call_bics::<_, Le64>(&txn, tags.query_dma_size, "IOMFB::bics_probe", &req),
+            Ok(resp) if resp.get() > 0
+        );
+        if supported {
+            self.bics_supported.store(true, Ordering::Release);
+        }
+        supported
+    }
+
     fn bics_tags(&self) -> Result<crate::hw::BicsRpcTags> {
-        if !self.cfg.has_bics {
+        if !self.bics_supported.load(Ordering::Acquire) {
             return Err(EOPNOTSUPP);
         }
         self.cfg.iomfb_abi.table().bics.ok_or(EOPNOTSUPP)

@@ -80,9 +80,12 @@ enum apple_smc_boot_stage {
 	APPLE_SMC_ERROR_CRASHED
 };
 
+struct apple_smc_hw;
+
 /**
  * struct apple_smc
  * @dev: Underlying device struct for the physical backend device
+ * @hw: Per-SoC parameters
  * @key_count: Number of available SMC keys
  * @first_key: First valid SMC key
  * @last_key: Last valid SMC key
@@ -92,7 +95,7 @@ enum apple_smc_boot_stage {
  * @boot_stage: Current boot stage of SMC
  * @sram: Pointer to SRAM resource
  * @sram_base: SRAM base address
- * @shmem: RTKit shared memory structure for SRAM
+ * @shmem: RTKit shared memory structure for SRAM, sized to the usable window
  * @msg_id: Current message id for commands, will be incremented for each command
  * @atomic_mode: Flag set when atomic mode is entered
  * @atomic_pending: Flag indicating pending atomic command
@@ -103,6 +106,7 @@ enum apple_smc_boot_stage {
  */
 struct apple_smc {
 	struct device *dev;
+	const struct apple_smc_hw *hw;
 
 	u32 key_count;
 	smc_key first_key;

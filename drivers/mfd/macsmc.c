@@ -25,6 +25,8 @@
 
 /* We don't actually know the true size here but this seem reasonable */
 #define SMC_SHMEM_SIZE			0x1000
+/* Accesses past this fault with an SError on T6050 */
+#define SMC_SHMEM_SIZE_T6050		0x80
 #define SMC_MAX_SIZE			255
 
 #define SMC_MSG_READ_KEY		0x10
@@ -44,11 +46,18 @@
 
 #define SMC_TIMEOUT_MS		500
 
+struct apple_smc_hw {
+	size_t shmem_size;
+};
+
 static const struct mfd_cell apple_smc_devs[] = {
 	MFD_CELL_NAME("macsmc-input"),
 	MFD_CELL_NAME("macsmc-power"),
 	MFD_CELL_OF("macsmc-gpio", NULL, NULL, 0, 0, "apple,smc-gpio"),
+	MFD_CELL_OF("macsmc-low-gpio", NULL, NULL, 0, 0, "apple,smc-low-gpio"),
+	MFD_CELL_OF("macsmc-pcio-gpio", NULL, NULL, 0, 0, "apple,smc-pcio-gpio"),
 	MFD_CELL_OF("macsmc-hwmon", NULL, NULL, 0, 0, "apple,smc-hwmon"),
+	MFD_CELL_OF("macsmc-reset", NULL, NULL, 0, 0, "apple,smc-pcio-reset"),
 	MFD_CELL_OF("macsmc-reboot", NULL, NULL, 0, 0, "apple,smc-reboot"),
 	MFD_CELL_OF("macsmc-rtc", NULL, NULL, 0, 0, "apple,smc-rtc"),
 };
@@ -126,6 +135,11 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
 		return -EINVAL;
 	if (wsize > SMC_MAX_SIZE)
 		return -EINVAL;
+	if (smc->boot_stage != APPLE_SMC_INITIALIZED)
+		return -EIO;
+	/* A truncated value must not reach the SMC, so refuse it instead */
+	if (wsize > smc->shmem.size)
+		return -EMSGSIZE;
 
 	if (rsize && wsize) {
 		cmd = SMC_MSG_RW_KEY;
@@ -154,16 +168,25 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
 		return ret;
 
 	if (rsize) {
+		size_t copy_size = min_t(size_t, ret, rsize);
+
 		/*
 		 * Small data <= 4 bytes is returned as part of the reply
 		 * message which is sent over the mailbox FIFO. Everything
 		 * bigger has to be copied from SRAM which is mapped as
-		 * Device memory.
+		 * Device memory. Clamp to the actual reply size and to the
+		 * shared-memory window, and report what was copied if the
+		 * window is what cut the reply short.
 		 */
-		if (rsize <= 4)
-			memcpy(rbuf, &rdata, rsize);
-		else
-			memcpy_fromio(rbuf, smc->shmem.iomem, rsize);
+		if (rsize <= 4) {
+			memcpy(rbuf, &rdata, copy_size);
+		} else if (copy_size) {
+			if (copy_size > smc->shmem.size) {
+				copy_size = smc->shmem.size;
+				ret = copy_size;
+			}
+			memcpy_fromio(rbuf, smc->shmem.iomem, copy_size);
+		}
 	}
 
 	return ret;
@@ -212,6 +235,8 @@ int apple_smc_get_key_info(struct apple_smc *smc, smc_key key, struct apple_smc_
 
 	ret = apple_smc_cmd(smc, SMC_MSG_GET_KEY_INFO, key, 0, 0, NULL);
 	if (ret >= 0 && info) {
+		if (sizeof(key_info) > smc->shmem.size)
+			return -EMSGSIZE;
 		memcpy_fromio(key_info, smc->shmem.iomem, sizeof(key_info));
 		info->size = key_info[0];
 		info->type_code = get_unaligned_be32(&key_info[1]);
@@ -257,6 +282,8 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 		return -EIO;
 	if (!smc->atomic_mode)
 		return -EIO;
+	if (size > smc->shmem.size)
+		return -EMSGSIZE;
 
 	memcpy_toio(smc->shmem.iomem, buf, size);
 	smc->msg_id = (smc->msg_id + 1) & 0xf;
@@ -343,7 +370,11 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 		int ret;
 
 		smc->shmem.iova = message;
-		smc->shmem.size = SMC_SHMEM_SIZE;
+		smc->shmem.size = smc->hw->shmem_size;
+		/* An address outside of SRAM is rejected by the setup below */
+		if (message >= smc->sram->start && message <= smc->sram->end)
+			smc->shmem.size = min_t(size_t, smc->shmem.size,
+						smc->sram->end - message + 1);
 		ret = apple_smc_rtkit_shmem_setup(smc, &smc->shmem);
 		if (ret < 0) {
 			smc->boot_stage = APPLE_SMC_ERROR_NO_SHMEM;
@@ -419,6 +450,9 @@ static int apple_smc_probe(struct platform_device *pdev)
 
 	mutex_init(&smc->mutex);
 	smc->dev = &pdev->dev;
+	smc->hw = of_device_get_match_data(dev);
+	if (!smc->hw)
+		return -ENODEV;
 	smc->sram_base = devm_platform_get_and_ioremap_resource(pdev, 1, &smc->sram);
 	if (IS_ERR(smc->sram_base))
 		return dev_err_probe(dev, PTR_ERR(smc->sram_base), "Failed to map SRAM region");
@@ -484,9 +518,18 @@ static int apple_smc_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static const struct apple_smc_hw apple_smc_default_hw = {
+	.shmem_size = SMC_SHMEM_SIZE,
+};
+
+static const struct apple_smc_hw apple_smc_t6050_hw = {
+	.shmem_size = SMC_SHMEM_SIZE_T6050,
+};
+
 static const struct of_device_id apple_smc_of_match[] = {
-	{ .compatible = "apple,t8103-smc" },
-	{ .compatible = "apple,smc" },
+	{ .compatible = "apple,t6050-smc", .data = &apple_smc_t6050_hw },
+	{ .compatible = "apple,t8103-smc", .data = &apple_smc_default_hw },
+	{ .compatible = "apple,smc", .data = &apple_smc_default_hw },
 	{},
 };
 MODULE_DEVICE_TABLE(of, apple_smc_of_match);

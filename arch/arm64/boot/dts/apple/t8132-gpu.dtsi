@@ -42,6 +42,7 @@
 				<&uat_handoff>, <&gpu_firmware>;
 		memory-region-names = "ttbs", "pagetables", "l2",
 				      "handoff", "firmware";
+		dma-coherent;
 		operating-points-v2 = <&gpu_opp>;
 		/* Enabled only after the loader has reserved the firmware state. */
 		status = "disabled";

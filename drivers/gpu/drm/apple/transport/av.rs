@@ -161,6 +161,21 @@ impl AvServiceHandler {
         Ok(())
     }
 
+    /// Closes any open AV audio session and detaches the channel before DPTX
+    /// link teardown so firmware does not wait 10 s for `DCPDPDevice` close.
+    pub(crate) fn close_and_detach(&self, ep: &AfkEndpoint) -> Result<()> {
+        let ch = self.audio_channel.swap(0, Ordering::AcqRel);
+        let was_open = self.opened.swap(false, Ordering::AcqRel);
+        if ch != 0 {
+            coordinator::notify_engine_audio_plug(self.engine_id, false);
+        }
+        if ch == 0 || !was_open {
+            return Ok(());
+        }
+        ep.send_service_call_padded(ch, 0, self.cmds.close, &[], 16, 0, 16)?;
+        Ok(())
+    }
+
     /// Prepares audio stream with 24-byte sound cookie.
     pub(crate) fn prepare(&self, ep: &AfkEndpoint, cookie: &[u8; 24]) -> Result<()> {
         let ch = self.audio_channel.load(Ordering::Acquire);
@@ -255,6 +270,7 @@ impl AfkEndpointHandler for AvServiceHandler {
     fn on_announce(&self, svc: &AnnouncedService) -> bool {
         let name = svc.name_str();
         if name == "DCPAVAudioInterface" || name.starts_with("dcpav-audio-interface-") {
+            self.opened.store(false, Ordering::Release);
             self.audio_channel.store(svc.channel, Ordering::Release);
             coordinator::notify_engine_audio_plug(self.engine_id, true);
         } else if name.starts_with("dcpav-cec-interface-") {
@@ -269,6 +285,16 @@ impl AfkEndpointHandler for AvServiceHandler {
         }
         reply_out.fill(0);
         Ok(reply_out.len())
+    }
+
+    fn on_report(&self, msg: &IncomingEpic<'_>) -> Result<()> {
+        // Firmware sends group 2 command 1 when the display goes away and waits
+        // up to 10 s for the AP to close the audio interface before completing
+        // unplug. Schedule process-context close via the audio plug worker.
+        if msg.group == 2 && msg.command == 1 {
+            coordinator::notify_engine_audio_plug(self.engine_id, false);
+        }
+        Ok(())
     }
 
     fn on_teardown(&self, channel: u32) {

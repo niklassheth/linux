@@ -76,21 +76,41 @@
 		clocks = <&clk_disp0>;
 		phandle = <&dcp>;
 		status = "disabled";
-		#address-cells = <2>;
-		#size-cells = <2>;
+
 		disp0_piodma: piodma {
 			iommus = <&disp0_dart 16>;
 			phandle = <&disp0_piodma>;
 		};
-		panel {
-			compatible = "apple,panel-mini-led";
-			apple,max-brightness = <500>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dcp_out: endpoint {
+					remote-endpoint = <&panel_in>;
+				};
+			};
 		};
 	};
 	display: display-subsystem {
-		compatible = "apple,display-subsystem";
+		compatible = "apple,t6041-display-subsystem", "apple,display-subsystem";
 		iommus = <&disp0_dart 0>;
 		dma-noncoherent;
 		phandle = <&display>;
+	};
+};
+
+/ {
+	panel: panel {
+		compatible = "apple,panel-mini-led", "apple,panel";
+		apple,max-brightness = <500>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dcp_out>;
+			};
+		};
 	};
 };

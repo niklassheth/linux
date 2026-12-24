@@ -152,5 +152,5 @@
 &dcpext0 {
 	power-domains = <&ps_dispext0_fe>, <&ps_dispext0_cpu>;
 	power-domain-names = "fe", "cpu";
-	apple,retirement-report = <&pmp_report_dispext>;
+	apple,pmp-report = <&pmp_report_dispext>;
 };

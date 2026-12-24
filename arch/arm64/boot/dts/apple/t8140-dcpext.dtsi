@@ -52,12 +52,44 @@
 		reg = <0x4 0x0b04c000 0 0x4000>;
 		#mux-control-cells = <1>;
 		power-domains = <&ps_atc0_common>;
+		phys = <&atcphy0 PHY_TYPE_DP>;
+		phy-names = "dp";
+		mode-switch;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				/* SoC topology: dispext input 1, stream 0 (UFP 2). */
+				xbar0_in_ufp2: endpoint@2 {
+					reg = <2>;
+					remote-endpoint = <&dcpext0_out_xbar0>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+				xbar0_out: endpoint {
+					remote-endpoint = <&atcphy0_dp_in>;
+				};
+			};
+
+			port@2 {
+				reg = <2>;
+				xbar0_hpd: endpoint {
+					remote-endpoint = <&typec0_hpd>;
+				};
+			};
+		};
 	};
 
 	dcpext0: dcp@416e00000 {
 		compatible = "apple,t8140-dcpext", "apple,dcpext";
-		#address-cells = <2>;
-		#size-cells = <2>;
 		mboxes = <&dcpext0_mbox>;
 		mbox-names = "mbox";
 		power-domains = <&ps_dispext0_cpu>;
@@ -70,24 +102,40 @@
 		      <0x4 0x16800000 0 0x800000>;
 		apple,bw-scratch = <&pmgr_dcp 0 4 0x28000>;
 		apple,bw-doorbell = <&pmgr_dcpext_doorbell 0 5>;
-		apple,iomfb-surfaces = <1 0 0 0>;
-		apple,dcp-index = <1>;
-		apple,connector-type = "DP";
-		apple,dptx-phy = <0>;
-		apple,typec-connector = <&typec0>;
 		clocks = <&clkref>;
-		phys = <&atcphy0 PHY_TYPE_DP>;
-		phy-names = "dp-phy";
-		mux-controls = <&atc0_dpxbar 0>;
-		mux-control-names = "dp-xbar";
-		/* SoC topology: dispext input 1, stream 0. Not a monitor setting. */
-		mux-index = <2>;
 		phandle = <&dcpext0>;
 		status = "disabled";
 
 		dispext0_piodma: piodma {
 			iommus = <&dispext0_dart 16>;
 			phandle = <&dispext0_piodma>;
+		};
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				dcpext0_out_xbar0: endpoint@0 {
+					reg = <0>;
+					remote-endpoint = <&xbar0_in_ufp2>;
+				};
+			};
+		};
+	};
+};
+
+&atcphy0 {
+	ports {
+		port@2 {
+			reg = <2>;
+			atcphy0_dp_in: endpoint {
+				remote-endpoint = <&xbar0_out>;
+			};
 		};
 	};
 };

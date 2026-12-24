@@ -35,6 +35,32 @@
 		reg = <3 0x9b24c000 0 0x4000>;
 		#mux-control-cells = <1>;
 		power-domains = <&ps_atc3_phymxwrap>;
+		phys = <&atcphy3 PHY_TYPE_DP>;
+		phy-names = "dp";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				/* dispext0 stream0 is UFP0 in the Max's native crossbar. */
+				xbar3_in_ufp0: endpoint@0 {
+					reg = <0>;
+					remote-endpoint = <&dcpext0_out_xbar3>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+				xbar3_out: endpoint {
+					remote-endpoint = <&atcphy3_dp_in>;
+				};
+			};
+		};
 	};
 
 	atcphy3: phy@39b000000 {
@@ -46,17 +72,24 @@
 		reg-names = "core", "power", "fabric", "common";
 		#phy-cells = <1>;
 		apple,fixed-dp;
-		mode-switch;
 		power-domains = <&ps_atc3_usb_aon>, <&pmp_report_atc3>,
 				<&ps_atc3_phymxwrap>, <&ps_atc3_common_dp>;
 
 		ports {
 			#address-cells = <1>;
 			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				atcphy3_hdmi_lanes: endpoint {
+					remote-endpoint = <&hdmi_con_in>;
+				};
+			};
+
 			port@2 {
 				reg = <2>;
-				atcphy3_dp: endpoint {
-					remote-endpoint = <&dcpext0_dp>;
+				atcphy3_dp_in: endpoint {
+					remote-endpoint = <&xbar3_out>;
 				};
 			};
 		};
@@ -96,8 +129,6 @@
 
 	dcpext0: dcp@3a2e00000 {
 		compatible = "apple,t6041-dcpext", "apple,dcpext";
-		#address-cells = <2>;
-		#size-cells = <2>;
 		mboxes = <&dcpext0_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext0_dart 23>;
@@ -109,21 +140,9 @@
 		      <3 0xa2800000 0 0x800000>;
 		/* Captured external D003 response: PMGR scratch 0x50482c000. */
 		apple,bw-scratch = <&pmgr_dcp 0 4 0x2c000>;
-		apple,dcp-index = <1>;
-		apple,dptx-phy = <3>;
-		apple,connector-type = "HDMI-A";
-		phys = <&atcphy3 PHY_TYPE_DP>;
-		phy-names = "dp-phy";
-		mux-controls = <&atcphy3_dpxbar 0>;
-		mux-control-names = "dp-xbar";
-		/* dispext0 stream0 is UFP0 in the Max's native crossbar. */
-		mux-index = <0>;
-		hdmi-hpd-gpios = <&pinctrl_aop 36 GPIO_ACTIVE_HIGH>;
-		hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
-		dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
 		power-domains = <&ps_dispext0_fe>, <&ps_dispext0_cpu>;
 		power-domain-names = "fe", "cpu";
-		apple,retirement-report = <&pmp_report_dispext0>;
+		apple,pmp-report = <&pmp_report_dispext0>;
 		clocks = <&clkref>;
 		phandle = <&dcpext0>;
 		/* m1n1 supplies firmware reservations/version before enabling it. */
@@ -134,9 +153,49 @@
 			phandle = <&dispext0_piodma>;
 		};
 
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				dcpext0_out_xbar3: endpoint@3 {
+					reg = <3>;
+					remote-endpoint = <&xbar3_in_ufp0>;
+				};
+			};
+		};
+	};
+};
+
+/ {
+	hdmi_5v: regulator-hdmi-5v {
+		compatible = "regulator-fixed";
+		regulator-name = "hdmi-5v";
+		gpio = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	dp2hdmi_vdd: regulator-dp2hdmi {
+		compatible = "regulator-fixed";
+		regulator-name = "dp2hdmi-vdd";
+		gpio = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	hdmi-connector {
+		compatible = "hdmi-connector";
+		type = "a";
+		hpd-gpios = <&pinctrl_aop 36 GPIO_ACTIVE_HIGH>;
+		hdmi-pwr-supply = <&hdmi_5v>;
+		dp2hdmi-pwr-supply = <&dp2hdmi_vdd>;
+
 		port {
-			dcpext0_dp: endpoint {
-				remote-endpoint = <&atcphy3_dp>;
+			hdmi_con_in: endpoint {
+				remote-endpoint = <&atcphy3_hdmi_lanes>;
 			};
 		};
 	};

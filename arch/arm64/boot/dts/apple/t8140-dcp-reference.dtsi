@@ -76,8 +76,6 @@
 
 	dcp: dcp@412e00000 {
 		compatible = "apple,t8140-dcp", "apple,dcp";
-		#address-cells = <2>;
-		#size-cells = <2>;
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		power-domains = <&ps_disp_cpu>;
@@ -91,7 +89,6 @@
 		      <0x4 0x12800000 0 0x800000>;
 		apple,bw-scratch = <&pmgr_dcp 0 5 0x20000>;
 		apple,bw-doorbell = <&pmgr_dcp_doorbell 0 6>;
-		apple,iomfb-surfaces = <1 0 0 0>;
 		clocks = <&clkref>;
 		phandle = <&dcp>;
 		status = "disabled";
@@ -109,20 +106,40 @@
 			phandle = <&disp0_piodma>;
 		};
 
-		panel {
-			compatible = "apple,panel";
-			/* ADT dot-pitch is 219 dpi; native pixels are 2408x1506. */
-			width-mm = <279>;
-			height-mm = <175>;
-			/* Upper brightness observed in the complete native sweep. */
-			apple,max-brightness = <420>;
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dcp_out: endpoint {
+					remote-endpoint = <&panel_in>;
+				};
+			};
 		};
 	};
 
 	display: display-subsystem {
-		compatible = "apple,display-subsystem";
+		compatible = "apple,t8140-display-subsystem", "apple,display-subsystem";
 		iommus = <&disp0_dart 0>;
 		dma-noncoherent;
 		phandle = <&display>;
+	};
+};
+
+/ {
+	panel: panel {
+		compatible = "apple,j700-panel", "apple,panel";
+		/* ADT dot-pitch is 219 dpi; native pixels are 2408x1506. */
+		width-mm = <279>;
+		height-mm = <175>;
+		/* Upper brightness observed in the complete native sweep. */
+		apple,max-brightness = <420>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dcp_out>;
+			};
+		};
 	};
 };

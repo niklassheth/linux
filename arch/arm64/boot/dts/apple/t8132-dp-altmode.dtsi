@@ -1,59 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * T8132 Type-C DisplayPort Alt-Mode crossbar & Layer-2 output ports for ATC0/1.
- * Each ATC dpphy is direct DFP port 0 (mux control 0), and either external
- * DCP engine can route to it dynamically: dcpext0 is UFP endpoint 1 stream 0
- * (mux source 2) and dcpext1 is UFP endpoint 2 stream 0 (mux source 4).
+ * T8132 Type-C DisplayPort Alt-Mode HPD wiring for ATC0/1 crossbars.
+ * Uses the standard usb-c-connector port@2 (SBU / Alt-Mode) link.
  */
 
-&{/soc} {
-	atcphy0_dpxbar: mux@40304c000 {
-		compatible = "apple,t8132-display-crossbar", "apple,t6020-display-crossbar";
-		reg = <0x4 0x0304c000 0 0x4000>;
-		#mux-control-cells = <1>;
-		power-domains = <&ps_atc0_usb>;
-		status = "disabled";
-	};
+&atcphy0_dpxbar {
+	mode-switch;
 
-	dp_altmode0: display-port-0 {
-		compatible = "apple,display-port-typec";
-		apple,atc-index = <0>;
-		mode-switch;
-		phys = <&atcphy0 PHY_TYPE_DP>;
-		phy-names = "dp-phy";
-		mux-controls = <&atcphy0_dpxbar 0>;
-		mux-control-names = "dp-xbar";
-		apple,display-routes = <&dcpext0 2>, <&dcpext1 4>;
-		status = "disabled";
-
-		port {
-			dp_altmode0_hpd: endpoint {
+	ports {
+		port@2 {
+			reg = <2>;
+			xbar0_hpd: endpoint {
 				remote-endpoint = <&typec0_dp_hpd>;
 			};
 		};
 	};
+};
 
-	atcphy1_dpxbar: mux@40b04c000 {
-		compatible = "apple,t8132-display-crossbar", "apple,t6020-display-crossbar";
-		reg = <0x4 0x0b04c000 0 0x4000>;
-		#mux-control-cells = <1>;
-		power-domains = <&ps_atc1_usb>;
-		status = "disabled";
-	};
+&atcphy1_dpxbar {
+	mode-switch;
 
-	dp_altmode1: display-port-1 {
-		compatible = "apple,display-port-typec";
-		apple,atc-index = <1>;
-		mode-switch;
-		phys = <&atcphy1 PHY_TYPE_DP>;
-		phy-names = "dp-phy";
-		mux-controls = <&atcphy1_dpxbar 0>;
-		mux-control-names = "dp-xbar";
-		apple,display-routes = <&dcpext0 2>, <&dcpext1 4>;
-		status = "disabled";
-
-		port {
-			dp_altmode1_hpd: endpoint {
+	ports {
+		port@2 {
+			reg = <2>;
+			xbar1_hpd: endpoint {
 				remote-endpoint = <&typec1_dp_hpd>;
 			};
 		};
@@ -62,10 +32,13 @@
 
 &typec0 {
 	ports {
-		port@3 {
-			reg = <3>;
-			typec0_dp_hpd: endpoint {
-				remote-endpoint = <&dp_altmode0_hpd>;
+		port@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			typec0_dp_hpd: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&xbar0_hpd>;
 			};
 		};
 	};
@@ -73,12 +46,14 @@
 
 &typec1 {
 	ports {
-		port@3 {
-			reg = <3>;
-			typec1_dp_hpd: endpoint {
-				remote-endpoint = <&dp_altmode1_hpd>;
+		port@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			typec1_dp_hpd: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&xbar1_hpd>;
 			};
 		};
 	};
 };
-

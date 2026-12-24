@@ -140,18 +140,24 @@
 };
 
 / {
-	panel: display-port-edp {
-		compatible = "apple,display-port-edp";
-		phys = <&dptxphy>;
-		phy-names = "dptx";
-		apple,dptx-phy = <4>;
-		apple,display-routes = <&dcp 0>;
+	panel: panel {
+		compatible = "apple,j604-panel", "apple,panel";
 		/* 3024 x 1964 at 254 ppi: 302.4 x 196.4 mm, 74-px notch. */
 		width-mm = <302>;
 		height-mm = <196>;
 		adj-height-mm = <189>;
 		apple,max-brightness = <500>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dcp_out>;
+			};
+		};
 	};
+};
+
+&dcp_out {
+	remote-endpoint = <&panel_in>;
 };
 
 /*
@@ -190,17 +196,22 @@
 	status = "okay";
 };
 
-&{/soc} {
-	atcphy2_dpxbar: mux@41304c000 {
-		compatible = "apple,t8132-display-crossbar", "apple,t6020-display-crossbar";
-		reg = <0x4 0x1304c000 0 0x4000>;
-		#mux-control-cells = <1>;
-		power-domains = <&ps_atc2_usb>;
-	};
+&atcphy2_dpxbar {
+	status = "okay";
 };
 
 &atcphy2 {
 	apple,fixed-dp;
+	/delete-property/ mode-switch;
+
+	ports {
+		port@0 {
+			reg = <0>;
+			atcphy2_hdmi_lanes: endpoint {
+				remote-endpoint = <&hdmi_con_in>;
+			};
+		};
+	};
 };
 
 &dcpext0 {
@@ -209,23 +220,37 @@
 };
 
 / {
-	hdmi_port: display-port-hdmi {
-		compatible = "apple,display-port-hdmi";
-		phys = <&atcphy2 PHY_TYPE_DP>;
-		phy-names = "dp-phy";
-		apple,dptx-phy = <2>;
-		mux-controls = <&atcphy2_dpxbar 0>;
-		mux-control-names = "dp-xbar";
+	hdmi_5v: regulator-hdmi-5v {
+		compatible = "regulator-fixed";
+		regulator-name = "hdmi-5v";
+		gpio = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	dp2hdmi_vdd: regulator-dp2hdmi {
+		compatible = "regulator-fixed";
+		regulator-name = "dp2hdmi-vdd";
+		gpio = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	hdmi-connector {
+		compatible = "hdmi-connector";
+		type = "a";
 		hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
-		pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
-		dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
-		apple,display-routes = <&dcpext0 2>;
+		hdmi-pwr-supply = <&hdmi_5v>;
+		dp2hdmi-pwr-supply = <&dp2hdmi_vdd>;
+
+		port {
+			hdmi_con_in: endpoint {
+				remote-endpoint = <&atcphy2_hdmi_lanes>;
+			};
+		};
 	};
 };
 
 /*
- * External USB-C DP alt-mode: dcpext1 (UFP endpoint 2, stream 0 -> mux-index 4)
- * routed to ATC0 (USB-C Left-front / typec0).
+ * External USB-C DP alt-mode: dcpext0/1 routed to ATC0 (USB-C Left-front / typec0).
  */
 &dispext1_dart {
 	status = "okay";
@@ -247,26 +272,14 @@
 	status = "okay";
 };
 
-&{/soc} {
-	atcphy0_dpxbar: mux@40304c000 {
-		compatible = "apple,t8132-display-crossbar", "apple,t6020-display-crossbar";
-		reg = <0x4 0x0304c000 0 0x4000>;
-		#mux-control-cells = <1>;
-		power-domains = <&ps_atc0_usb>;
-	};
+&atcphy0_dpxbar {
+	mode-switch;
+	status = "okay";
 
-	dp_altmode0: display-port-0 {
-		compatible = "apple,display-port-typec";
-		apple,atc-index = <0>;
-		mode-switch;
-		phys = <&atcphy0 PHY_TYPE_DP>;
-		phy-names = "dp-phy";
-		mux-controls = <&atcphy0_dpxbar 0>;
-		mux-control-names = "dp-xbar";
-		apple,display-routes = <&dcpext1 4>;
-
-		port {
-			dp_altmode0_hpd: endpoint {
+	ports {
+		port@2 {
+			reg = <2>;
+			xbar0_hpd: endpoint {
 				remote-endpoint = <&typec0_dp_hpd>;
 			};
 		};
@@ -275,10 +288,13 @@
 
 &typec0 {
 	ports {
-		port@3 {
-			reg = <3>;
-			typec0_dp_hpd: endpoint {
-				remote-endpoint = <&dp_altmode0_hpd>;
+		port@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			typec0_dp_hpd: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&xbar0_hpd>;
 			};
 		};
 	};

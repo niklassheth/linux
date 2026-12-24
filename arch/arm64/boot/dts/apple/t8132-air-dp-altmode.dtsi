@@ -18,8 +18,6 @@
 &dispext1_dart { status = "okay"; };
 &atcphy0_dpxbar { status = "okay"; };
 &atcphy1_dpxbar { status = "okay"; };
-&dp_altmode0 { status = "okay"; };
-&dp_altmode1 { status = "okay"; };
 &sio_dart { status = "okay"; };
 &sio_mbox { status = "okay"; };
 &sio { status = "okay"; };

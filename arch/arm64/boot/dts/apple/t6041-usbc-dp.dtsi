@@ -139,6 +139,12 @@
 					remote-endpoint = <&typec2_connector_ss>;
 				};
 			};
+			port@2 {
+				reg = <2>;
+				atcphy2_dp_in: endpoint {
+					remote-endpoint = <&xbar2_out>;
+				};
+			};
 		};
 	};
 };
@@ -162,6 +168,21 @@
 		reg = <3 0x9324c000 0 0x4000>;
 		#mux-control-cells = <1>;
 		power-domains = <&ps_atc2_phymxwrap>;
+		phys = <&atcphy2 PHY_TYPE_DP>;
+		phy-names = "dp";
+		mode-switch;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@1 {
+				reg = <1>;
+				xbar2_out: endpoint {
+					remote-endpoint = <&atcphy2_dp_in>;
+				};
+			};
+		};
 	};
 };
 

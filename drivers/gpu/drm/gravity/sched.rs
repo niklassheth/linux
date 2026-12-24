@@ -91,6 +91,7 @@ use crate::{
     },
     mmu::{
         MmuSlots,
+        RetiredRefs,
         Vm,
         VmOperandPool,
         VmWorkState, //
@@ -741,9 +742,13 @@ impl<'drm> VmWorkGuard<'drm> {
         Ok((guard, state))
     }
 
-    /// End the work and return `true` if the VM has none left in flight.
-    fn finish(mut self) -> bool {
-        self.seq.take().is_some_and(|seq| self.vm.end_work(seq))
+    /// End the work. Returns `true` if the VM has none left in flight, and the
+    /// references of the unmaps that were waiting for it.
+    fn finish(mut self) -> (bool, Option<RetiredRefs>) {
+        match self.seq.take().map(|seq| self.vm.end_work(seq)) {
+            Some((idle, retired)) => (idle, Some(retired)),
+            None => (false, None),
+        }
     }
 }
 
@@ -1108,6 +1113,8 @@ pub(crate) struct GravityExecShared<'drm> {
     notify_hub: Arc<AscNotifyHub>,
     stats: Arc<PerfStats>,
     drm_dev: ARef<GravityDrmDevice>,
+    /// Unmapping memory for DMA leaves the CPU caches alone.
+    dma_coherent: bool,
     last_err_log_ns: AtomicU64,
     stopped_flag: AtomicBool,
     /// Lock-free reservation counters & high-water capacities so steady-state
@@ -1199,6 +1206,7 @@ impl<'drm> GravityExecShared<'drm> {
                 notify_hub,
                 stats,
                 drm_dev,
+                dma_coherent: pdev.as_ref().is_dma_coherent(),
                 last_err_log_ns: AtomicU64::new(0),
                 stopped_flag: AtomicBool::new(false),
                 reserved_jobs_live: AtomicUsize::new(0),
@@ -3957,12 +3965,13 @@ impl<'drm> GravityExecShared<'drm> {
         // Decrement `vm.in_flight_works` and drain deferred unmaps/TLBIs BEFORE
         // signaling `JobQueue`'s fence so immediate post-wait `VM_UNBIND`/`VM_BIND`
         // ioctls never race with an already-retired job's `VmWorkGuard`.
-        //
-        // This includes dropping the SG table pins of unmapped BOs. The GPU is not
-        // `dma-coherent`, so unmapping an SG table invalidates the CPU caches of
-        // the BO. If the fence signaled first, that could discard what userspace
-        // wrote to the BO after waiting for it.
-        let vm_idle = _work_guard.finish();
+        let (vm_idle, mut retired) = _work_guard.finish();
+        // Unpinning or freeing the BOs of these unmaps can wait until the fence has
+        // signaled, unless that invalidates their CPU caches. In that case, it could
+        // discard what userspace wrote to a BO after waiting for the fence.
+        if !self.dma_coherent {
+            retired = None;
+        }
         if let Some(ref pools_arc) = render_pools {
             if vm_idle {
                 pools_arc.lock().scratch.reclaim_idle(queue.vm());
@@ -3970,6 +3979,7 @@ impl<'drm> GravityExecShared<'drm> {
         }
         drop(render_pools);
         queue.complete_job(jq_seqno, result);
+        drop(retired);
         // Drop `QueueJobRef` (releasing `Arc<Queue>` then decrementing
         // `live_job_refs`) before checking for retired queues so `reap_work`
         // observes the decremented refcount and never strands a closed queue.

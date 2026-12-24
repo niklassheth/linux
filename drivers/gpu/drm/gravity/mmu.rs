@@ -1526,7 +1526,7 @@ impl VmTlbBatch {
 /// Dropping a `PinnedSGTable` or the final `ARef<Bo>` calls `dma_resv_lock()`
 /// inside `drm_gem_shmem_put_pages_sgt()`, so dropping them while holding
 /// `Vm::inner` would invert lock ordering against callers that hold `dma_resv`.
-struct RetiredRefs {
+pub(crate) struct RetiredRefs {
     deferred: KVec<DeferredUnmap>,
     pins: KVec<Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>>,
     bos: KVec<ARef<Bo>>,
@@ -4228,12 +4228,13 @@ impl<'drm> Vm<'drm> {
     /// Decrement `in_flight_works` after GPU retirement and drain any deferred
     /// unmaps whose epoch precedes every remaining in-flight work on this VM.
     ///
-    /// Returns `true` if this was the last work in flight.
-    pub(crate) fn end_work(&self, seq: u64) -> bool {
+    /// Returns `true` if this was the last work in flight, and the references that
+    /// the unmapped ranges held. The GPU can no longer reach what they refer to.
+    pub(crate) fn end_work(&self, seq: u64) -> (bool, RetiredRefs) {
         let mut retired = RetiredRefs::new();
         let mut inner = self.inner.lock();
         if inner.in_flight_works == 0 {
-            return true;
+            return (true, retired);
         }
         inner.in_flight_works -= 1;
         if let Some(pos) = inner.active_work_seqs.iter().position(|&s| s == seq) {
@@ -4242,9 +4243,7 @@ impl<'drm> Vm<'drm> {
         // An entry that fails to unmap stays queued for the next drain.
         let _ = inner.drain_deferred(|| self.slots.lookup_vm_asid(self.vm_id), &mut retired);
         let idle = inner.in_flight_works == 0;
-        drop(inner);
-        drop(retired);
-        idle
+        (idle, retired)
     }
 
     /// Returns `true` if this VM must stay mapped for a while after its last work.

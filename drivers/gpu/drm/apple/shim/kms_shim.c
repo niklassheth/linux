@@ -1463,9 +1463,23 @@ int appledrm_kms_register(struct device *parent,
 		return ret;
 
 	drm_kms_helper_poll_init(&kms->drm);
-	drm_client_setup(&kms->drm, NULL);
 	*out = kms;
 	return 0;
+}
+
+/*
+ * Sets up the in-kernel clients (fbdev). This probes and enables the connected
+ * outputs right away, and a built-in panel always counts as connected, so its
+ * engine has to be running by now.
+ */
+void appledrm_kms_client_setup(struct appledrm_kms_handle *kms)
+{
+	int idx;
+
+	if (!kms || !drm_dev_enter(&kms->drm, &idx))
+		return;
+	drm_client_setup(&kms->drm, NULL);
+	drm_dev_exit(idx);
 }
 
 void appledrm_kms_get(struct appledrm_kms_handle *kms)

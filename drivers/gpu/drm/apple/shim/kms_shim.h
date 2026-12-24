@@ -86,6 +86,7 @@ extern s64 appledrm_rs_crtc_flush(u32 crtc_idx, u32 port_id,
 int appledrm_kms_register(struct device *parent,
 			  const struct appledrm_kms_topology *topo,
 			  struct appledrm_kms_handle **out);
+void appledrm_kms_client_setup(struct appledrm_kms_handle *kms);
 void appledrm_kms_get(struct appledrm_kms_handle *kms);
 void appledrm_kms_put(struct appledrm_kms_handle *kms);
 void appledrm_kms_unregister(struct appledrm_kms_handle *kms);

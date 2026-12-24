@@ -1826,7 +1826,8 @@ fn try_bind_kms() {
             };
             let ls = p.link_state();
             if ls.hpd {
-                let _ = initial_hpd_ports.push((p.id(), ls.dp_max_lanes), GFP_KERNEL);
+                let _ = initial_hpd_ports
+                    .push((p.id(), ls.dp_max_lanes, p.has_fixed_sink()), GFP_KERNEL);
             }
         }
         (st.parent_dev, topo, initial_hpd_ports)
@@ -1834,8 +1835,8 @@ fn try_bind_kms() {
 
     f.nr_crtcs.store(topo.nr_crtcs, Ordering::Release);
 
-    // Call `appledrm_kms_register` OUTSIDE `f.state` lock because `drm_client_setup`
-    // immediately invokes `connector_detect` / `get_modes` callbacks into Rust.
+    // Call `appledrm_kms_register` OUTSIDE `f.state` lock because userspace can
+    // call into Rust (`connector_detect` / `get_modes`) as soon as it registers.
     // SAFETY: `parent_dev` is the bound `apple,display-subsystem` platform device.
     let mut handle = core::ptr::null_mut();
     let ret = unsafe { shim::appledrm_kms_register(parent_dev, &topo, &mut handle) };
@@ -1857,7 +1858,17 @@ fn try_bind_kms() {
         return;
     }
 
-    for &(pid, max_lanes) in initial_hpd_ports.iter() {
+    // Start the engines of built-in panels before the in-kernel clients: those
+    // enable the panel immediately, which needs a routed engine and its modes.
+    // Other sinks can take seconds to train and reach the clients by hotplug.
+    for &(pid, max_lanes, _) in initial_hpd_ports.iter().filter(|p| p.2) {
+        notify_port_event(pid, true, false, max_lanes);
+    }
+    if let Some(kms) = KmsRef::from_fabric(&f) {
+        // SAFETY: `kms` holds a `drm_dev_get()` ref and C shim guards with `drm_dev_enter`.
+        unsafe { shim::appledrm_kms_client_setup(kms.as_ptr()) };
+    }
+    for &(pid, max_lanes, _) in initial_hpd_ports.iter().filter(|p| !p.2) {
         notify_port_event(pid, true, false, max_lanes);
     }
 

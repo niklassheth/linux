@@ -532,27 +532,8 @@ pub(crate) enum AsidRetire {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum AsidBarrier {
     None,
-    /// Compute must not overlap foreign compute or renders. Renders may overlap.
     Compute,
     All,
-}
-
-impl AsidBarrier {
-    /// Returns `true` if commands of stages `a` and `b` must not overlap when they
-    /// are from different address spaces.
-    #[inline]
-    pub(crate) const fn separates(
-        self,
-        a: crate::fw::proto::Stage,
-        b: crate::fw::proto::Stage,
-    ) -> bool {
-        use crate::fw::proto::Stage;
-        match self {
-            Self::None => false,
-            Self::Compute => matches!(a, Stage::Compute) || matches!(b, Stage::Compute),
-            Self::All => true,
-        }
-    }
 }
 
 /// Complete data-driven profile for the Scheduled submission backend (`G16S`/`G16C`/`G17P`/`G17G`).

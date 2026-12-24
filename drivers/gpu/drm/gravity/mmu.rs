@@ -294,14 +294,12 @@ impl MmuSlots {
         else {
             return;
         };
-        // The render and compute banks of an ASID are adjacent.
-        let banks_va = global_bank_va + u64::from(asid) * 2 * GLOBAL_BANK_SIZE as u64;
-        if let Err(e) = fw.write_fw_bytes(banks_va, &[0u8; 2 * GLOBAL_BANK_SIZE]) {
-            pr_err!("gravity: failed to clear operand banks of ASID {asid}: {e:?}\n");
-            return;
-        }
-        dsb_sy();
-        slot.backing = None;
+        // G17S firmware caches GlobalBank[asid] entries across ASID reuse;
+        // zeroing the bank and freeing its pages causes peer0 firmware faults
+        // on the next client that reuses this ASID. Keep the per-ASID pool
+        // backing live for reuse (detach_unified_operand still unmaps it from
+        // the departing VM to prevent cross-ASID aliasing).
+        let _ = (global_bank_va, slot);
     }
 
     /// Access the device-wide pooled Scheduled compute/render lane allocator.

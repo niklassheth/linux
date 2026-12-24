@@ -198,6 +198,22 @@ impl CondVar {
         }
     }
 
+    /// Releases the lock and waits for a notification in uninterruptible mode, up to a timeout.
+    ///
+    /// Atomically releases the given lock (whose ownership is proven by the guard) and puts the
+    /// thread to sleep. It wakes up when notified by [`CondVar::notify_one`] or
+    /// [`CondVar::notify_all`], or when the timeout expires. Signals do not wake it up.
+    ///
+    /// Returns the remaining timeout in jiffies, or zero if the timeout expired.
+    pub fn wait_timeout<T: ?Sized, B: Backend>(
+        &self,
+        guard: &mut Guard<'_, T, B>,
+        jiffies: Jiffies,
+    ) -> Jiffies {
+        let jiffies = jiffies.try_into().unwrap_or(MAX_SCHEDULE_TIMEOUT);
+        self.wait_internal(TASK_UNINTERRUPTIBLE, guard, jiffies) as Jiffies
+    }
+
     /// Calls the kernel function to notify the appropriate number of threads.
     fn notify(&self, count: c_int) {
         // SAFETY: `wait_queue_head` points to valid memory.

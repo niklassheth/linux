@@ -783,6 +783,9 @@
 			phandle = <&dcp>;
 			status = "disabled";
 
+			#address-cells = <2>;
+			#size-cells = <2>;
+
 			disp0_piodma: piodma {
 				iommus = <&disp0_dart 16>;
 				phandle = <&disp0_piodma>;
@@ -829,6 +832,9 @@
 			post-init-providers = <&dpaudio1>;
 			phandle = <&dcpext0>;
 			status = "disabled";
+
+			#address-cells = <2>;
+			#size-cells = <2>;
 
 			dispext0_piodma: piodma {
 				iommus = <&dispext0_dart 16>;
@@ -894,6 +900,9 @@
 			post-init-providers = <&dpaudio2>;
 			phandle = <&dcpext1>;
 			status = "disabled";
+
+			#address-cells = <2>;
+			#size-cells = <2>;
 
 			dispext1_piodma: piodma {
 				iommus = <&dispext1_dart 16>;

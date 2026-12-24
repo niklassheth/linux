@@ -148,6 +148,9 @@
 		/* m1n1 supplies firmware reservations/version before enabling it. */
 		status = "disabled";
 
+		#address-cells = <2>;
+		#size-cells = <2>;
+
 		dispext0_piodma: piodma {
 			iommus = <&dispext0_dart 16>;
 			phandle = <&dispext0_piodma>;

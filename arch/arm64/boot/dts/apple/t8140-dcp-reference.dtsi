@@ -76,6 +76,8 @@
 
 	dcp: dcp@412e00000 {
 		compatible = "apple,t8140-dcp", "apple,dcp";
+		#address-cells = <2>;
+		#size-cells = <2>;
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		power-domains = <&ps_disp_cpu>;

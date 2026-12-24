@@ -1490,6 +1490,7 @@ struct typec_mux_dev *appledrm_subsys_of_typec_mux_register(struct device *dev,
 
 	desc.drvdata = tc;
 	desc.fwnode = of_fwnode_handle(fwnode_np);
+	desc.name = of_node_full_name(fwnode_np);
 	desc.set = appledrm_typec_mux_set;
 
 	mux = typec_mux_register(dev, &desc);

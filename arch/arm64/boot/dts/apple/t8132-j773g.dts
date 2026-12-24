@@ -125,16 +125,37 @@
 };
 
 / {
-	hdmi_port: display-port-hdmi {
-		compatible = "apple,display-port-hdmi";
-		phys = <&dptxphy>;
-		phy-names = "dptx";
-		apple,dptx-phy = <4>;
-		hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
-		pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
-		dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
-		apple,display-routes = <&dcp 0>;
+	hdmi_5v: regulator-hdmi-5v {
+		compatible = "regulator-fixed";
+		regulator-name = "hdmi-5v";
+		gpio = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
 	};
+
+	dp2hdmi_vdd: regulator-dp2hdmi {
+		compatible = "regulator-fixed";
+		regulator-name = "dp2hdmi-vdd";
+		gpio = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	hdmi-connector {
+		compatible = "hdmi-connector";
+		type = "a";
+		hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
+		hdmi-pwr-supply = <&hdmi_5v>;
+		dp2hdmi-pwr-supply = <&dp2hdmi_vdd>;
+
+		port {
+			hdmi_con_in: endpoint {
+				remote-endpoint = <&dcp_out>;
+			};
+		};
+	};
+};
+
+&dcp_out {
+	remote-endpoint = <&hdmi_con_in>;
 };
 
 /* The internal SSD is part of the M4 mini Linux bring-up environment. */
@@ -461,38 +482,18 @@
 	status = "okay";
 };
 
-&dp_altmode0 {
-	status = "okay";
-};
-
 &atcphy1_dpxbar {
 	status = "okay";
 };
 
-&dp_altmode1 {
+&atcphy3_dpxbar {
+	mode-switch;
 	status = "okay";
-};
 
-&{/soc} {
-	atcphy3_dpxbar: mux@41b04c000 {
-		compatible = "apple,t8132-display-crossbar", "apple,t6020-display-crossbar";
-		reg = <0x4 0x1b04c000 0 0x4000>;
-		#mux-control-cells = <1>;
-		power-domains = <&ps_atc3_usb>;
-	};
-
-	dp_altmode3: display-port-3 {
-		compatible = "apple,display-port-typec";
-		apple,atc-index = <3>;
-		mode-switch;
-		phys = <&atcphy3 PHY_TYPE_DP>;
-		phy-names = "dp-phy";
-		mux-controls = <&atcphy3_dpxbar 0>;
-		mux-control-names = "dp-xbar";
-		apple,display-routes = <&dcpext0 2>, <&dcpext1 4>;
-
-		port {
-			dp_altmode3_hpd: endpoint {
+	ports {
+		port@2 {
+			reg = <2>;
+			xbar3_hpd: endpoint {
 				remote-endpoint = <&typec3_dp_hpd>;
 			};
 		};
@@ -501,10 +502,13 @@
 
 &typec3 {
 	ports {
-		port@3 {
-			reg = <3>;
-			typec3_dp_hpd: endpoint {
-				remote-endpoint = <&dp_altmode3_hpd>;
+		port@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			typec3_dp_hpd: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&xbar3_hpd>;
 			};
 		};
 	};

@@ -218,17 +218,8 @@
 		port@2 {
 			reg = <2>;
 			typec0_hpd: endpoint {
-				remote-endpoint = <&dcpext0_hpd>;
+				remote-endpoint = <&xbar0_hpd>;
 			};
-		};
-	};
-};
-
-&dcpext0 {
-	mode-switch;
-	port {
-		dcpext0_hpd: endpoint {
-			remote-endpoint = <&typec0_hpd>;
 		};
 	};
 };

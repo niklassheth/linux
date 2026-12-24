@@ -470,13 +470,22 @@
 			      <0x2 0x863ac000 0x0 0x4000>,
 			      <0x2 0x86800000 0x0 0x800000>;
 			apple,bw-scratch = <&dcp_bw 0 4 0x20000>;
-			apple,iomfb-surfaces = <1 0 0 0>;
 			clocks = <&clkref>;
 			status = "disabled";
 
 			disp0_piodma: piodma {
 				phandle = <&disp0_piodma>;
 				iommus = <&disp0_dart 16>;
+			};
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					dcp_out: endpoint { };
+				};
 			};
 		};
 
@@ -532,16 +541,32 @@
 			      <0x5 0x063ac000 0x0 0x4000>,
 			      <0x5 0x06800000 0x0 0x800000>;
 			apple,bw-scratch = <&dcp_bw 0 4 0x2c000>;
-			apple,iomfb-surfaces = <1 0 0 0>;
-			apple,dcp-index = <1>;
-			apple,connector-type = "DP";
-			apple,dp-altmode;
 			clocks = <&clk_dispext0>;
 			status = "disabled";
 
 			dispext0_piodma: piodma {
 				phandle = <&dispext0_piodma>;
 				iommus = <&dispext0_dart 16>;
+			};
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					dcpext0_out_xbar0: endpoint@0 {
+						reg = <0>;
+						remote-endpoint = <&xbar0_in_ufp2>;
+					};
+					dcpext0_out_xbar1: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&xbar1_in_ufp2>;
+					};
+				};
 			};
 		};
 
@@ -597,10 +622,6 @@
 			      <0x3 0xaa3ac000 0x0 0x4000>,
 			      <0x3 0xaa800000 0x0 0x800000>;
 			apple,bw-scratch = <&dcp_bw 0 4 0x30000>;
-			apple,iomfb-surfaces = <1 0 0 0>;
-			apple,dcp-index = <2>;
-			apple,connector-type = "DP";
-			apple,dp-altmode;
 			clocks = <&clk_dispext1>;
 			status = "disabled";
 
@@ -608,14 +629,33 @@
 				phandle = <&dispext1_piodma>;
 				iommus = <&dispext1_dart 16>;
 			};
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					dcpext1_out_xbar0: endpoint@0 {
+						reg = <0>;
+						remote-endpoint = <&xbar0_in_ufp4>;
+					};
+					dcpext1_out_xbar1: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&xbar1_in_ufp4>;
+					};
+				};
+			};
 		};
 
 		display: display-subsystem {
 			phandle = <&display>;
-			compatible = "apple,display-subsystem";
+			compatible = "apple,t8142-display-subsystem", "apple,display-subsystem";
 			iommus = <&disp0_dart 0>, <&dispext0_dart 0>, <&dispext1_dart 0>;
 			dma-noncoherent;
-			apple,scanout-memory-is-nomap;
 			status = "disabled";
 		};
 
@@ -624,24 +664,42 @@
 			reg = <0x4 0x0304c000 0x0 0x4000>;
 			#mux-control-cells = <1>;
 			power-domains = <&ps_atc0_usb>;
-			status = "disabled";
-		};
-
-		dp_altmode0: display-port-0 {
-			compatible = "apple,t8142-fixed-dp", "apple,t8132-fixed-dp";
-			apple,atc-index = <0>;
-			mode-switch;
 			phys = <&atcphy0 PHY_TYPE_DP>;
-			phy-names = "dp-phy";
-			mux-controls = <&atcphy0_dpxbar 0>;
-			mux-control-names = "dp-xbar";
-			apple,display-engine = <&dcpext0>;
-			mux-index = <2>;
+			phy-names = "dp";
+			mode-switch;
 			status = "disabled";
 
-			port {
-				dp_altmode0_hpd: endpoint {
-					remote-endpoint = <&typec0_dp_hpd>;
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					xbar0_in_ufp2: endpoint@2 {
+						reg = <2>;
+						remote-endpoint = <&dcpext0_out_xbar0>;
+					};
+					xbar0_in_ufp4: endpoint@4 {
+						reg = <4>;
+						remote-endpoint = <&dcpext1_out_xbar0>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					xbar0_out: endpoint {
+						remote-endpoint = <&atcphy0_dp_in>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+					xbar0_hpd: endpoint {
+						remote-endpoint = <&typec0_dp_hpd>;
+					};
 				};
 			};
 		};
@@ -651,24 +709,42 @@
 			reg = <0x4 0x0b04c000 0x0 0x4000>;
 			#mux-control-cells = <1>;
 			power-domains = <&ps_atc1_usb>;
-			status = "disabled";
-		};
-
-		dp_altmode1: display-port-1 {
-			compatible = "apple,t8142-fixed-dp", "apple,t8132-fixed-dp";
-			apple,atc-index = <1>;
-			mode-switch;
 			phys = <&atcphy1 PHY_TYPE_DP>;
-			phy-names = "dp-phy";
-			mux-controls = <&atcphy1_dpxbar 0>;
-			mux-control-names = "dp-xbar";
-			apple,display-engine = <&dcpext1>;
-			mux-index = <4>;
+			phy-names = "dp";
+			mode-switch;
 			status = "disabled";
 
-			port {
-				dp_altmode1_hpd: endpoint {
-					remote-endpoint = <&typec1_dp_hpd>;
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					xbar1_in_ufp2: endpoint@2 {
+						reg = <2>;
+						remote-endpoint = <&dcpext0_out_xbar1>;
+					};
+					xbar1_in_ufp4: endpoint@4 {
+						reg = <4>;
+						remote-endpoint = <&dcpext1_out_xbar1>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					xbar1_out: endpoint {
+						remote-endpoint = <&atcphy1_dp_in>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+					xbar1_hpd: endpoint {
+						remote-endpoint = <&typec1_dp_hpd>;
+					};
 				};
 			};
 		};
@@ -1290,6 +1366,18 @@
 			orientation-switch;
 			mode-switch;
 			power-domains = <&ps_atc0_usb>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@2 {
+					reg = <2>;
+					atcphy0_dp_in: endpoint {
+						remote-endpoint = <&xbar0_out>;
+					};
+				};
+			};
 		};
 
 		dwc3_1: usb@40a280000 {
@@ -1345,6 +1433,18 @@
 			orientation-switch;
 			mode-switch;
 			power-domains = <&ps_atc1_usb>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@2 {
+					reg = <2>;
+					atcphy1_dp_in: endpoint {
+						remote-endpoint = <&xbar1_out>;
+					};
+				};
+			};
 		};
 
 		/* PCIe (Centauri N1 Wi-Fi / Bluetooth) */

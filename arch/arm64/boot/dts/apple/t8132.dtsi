@@ -774,15 +774,14 @@
 			apple,pmp-report = <&pmp_report_boot_f>;
 			apple,display-shared-pmgr = <&pmgr_dcp 0xa0000 0 0>;
 			clocks = <&clk_disp0>;
+			phys = <&dptxphy>;
+			phy-names = "dp";
 			/* The audio controller depends on this engine, not the
 			 * reverse: keep the graph link one-way for fw_devlink. */
 			post-init-providers = <&dpaudio0>;
-			apple,dcp-index = <0>;
+			/* Explicit phandle for m1n1 kboot.c reserved-memory patching. */
 			phandle = <&dcp>;
 			status = "disabled";
-
-			#address-cells = <2>;
-			#size-cells = <2>;
 
 			disp0_piodma: piodma {
 				iommus = <&disp0_dart 16>;
@@ -795,7 +794,11 @@
 
 				port@0 {
 					reg = <0>;
+					dcp_out: endpoint { };
+				};
 
+				port@1 {
+					reg = <1>;
 					dcp_audio: endpoint {
 						remote-endpoint = <&dpaudio0_dcp>;
 					};
@@ -824,22 +827,43 @@
 			/* The audio controller depends on this engine, not the
 			 * reverse: keep the graph link one-way for fw_devlink. */
 			post-init-providers = <&dpaudio1>;
-			apple,dcp-index = <1>;
 			phandle = <&dcpext0>;
 			status = "disabled";
-
-			#address-cells = <2>;
-			#size-cells = <2>;
 
 			dispext0_piodma: piodma {
 				iommus = <&dispext0_dart 16>;
 				phandle = <&dispext0_piodma>;
 			};
+
 			ports {
 				#address-cells = <1>;
 				#size-cells = <0>;
+
 				port@0 {
 					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					dcpext0_out_xbar0: endpoint@0 {
+						reg = <0>;
+						remote-endpoint = <&xbar0_in_ufp2>;
+					};
+					dcpext0_out_xbar1: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&xbar1_in_ufp2>;
+					};
+					dcpext0_out_xbar2: endpoint@2 {
+						reg = <2>;
+						remote-endpoint = <&xbar2_in_ufp2>;
+					};
+					dcpext0_out_xbar3: endpoint@3 {
+						reg = <3>;
+						remote-endpoint = <&xbar3_in_ufp2>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
 					dcpext0_audio: endpoint {
 						remote-endpoint = <&dpaudio1_dcp>;
 					};
@@ -868,16 +892,195 @@
 			/* The audio controller depends on this engine, not the
 			 * reverse: keep the graph link one-way for fw_devlink. */
 			post-init-providers = <&dpaudio2>;
-			apple,dcp-index = <2>;
 			phandle = <&dcpext1>;
 			status = "disabled";
-
-			#address-cells = <2>;
-			#size-cells = <2>;
 
 			dispext1_piodma: piodma {
 				iommus = <&dispext1_dart 16>;
 				phandle = <&dispext1_piodma>;
+			};
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					dcpext1_out_xbar0: endpoint@0 {
+						reg = <0>;
+						remote-endpoint = <&xbar0_in_ufp4>;
+					};
+					dcpext1_out_xbar1: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&xbar1_in_ufp4>;
+					};
+					dcpext1_out_xbar2: endpoint@2 {
+						reg = <2>;
+						remote-endpoint = <&xbar2_in_ufp4>;
+					};
+					dcpext1_out_xbar3: endpoint@3 {
+						reg = <3>;
+						remote-endpoint = <&xbar3_in_ufp4>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					dcpext1_audio: endpoint {
+						remote-endpoint = <&dpaudio2_dcp>;
+					};
+				};
+			};
+		};
+
+		atcphy0_dpxbar: mux@40304c000 {
+			compatible = "apple,t8132-display-crossbar", "apple,t6020-display-crossbar";
+			reg = <0x4 0x0304c000 0x0 0x4000>;
+			#mux-control-cells = <1>;
+			power-domains = <&ps_atc0_usb>;
+			phys = <&atcphy0 PHY_TYPE_DP>;
+			phy-names = "dp";
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					xbar0_in_ufp2: endpoint@2 {
+						reg = <2>;
+						remote-endpoint = <&dcpext0_out_xbar0>;
+					};
+					xbar0_in_ufp4: endpoint@4 {
+						reg = <4>;
+						remote-endpoint = <&dcpext1_out_xbar0>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					xbar0_out: endpoint {
+						remote-endpoint = <&atcphy0_dp_in>;
+					};
+				};
+			};
+		};
+
+		atcphy1_dpxbar: mux@40b04c000 {
+			compatible = "apple,t8132-display-crossbar", "apple,t6020-display-crossbar";
+			reg = <0x4 0x0b04c000 0x0 0x4000>;
+			#mux-control-cells = <1>;
+			power-domains = <&ps_atc1_usb>;
+			phys = <&atcphy1 PHY_TYPE_DP>;
+			phy-names = "dp";
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					xbar1_in_ufp2: endpoint@2 {
+						reg = <2>;
+						remote-endpoint = <&dcpext0_out_xbar1>;
+					};
+					xbar1_in_ufp4: endpoint@4 {
+						reg = <4>;
+						remote-endpoint = <&dcpext1_out_xbar1>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					xbar1_out: endpoint {
+						remote-endpoint = <&atcphy1_dp_in>;
+					};
+				};
+			};
+		};
+
+		atcphy2_dpxbar: mux@41304c000 {
+			compatible = "apple,t8132-display-crossbar", "apple,t6020-display-crossbar";
+			reg = <0x4 0x1304c000 0x0 0x4000>;
+			#mux-control-cells = <1>;
+			power-domains = <&ps_atc2_usb>;
+			phys = <&atcphy2 PHY_TYPE_DP>;
+			phy-names = "dp";
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					xbar2_in_ufp2: endpoint@2 {
+						reg = <2>;
+						remote-endpoint = <&dcpext0_out_xbar2>;
+					};
+					xbar2_in_ufp4: endpoint@4 {
+						reg = <4>;
+						remote-endpoint = <&dcpext1_out_xbar2>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					xbar2_out: endpoint {
+						remote-endpoint = <&atcphy2_dp_in>;
+					};
+				};
+			};
+		};
+
+		atcphy3_dpxbar: mux@41b04c000 {
+			compatible = "apple,t8132-display-crossbar", "apple,t6020-display-crossbar";
+			reg = <0x4 0x1b04c000 0x0 0x4000>;
+			#mux-control-cells = <1>;
+			power-domains = <&ps_atc3_usb>;
+			phys = <&atcphy3 PHY_TYPE_DP>;
+			phy-names = "dp";
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					xbar3_in_ufp2: endpoint@2 {
+						reg = <2>;
+						remote-endpoint = <&dcpext0_out_xbar3>;
+					};
+					xbar3_in_ufp4: endpoint@4 {
+						reg = <4>;
+						remote-endpoint = <&dcpext1_out_xbar3>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					xbar3_out: endpoint {
+						remote-endpoint = <&atcphy3_dp_in>;
+					};
+				};
 			};
 		};
 
@@ -1376,6 +1579,18 @@
 			orientation-switch;
 			mode-switch;
 			power-domains = <&ps_atc0_usb>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@2 {
+					reg = <2>;
+					atcphy0_dp_in: endpoint {
+						remote-endpoint = <&xbar0_out>;
+					};
+				};
+			};
 		};
 
 		dwc3_1: usb@40a280000 {
@@ -1429,6 +1644,18 @@
 			orientation-switch;
 			mode-switch;
 			power-domains = <&ps_atc1_usb>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@2 {
+					reg = <2>;
+					atcphy1_dp_in: endpoint {
+						remote-endpoint = <&xbar1_out>;
+					};
+				};
+			};
 		};
 
 		dwc3_2: usb@412280000 {
@@ -1482,6 +1709,18 @@
 			orientation-switch;
 			mode-switch;
 			power-domains = <&ps_atc2_usb>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@2 {
+					reg = <2>;
+					atcphy2_dp_in: endpoint {
+						remote-endpoint = <&xbar2_out>;
+					};
+				};
+			};
 		};
 
 		dwc3_3: usb@41a280000 {
@@ -1535,6 +1774,18 @@
 			orientation-switch;
 			mode-switch;
 			power-domains = <&ps_atc3_usb>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@2 {
+					reg = <2>;
+					atcphy3_dp_in: endpoint {
+						remote-endpoint = <&xbar3_out>;
+					};
+				};
+			};
 		};
 
 		pcie0_dart: iommu@490000000 {
@@ -1715,16 +1966,3 @@
 };
 
 #include "t8132-pmgr.dtsi"
-
-&dcpext1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-		port@0 {
-			reg = <0>;
-			dcpext1_audio: endpoint {
-				remote-endpoint = <&dpaudio2_dcp>;
-			};
-		};
-	};
-};

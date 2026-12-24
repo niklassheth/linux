@@ -76,14 +76,24 @@
 };
 
 /* Internal 13.6" notched eDP panel (ADT dot-pitch 224 dpi) */
-&dcp {
+/ {
 	panel: panel {
-		compatible = "apple,panel-j813", "apple,panel";
+		compatible = "apple,j813-panel", "apple,panel";
 		width-mm = <290>;
 		height-mm = <189>;
 		adj-height-mm = <181>;
-		apple,max-brightness = <100>;
+		apple,max-brightness = <500>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dcp_out>;
+			};
+		};
 	};
+};
+
+&dcp_out {
+	remote-endpoint = <&panel_in>;
 };
 
 &fpwm0 {
@@ -396,15 +406,7 @@
 	status = "okay";
 };
 
-&dp_altmode0 {
-	status = "okay";
-};
-
 &atcphy1_dpxbar {
-	status = "okay";
-};
-
-&dp_altmode1 {
 	status = "okay";
 };
 

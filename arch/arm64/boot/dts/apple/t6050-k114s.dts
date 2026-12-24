@@ -47,17 +47,20 @@
 		wifi0 = &wifi0;
 	};
 
-	panel: display-port-oled {
-		compatible = "apple,display-port-oled";
-		phys = <&dptxphy>;
-		phy-names = "dptx";
-		apple,dptx-phy = <4>;
-		apple,display-routes = <&dcp 0>;
+	panel: panel {
+		compatible = "apple,k114s-panel", "apple,panel";
 		/* ADT dot-pitch 254.6 dpi, 3024x1986; 96-px notch -> 1890 rows */
 		width-mm = <302>;
 		height-mm = <198>;
 		adj-height-mm = <189>;
 		apple,max-brightness = <600>;
+		apple,oled-panel;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dcp_out>;
+			};
+		};
 	};
 
 	led-controller {
@@ -244,10 +247,10 @@
 					};
 				};
 
-				port@3 {
-					reg = <3>;
+				port@2 {
+					reg = <2>;
 					typec1_dp_hpd: endpoint {
-						remote-endpoint = <&dp_altmode1_hpd>;
+						remote-endpoint = <&xbar1_hpd>;
 					};
 				};
 			};
@@ -289,10 +292,10 @@
 					};
 				};
 
-				port@3 {
-					reg = <3>;
+				port@2 {
+					reg = <2>;
 					typec2_dp_hpd: endpoint {
-						remote-endpoint = <&dp_altmode2_hpd>;
+						remote-endpoint = <&xbar2_hpd>;
 					};
 				};
 			};
@@ -872,30 +875,34 @@
 	status = "okay";
 };
 
+&dcp_out {
+	remote-endpoint = <&panel_in>;
+};
+
 &atcphy1_dpxbar {
-	status = "okay";
-};
-
-&atcphy2_dpxbar {
-	status = "okay";
-};
-
-&dp_altmode1 {
+	mode-switch;
 	status = "okay";
 
-	port {
-		dp_altmode1_hpd: endpoint {
-			remote-endpoint = <&typec1_dp_hpd>;
+	ports {
+		port@2 {
+			reg = <2>;
+			xbar1_hpd: endpoint {
+				remote-endpoint = <&typec1_dp_hpd>;
+			};
 		};
 	};
 };
 
-&dp_altmode2 {
+&atcphy2_dpxbar {
+	mode-switch;
 	status = "okay";
 
-	port {
-		dp_altmode2_hpd: endpoint {
-			remote-endpoint = <&typec2_dp_hpd>;
+	ports {
+		port@2 {
+			reg = <2>;
+			xbar2_hpd: endpoint {
+				remote-endpoint = <&typec2_dp_hpd>;
+			};
 		};
 	};
 };
@@ -930,28 +937,47 @@
 	power-domains = <&ps_atc3_usb_aon>, <&pmp_report_atc3>,
 			<&ps_atc3_phymxwrap>, <&ps_atc3_common_dp>;
 	status = "okay";
-};
 
-&{/soc} {
-	atcphy3_dpxbar: mux@38b24c000 {
-		compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
-		reg = <0x3 0x8b24c000 0x0 0x4000>;
-		#mux-control-cells = <1>;
-		power-domains = <&ps_atc3_phymxwrap>;
+	ports {
+		port@0 {
+			reg = <0>;
+			atcphy3_hdmi_lanes: endpoint {
+				remote-endpoint = <&hdmi_con_in>;
+			};
+		};
 	};
 };
 
+&atcphy3_dpxbar {
+	status = "okay";
+};
+
 / {
-	hdmi_port: display-port-hdmi {
-		compatible = "apple,display-port-hdmi";
-		phys = <&atcphy3 PHY_TYPE_DP>;
-		phy-names = "dp-phy";
-		apple,dptx-phy = <3>;
-		mux-controls = <&atcphy3_dpxbar 0>;
-		mux-control-names = "dp-xbar";
+	hdmi_5v: regulator-hdmi-5v {
+		compatible = "regulator-fixed";
+		regulator-name = "hdmi-5v";
+		gpio = <&smc_pcio_gpio 15 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	dp2hdmi_vdd: regulator-dp2hdmi {
+		compatible = "regulator-fixed";
+		regulator-name = "dp2hdmi-vdd";
+		gpio = <&smc_pcio_gpio 26 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	hdmi-connector {
+		compatible = "hdmi-connector";
+		type = "a";
 		hpd-gpios = <&pinctrl_aop 14 GPIO_ACTIVE_HIGH>;
-		pwren-gpios = <&smc_pcio_gpio 15 GPIO_ACTIVE_HIGH>;
-		dp2hdmi-pwren-gpios = <&smc_pcio_gpio 26 GPIO_ACTIVE_HIGH>;
-		apple,display-routes = <&dcpext0 0>, <&dcpext1 2>, <&dcpext2 4>, <&dcpext3 6>;
+		hdmi-pwr-supply = <&hdmi_5v>;
+		dp2hdmi-pwr-supply = <&dp2hdmi_vdd>;
+
+		port {
+			hdmi_con_in: endpoint {
+				remote-endpoint = <&atcphy3_hdmi_lanes>;
+			};
+		};
 	};
 };

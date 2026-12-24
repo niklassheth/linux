@@ -112,10 +112,13 @@
 					};
 				};
 
-				port@3 {
-					reg = <3>;
-					typec0_dp_hpd: endpoint {
-						remote-endpoint = <&dp_altmode0_hpd>;
+				port@2 {
+					reg = <2>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					typec0_dp_hpd: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&xbar0_hpd>;
 					};
 				};
 			};
@@ -155,10 +158,13 @@
 					};
 				};
 
-				port@3 {
-					reg = <3>;
-					typec1_dp_hpd: endpoint {
-						remote-endpoint = <&dp_altmode1_hpd>;
+				port@2 {
+					reg = <2>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					typec1_dp_hpd: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&xbar1_hpd>;
 					};
 				};
 			};

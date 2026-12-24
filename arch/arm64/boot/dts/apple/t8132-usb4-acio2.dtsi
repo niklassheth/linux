@@ -337,7 +337,9 @@
 	ports {
 		port@2 {
 			reg = <2>;
-			typec2_usb4: endpoint { remote-endpoint = <&usb4_2_typec>; };
+			#address-cells = <1>;
+			#size-cells = <0>;
+			typec2_usb4: endpoint@0 { reg = <0>; remote-endpoint = <&usb4_2_typec>; };
 		};
 	};
 };

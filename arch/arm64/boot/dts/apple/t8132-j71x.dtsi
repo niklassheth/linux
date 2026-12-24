@@ -148,13 +148,19 @@
 };
 
 / {
-	panel: display-port-edp {
-		compatible = "apple,display-port-edp";
-		phys = <&dptxphy>;
-		phy-names = "dptx";
-		apple,dptx-phy = <4>;
-		apple,display-routes = <&dcp 0>;
+	panel: panel {
+		compatible = "apple,j71x-panel", "apple,panel";
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dcp_out>;
+			};
+		};
 	};
+};
+
+&dcp_out {
+	remote-endpoint = <&panel_in>;
 };
 
 &fpwm1 {

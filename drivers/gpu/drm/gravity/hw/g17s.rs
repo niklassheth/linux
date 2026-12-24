@@ -841,11 +841,11 @@ pub(crate) const SCHEDULED_PROFILE_G17S: ScheduledProfile = ScheduledProfile {
     // The opcode differs here (0x13 rather than 0x14) and nothing needs it so
     // far: reuse live registered lanes and defer work-slot reclamation.
     close_context_opcode: None,
-    slot_pool_depth: 24,
-    max_compute_inflight: 8,
-    // One less than the scene cycle allows, so that a cycle address is not reused
-    // the moment its last render retires.
-    max_render_inflight: 6,
+    slot_pool_depth: 32,
+    // Completions arrive about 0.2 ms after the GPU is done, during which it can run
+    // many short passes.
+    max_compute_inflight: 16,
+    max_render_inflight: 24,
     render_lane_reuse_ignores_priority: true,
     compute_event_grid_bias: 0,
     compute_support_mirrors_active_counter: false,

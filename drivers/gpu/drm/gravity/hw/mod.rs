@@ -616,9 +616,8 @@ pub(crate) struct ScheduledProfile {
     pub(crate) max_compute_inflight: usize,
     /// Commands in flight per render lane, i.e. per userspace queue.
     ///
-    /// `slot_pool_depth` applies as above. Scenes also share 36 cycle addresses, and
-    /// where the 79-entry scene table wraps, two scenes only 7 renders apart use the
-    /// same one. So this must not exceed 7 on any chip with that table.
+    /// `slot_pool_depth` applies as above. An address space can only have
+    /// `scene_cycle_period` renders in flight in total; more are deferred.
     pub(crate) max_render_inflight: usize,
     /// Reuse or steal idle render lanes regardless of `QueuePriority`.
     pub(crate) render_lane_reuse_ignores_priority: bool,

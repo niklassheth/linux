@@ -583,6 +583,8 @@ static void appledrm_audio_plug_work_fn(struct work_struct *work)
 			mutex_lock(&aud->lock);
 			aud->link_started = false;
 			mutex_unlock(&aud->lock);
+
+			appledrm_rs_audio_close(aud->dcp_np);
 		}
 	}
 }

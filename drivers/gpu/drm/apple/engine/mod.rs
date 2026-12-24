@@ -1029,6 +1029,11 @@ impl DcpEngine {
 
     /// Detaches any currently attached physical port PHY and releases DPTX link.
     pub(crate) fn detach_dptx_phy(&self) {
+        if let Some(av) = self.av.as_ref() {
+            if let Some(ep) = self.afk_endpoint(AV_ENDPOINT) {
+                let _ = av.close_and_detach(ep);
+            }
+        }
         if let Some(dptx) = self.dptx.as_ref() {
             if let Some(ep) = self.afk_endpoint(self.cfg.dptx_endpoint) {
                 let _ = dptx.disconnect_port(ep);

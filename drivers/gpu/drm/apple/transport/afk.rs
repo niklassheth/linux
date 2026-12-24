@@ -885,8 +885,8 @@ impl AfkEndpoint {
             return Ok(true);
         }
 
-        // Compact service teardown (`cat=0, ty=0x32`).
-        if category == 0 && subtype == EpicSubtype::Teardown as u16 {
+        // Compact service teardown (`cat=0, ty=0x14` or legacy `0x32`).
+        if category == 0 && (subtype == EpicSubtype::Teardown as u16 || subtype == 0x14) {
             self.handler.on_teardown(intf_id as u32);
             return Ok(true);
         }
@@ -905,11 +905,7 @@ impl AfkEndpoint {
 
         // Asynchronous compact report / notification (`cat=0`).
         if category == 0 {
-            let incoming = IncomingEpic {
-                group: 0,
-                command: 0,
-                payload: body,
-            };
+            let incoming = Self::parse_epic_report(subtype, body);
             let _ = self.handler.on_report(&incoming);
         }
         Ok(true)
@@ -1006,16 +1002,7 @@ impl AfkEndpoint {
         Ok(())
     }
 
-    fn route_legacy_service_message(
-        &self,
-        channel: u32,
-        category: u8,
-        subtype: u16,
-        body: &[u8],
-    ) -> Result<()> {
-        if category == EpicCategory::Reply as u8 {
-            return Ok(());
-        }
+    fn parse_epic_report(subtype: u16, body: &[u8]) -> IncomingEpic<'_> {
         let (group, command, payload) = if subtype == EpicSubtype::StdService as u16
             && body.len() >= size_of::<EpicServiceCall>()
         {
@@ -1033,11 +1020,24 @@ impl AfkEndpoint {
             (0, 0, body)
         };
 
-        let incoming = IncomingEpic {
+        IncomingEpic {
             group,
             command,
             payload,
-        };
+        }
+    }
+
+    fn route_legacy_service_message(
+        &self,
+        channel: u32,
+        category: u8,
+        subtype: u16,
+        body: &[u8],
+    ) -> Result<()> {
+        if category == EpicCategory::Reply as u8 {
+            return Ok(());
+        }
+        let incoming = Self::parse_epic_report(subtype, body);
         let _ = channel;
         self.handler.on_report(&incoming)
     }

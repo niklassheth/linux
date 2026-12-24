@@ -155,8 +155,6 @@ pub(crate) struct IncomingEpic<'a> {
     pub(crate) group: u16,
     /// Command index within `group`.
     pub(crate) command: u32,
-    /// Request tag / compact descriptor status echoed back on reply.
-    pub(crate) tag: u32,
     /// Payload slice.
     pub(crate) payload: &'a [u8],
 }
@@ -328,12 +326,6 @@ impl AfkEndpoint {
             }),
             GFP_KERNEL,
         )
-    }
-
-    /// Returns whether this endpoint has completed RBEP `StartAck` and is active.
-    #[inline]
-    pub(crate) fn is_ready(&self) -> bool {
-        self.state.lock().ep_state == EpState::Ready
     }
 
     /// Returns whether this endpoint is speaking compact EPIC framing.
@@ -781,7 +773,6 @@ impl AfkEndpoint {
         let body = &payload[min_hdr..];
         let subtype = sub.ty.get();
         let category = sub.category;
-        let tag = sub.tag.get() as u32;
 
         if subtype == EpicSubtype::Announce as u16 {
             if let Some(svc) = parse_legacy_announcement(channel, body) {
@@ -793,7 +784,7 @@ impl AfkEndpoint {
             self.handler.on_teardown(channel);
             return Ok(());
         }
-        self.route_legacy_service_message(channel, category, subtype, tag, body)
+        self.route_legacy_service_message(channel, category, subtype, body)
     }
 
     fn try_dispatch_compact(&self, payload: &[u8]) -> Result<bool> {
@@ -917,7 +908,6 @@ impl AfkEndpoint {
             let incoming = IncomingEpic {
                 group: 0,
                 command: 0,
-                tag: 0,
                 payload: body,
             };
             let _ = self.handler.on_report(&incoming);
@@ -977,8 +967,7 @@ impl AfkEndpoint {
         if body.len() < min_len {
             return Ok(());
         }
-        // SAFETY: `CompactEpicDesc` & `EpicServiceCall` are byte-aligned.
-        let req_desc: CompactEpicDesc = unsafe { ptr::read_unaligned(body.as_ptr().cast()) };
+        // SAFETY: `EpicServiceCall` is byte-aligned.
         let call: EpicServiceCall = unsafe {
             ptr::read_unaligned(body.as_ptr().add(size_of::<CompactEpicDesc>()).cast())
         };
@@ -1002,7 +991,6 @@ impl AfkEndpoint {
         let incoming = IncomingEpic {
             group: call.group.get(),
             command: call.command.get(),
-            tag: req_desc.status.get(),
             payload: call_in,
         };
 
@@ -1023,7 +1011,6 @@ impl AfkEndpoint {
         channel: u32,
         category: u8,
         subtype: u16,
-        tag: u32,
         body: &[u8],
     ) -> Result<()> {
         if category == EpicCategory::Reply as u8 {
@@ -1049,7 +1036,6 @@ impl AfkEndpoint {
         let incoming = IncomingEpic {
             group,
             command,
-            tag,
             payload,
         };
         let _ = channel;

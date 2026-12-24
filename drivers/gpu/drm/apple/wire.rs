@@ -81,41 +81,14 @@ unsafe impl WireWrite for Le64 {}
 unsafe impl<const N: usize> WireRead for [u8; N] {}
 unsafe impl<const N: usize> WireWrite for [u8; N] {}
 
-/// Typed outbound IOMFB RPC method (`Axxx`) with human-readable C++ name.
+/// Typed outbound IOMFB RPC method (`Axxx`).
 pub(crate) trait IomfbMethod {
     /// Four-byte ASCII tag in human order (e.g. `*b"A407"`).
     const TAG: [u8; 4];
-    /// Human-readable C++ method name for call-stack tracing.
-    const NAME: &'static str;
     /// Request payload serialized to DCP shared memory.
     type Req: WireWrite;
     /// Response payload deserialized from DCP shared memory.
     type Resp: WireRead;
-}
-
-/// Declares a typed [`IomfbMethod`] with compile-time request/response size
-/// assertions.
-#[macro_export]
-macro_rules! iomfb_method {
-    (
-        $vis:vis struct $ty:ident,
-        tag = $tag:expr,
-        name = $name:expr,
-        req = $req:ty $([$req_sz:expr])?,
-        resp = $resp:ty $([$resp_sz:expr])? $(,)?
-    ) => {
-        $vis struct $ty;
-
-        $(const _: () = assert!(core::mem::size_of::<$req>() == $req_sz);)?
-        $(const _: () = assert!(core::mem::size_of::<$resp>() == $resp_sz);)?
-
-        impl $crate::wire::IomfbMethod for $ty {
-            const TAG: [u8; 4] = *$tag;
-            const NAME: &'static str = $name;
-            type Req = $req;
-            type Resp = $resp;
-        }
-    };
 }
 
 /// Reverses a 4-byte ASCII tag to/from DCP wire fourcc byte order.

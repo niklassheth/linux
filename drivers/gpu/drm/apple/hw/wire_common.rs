@@ -141,27 +141,6 @@ pub(crate) struct LastClientCloseReq {
 const _: () = assert!(size_of::<LastClientCloseReq>() == 4);
 unsafe impl WireWrite for LastClientCloseReq {}
 
-/// 26.6 boolean argument (`value` + 3 bytes `0xaa` padding).
-#[derive(Copy, Clone, Default)]
-#[repr(C)]
-pub(crate) struct BoolArgV26 {
-    pub(crate) value: u8,
-    pub(crate) padding: [u8; 3],
-}
-const _: () = assert!(size_of::<BoolArgV26>() == 0x4);
-unsafe impl WireWrite for BoolArgV26 {}
-unsafe impl WireRead for BoolArgV26 {}
-
-impl BoolArgV26 {
-    #[inline]
-    pub(crate) const fn new(val: bool) -> Self {
-        Self {
-            value: if val { 1 } else { 0 },
-            padding: [0xaa, 0xaa, 0xaa],
-        }
-    }
-}
-
 /// Legacy `set_power_state` request (12 bytes).
 #[derive(Copy, Clone, Default)]
 #[repr(C)]

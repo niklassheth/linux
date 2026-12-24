@@ -828,18 +828,43 @@ fn is_engine_unrouted(f: &DisplayFabric, eid: EngineId) -> bool {
     f.state.lock().xbar.port_for_engine(eid).is_none()
 }
 
+/// Blanks `engine` (if given), aborts the in-flight flips of the `revoked`
+/// CRTC(s) and disconnects the DPTX link, in that order. The caller holds the
+/// `PortLock` and has already revoked the CRTC lease(s).
+///
+/// - The flips are aborted after blanking, because completing a flip lets KMS
+///   unmap the previous framebuffer, which firmware must no longer scan out.
+/// - They are aborted before the DPTX calls, because firmware can take seconds
+///   to answer those and a commit that includes other CRTCs waits for the flip.
+///
+/// One abort is enough: `crtc_flush` publishes its event before it looks up the
+/// lease, so a flush that still found the lease is covered here and a later one
+/// completes its own event.
+fn quiesce_engine_and_abort_flips(
+    f: &DisplayFabric,
+    engine: Option<&Arc<DcpEngine>>,
+    revoked: &[u32],
+) {
+    if let Some(eng) = engine {
+        eng.disable_output();
+    }
+    abort_flips_for_crtcs(f, revoked);
+    if let Some(eng) = engine {
+        eng.detach_dptx_phy();
+        eng.iomfb.mark_disconnected();
+    }
+}
+
 /// Tears down an active crossbar route for `port_id` while holding its
 /// `PortLock`, in strict race-free order:
 ///
 /// 1. Revoke any CRTC lease matching `port_id` or `engine_id` under the leaf
 ///    spinlock (blocks new `crtc_flush` calls and prevents dual-CRTC aliasing).
-/// 2. Quiesce the engine (`disable_output`, `detach_dptx_phy`,
-///    `mark_disconnected`) while still holding the crossbar route so no other
-///    port can steal the engine mid-teardown.
+/// 2. Quiesce the engine via [`quiesce_engine_and_abort_flips`] while it still
+///    has its route, so no other port can steal it mid-teardown.
 /// 3. Disconnect the crossbar mux and power down the PHY. The firmware shuts
 ///    the link down in step 2 and needs both until it has answered.
-/// 4. Abort/drain any in-flight flip event on the revoked CRTC(s).
-/// 5. Release the crossbar route back to the free pool last (and optionally
+/// 4. Release the crossbar route back to the free pool last (and optionally
 ///    requeue `(port_id, max_lanes)` on `pending_hpd`).
 fn teardown_route(
     f: &DisplayFabric,
@@ -855,21 +880,12 @@ fn teardown_route(
     let (revoked, n) = revoke_leases_matching(f, Some(port_id), eid);
 
     // 2. Quiesce the engine while the link still has its crossbar and PHY.
-    if quiesce_engine {
-        if let Some(eng) = engine {
-            eng.disable_output();
-            eng.detach_dptx_phy();
-            eng.iomfb.mark_disconnected();
-        }
-    }
+    quiesce_engine_and_abort_flips(f, engine.filter(|_| quiesce_engine), &revoked[..n]);
 
     // 3. Only now cut the crossbar and the PHY.
     let _ = port.sleep_phy();
 
-    // 4. Abort/drain any in-flight flip event on revoked CRTC(s).
-    abort_flips_for_crtcs(f, &revoked[..n]);
-
-    // 5. Release the crossbar route last.
+    // 4. Release the crossbar route last.
     {
         let mut st = f.state.lock();
         let _ = st.xbar.release_route(port_id);
@@ -1117,11 +1133,7 @@ fn handle_port_lane_change(f: &DisplayFabric, port_id: PortId, max_lanes: u32) -
         //    the unconfigured engine until userspace re-modesets.
         let (revoked, n) = revoke_leases_matching(f, Some(port_id), Some(eng.id));
         // 2. Quiesce engine while keeping the crossbar route.
-        eng.disable_output();
-        eng.detach_dptx_phy();
-        eng.iomfb.mark_disconnected();
-        // 3. Abort/drain any in-flight flip event on revoked CRTC(s).
-        abort_flips_for_crtcs(f, &revoked[..n]);
+        quiesce_engine_and_abort_flips(f, Some(&eng), &revoked[..n]);
         let (phy, ufp) = {
             let st = f.state.lock();
             let phy = st
